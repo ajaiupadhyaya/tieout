@@ -1,0 +1,359 @@
+//! Finds a company and builds its model: live data, then the local cache, then the
+//! copies that ship with the app.
+
+use std::path::{Path, PathBuf};
+use std::sync::RwLock;
+use std::time::Duration;
+
+use serde::Deserialize;
+use tieout_data::market::{Beta, Curve, IndustryBeta, MarketInputs, Observed, Quote, Split, SpreadTable};
+use tieout_data::{Company, Facts, Statements, Store, StoreError};
+use tieout_models::{Book, CompanyModel, ModelError, Options};
+use tieout_tui::{Failure, Opened, Source, Subject};
+
+/// Companies that open without any lookup. The first six also ship with their data.
+const KNOWN: [(&str, u64, &str); 18] = [
+    ("KO", 21344, "Coca-Cola"),
+    ("AAPL", 320193, "Apple"),
+    ("MSFT", 789019, "Microsoft"),
+    ("HD", 354950, "Home Depot"),
+    ("NUE", 73309, "Nucor"),
+    ("DAL", 27904, "Delta Air Lines"),
+    ("CAT", 18230, "Caterpillar"),
+    ("COST", 909832, "Costco"),
+    ("F", 37996, "Ford"),
+    ("GOOGL", 1652044, "Alphabet"),
+    ("HCA", 860730, "HCA Healthcare"),
+    ("JPM", 19617, "JPMorgan Chase"),
+    ("NFLX", 1065280, "Netflix"),
+    ("O", 726728, "Realty Income"),
+    ("PFE", 78003, "Pfizer"),
+    ("UNP", 100885, "Union Pacific"),
+    ("WMT", 104169, "Walmart"),
+    ("XOM", 34088, "Exxon Mobil"),
+];
+
+macro_rules! saved {
+    ($($t:literal),*) => {
+        &[$(($t, include_bytes!(concat!("../snapshots/", $t, ".facts.json.gz")), include_bytes!(concat!("../snapshots/", $t, ".filings.json")))),*]
+    };
+}
+type Saved = (&'static str, &'static [u8], &'static [u8]);
+static SAVED: &[Saved] = saved!["KO", "AAPL", "MSFT", "HD", "NUE", "DAL"];
+static SAVED_MARKET: &str = include_str!("../snapshots/market.json");
+
+#[derive(Deserialize)]
+struct SavedMarket {
+    date: chrono::NaiveDate,
+    treasury: Vec<(f64, f64)>,
+    equity_premium: f64,
+    equity_premium_date: chrono::NaiveDate,
+    companies: std::collections::HashMap<String, SavedCompany>,
+    splits: std::collections::HashMap<String, Vec<(chrono::NaiveDate, f64)>>,
+}
+#[derive(Deserialize)]
+struct SavedCompany {
+    price: f64,
+    industry: String,
+    firms: f64,
+    unlevered_beta: f64,
+    beta: f64,
+    beta_error: f64,
+    weeks: usize,
+    rating: String,
+    spread: f64,
+}
+
+/// The single dated market figures kept for a company that ships with the app.
+fn saved_market(ticker: &str) -> Option<MarketInputs> {
+    let mut m: SavedMarket = serde_json::from_str(SAVED_MARKET).expect("the saved market figures are valid");
+    let c = m.companies.remove(ticker)?;
+    fn kept<T>(value: T, source: &str, as_of: chrono::NaiveDate) -> Option<Observed<T>> {
+        Some(Observed { value, source: format!("{source}, saved with the app"), as_of: Some(as_of), stale: false })
+    }
+    let date = m.date;
+    Some(MarketInputs {
+        quote: kept(Quote { price: c.price, date, currency: "USD".into(), history: vec![] }, "Yahoo Finance", date),
+        curve: kept(Curve { date, points: m.treasury }, "US Treasury daily par yields", date),
+        equity_premium: kept(m.equity_premium, "Damodaran implied equity premium", m.equity_premium_date),
+        spreads: kept(SpreadTable { updated: None, rows: vec![(f64::MIN, c.rating, c.spread)] }, "Damodaran ratings and spreads", date),
+        industry: kept(IndustryBeta { name: c.industry, firms: c.firms, unlevered_beta: c.unlevered_beta }, "Damodaran industry averages", date),
+        beta: kept(
+            Beta { raw: c.beta, adjusted: c.beta * 2.0 / 3.0 + 1.0 / 3.0, error: c.beta_error, r2: f64::NAN, weeks: c.weeks },
+            "weekly returns against the S&P 500, Yahoo Finance",
+            date,
+        ),
+        splits: kept(
+            m.splits.remove(ticker).unwrap_or_default().into_iter().map(|(date, ratio)| Split { date, ratio }).collect(),
+            "Yahoo Finance",
+            date,
+        ),
+        ..Default::default()
+    })
+}
+
+fn unzip(gz: &[u8]) -> Vec<u8> {
+    use std::io::Read;
+    let mut v = vec![];
+    flate2::read::GzDecoder::new(gz).read_to_end(&mut v).expect("the saved filings are intact");
+    v
+}
+
+pub struct Library {
+    home: PathBuf,
+    offline: bool,
+    contact: RwLock<Option<String>>,
+}
+
+const DAY: Duration = Duration::from_secs(86400);
+const TICKERS: &str = "https://www.sec.gov/files/company_tickers.json";
+
+impl Library {
+    /// `home` holds the cache and the contact for SEC.
+    pub fn new(home: PathBuf, offline: bool) -> Library {
+        let contact = std::fs::read_to_string(home.join("contact.txt")).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+        Library { home, offline, contact: RwLock::new(contact) }
+    }
+
+    pub fn default_home() -> PathBuf {
+        if let Some(p) = std::env::var_os("TIEOUT_HOME") {
+            return p.into();
+        }
+        let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_else(|| ".".into()));
+        if cfg!(target_os = "macos") {
+            home.join("Library/Application Support/Tieout")
+        } else {
+            std::env::var_os("XDG_DATA_HOME").map_or_else(|| home.join(".local/share"), PathBuf::from).join("tieout")
+        }
+    }
+
+    pub fn home(&self) -> &Path {
+        &self.home
+    }
+    pub fn has_contact(&self) -> bool {
+        self.contact.read().unwrap().is_some()
+    }
+    pub fn forget_contact(&self) -> std::io::Result<()> {
+        *self.contact.write().unwrap() = None;
+        match std::fs::remove_file(self.home.join("contact.txt")) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        }
+    }
+
+    fn store(&self) -> Store {
+        Store::new(self.home.join("cache"), self.offline, self.contact.read().unwrap().clone())
+    }
+
+    /// SEC's ticker list as (ticker, company number, name).
+    fn tickers(&self, store: &Store) -> Result<Vec<(String, u64, String)>, StoreError> {
+        #[derive(Deserialize)]
+        struct Row {
+            cik_str: u64,
+            ticker: String,
+            title: String,
+        }
+        let parse = |b: &[u8]| serde_json::from_slice::<std::collections::BTreeMap<u32, Row>>(b).map_err(|e| e.to_string());
+        let rows = store.read("SEC ticker list", TICKERS, 7 * DAY, parse)?.value;
+        Ok(rows.into_values().map(|r| (r.ticker, r.cik_str, r.title)).collect())
+    }
+
+    fn number(&self, store: &Store, query: &str) -> Result<(u64, Option<String>), Failure> {
+        let q = query.trim().to_uppercase().replace('.', "-");
+        if let Some(k) = KNOWN.iter().find(|k| k.0 == q) {
+            return Ok((k.1, Some(q)));
+        }
+        let digits = q.strip_prefix("CIK").unwrap_or(&q).trim();
+        if !digits.is_empty() && digits.len() <= 10 && digits.chars().all(|c| c.is_ascii_digit()) {
+            return Ok((digits.parse().unwrap(), None));
+        }
+        match self.tickers(store) {
+            Ok(list) => match list.into_iter().find(|r| r.0 == q) {
+                Some(r) => Ok((r.1, Some(q))),
+                None => Err(Failure::Other(format!("SEC lists no company with the ticker {q}"))),
+            },
+            Err(_) if !self.has_contact() && !self.offline => Err(Failure::NeedsContact),
+            Err(e) => Err(Failure::Other(e.to_string())),
+        }
+    }
+
+    pub fn load(&self, query: &str) -> Result<Opened, Failure> {
+        let store = self.store();
+        let (cik, ticker) = self.number(&store, query)?;
+        let (facts, index) = std::thread::scope(|s| {
+            let a = s.spawn(|| {
+                let url = format!("https://data.sec.gov/api/xbrl/companyfacts/CIK{cik:010}.json");
+                store.read("SEC company facts", &url, DAY, |b| Facts::parse(b).map_err(|e| e.to_string()))
+            });
+            let url = format!("https://data.sec.gov/submissions/CIK{cik:010}.json");
+            let b = store.read("SEC filing index", &url, DAY, |b| Company::parse_index(b).map_err(|e| e.to_string()));
+            (a.join().expect("the download does not panic"), b)
+        });
+        let saved = ticker.as_deref().and_then(|t| SAVED.iter().find(|s| s.0 == t));
+        let mut notes: Vec<String> = vec![];
+        let (company, origin, live) = match (facts, index) {
+            (Ok(f), Ok(i)) => {
+                let old = if f.stale { ", an old copy because SEC could not be reached" } else { "" };
+                let origin = format!("SEC filings fetched {}{old}", f.fetched.with_timezone(&chrono::Local).format("%-d %b %Y"));
+                (Company { facts: f.value, ..i.value }, origin, true)
+            }
+            (Err(e), _) | (_, Err(e)) => match saved {
+                Some(s) => {
+                    let c = Company::parse(&unzip(s.1), s.2).map_err(|e| Failure::Other(e.to_string()))?;
+                    if !self.offline {
+                        notes.push(format!("{e}. Using the filings saved with the app."));
+                    }
+                    (c, "SEC filings saved with the app".to_string(), false)
+                }
+                None if matches!(e, StoreError::Refused { status: 404, .. }) => {
+                    return Err(Failure::Other(format!("SEC has no financial data for {query}")));
+                }
+                None => return Err(Failure::Other(e.to_string())),
+            },
+        };
+        let mut company = company;
+        // SEC lists several share classes; keep the one that was asked for first, since its
+        // price is the one used.
+        if let Some(t) = &ticker {
+            company.tickers.retain(|x| x != t);
+            company.tickers.insert(0, t.clone());
+        }
+        let statements = Statements::from_company(&company, 10).map_err(|e| Failure::Other(format!("{}: {e}", company.name)))?;
+
+        let refuse = |e: ModelError| Failure::Other(format!("{}: {e}", company.name));
+        if let Some(why) = statements.template.unsupported() {
+            let splits = company.tickers.first().and_then(|t| tieout_data::market::splits(&store, t).ok());
+            let restated = statements.clone().restated(splits.as_ref().map_or(&[], |x| &x.value));
+            let book = Book::filings(&company, &restated).map_err(refuse)?;
+            return Ok(Opened { subject: Subject::Filings(book, why.to_string()), company, statements, origin });
+        }
+        let mut market = match company.tickers.first() {
+            // Offline with nothing cached, the saved figures stand alone and need no list of failures.
+            Some(t) if !(self.offline && !live && saved.is_some()) => MarketInputs::fetch(&store, t, company.sic),
+            Some(_) => MarketInputs::default(),
+            None => MarketInputs { problems: vec![format!("{} has no ticker, so it has no market price", company.name)], ..Default::default() },
+        };
+        if let Some(more) = ticker.as_deref().and_then(saved_market)
+            && market.fill_from(more)
+        {
+            notes.push("Some or all market figures are the ones saved with the app on 23 Dec 2026. Each says so where it is used.".into());
+        }
+        market.problems.extend(notes);
+        let subject = match CompanyModel::build(&company, &statements, &market, &Options::default()) {
+            Ok(m) => Subject::Valued(m),
+            Err(e) => Subject::Filings(Book::filings(&company, &statements.clone().restated(market.splits.as_ref().map_or(&[], |x| &x.value))).map_err(refuse)?, e.to_string()),
+        };
+        Ok(Opened { subject, company, statements, origin })
+    }
+}
+
+impl Source for Library {
+    fn open(&self, query: &str) -> Result<Opened, Failure> {
+        self.load(query)
+    }
+
+    fn known(&self) -> Vec<(String, String)> {
+        let mut v: Vec<(String, String)> = KNOWN.iter().map(|k| (k.0.to_string(), k.2.to_string())).collect();
+        // The full list, if it has been fetched before.
+        let cache = Store::new(self.home.join("cache"), true, None);
+        for (t, _, name) in self.tickers(&cache).unwrap_or_default() {
+            if !KNOWN.iter().any(|k| k.0 == t) {
+                v.push((t, name));
+            }
+        }
+        v
+    }
+
+    fn set_contact(&self, contact: &str) -> Result<(), String> {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let clean: String = contact.chars().filter(|c| c.is_ascii() && !c.is_ascii_control()).collect();
+        if !clean.contains('@') {
+            return Err("SEC asks for a name and an email address".into());
+        }
+        let write = || -> std::io::Result<()> {
+            std::fs::create_dir_all(&self.home)?;
+            // Readable by this user only.
+            let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(self.home.join("contact.txt"))?;
+            // An older file keeps its own permissions unless told otherwise.
+            f.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
+            f.write_all(clean.trim().as_bytes())
+        };
+        write().map_err(|e| format!("The contact could not be saved: {e}"))?;
+        *self.contact.write().unwrap() = Some(clean.trim().to_string());
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn library(name: &str, offline: bool) -> Library {
+        let home = std::env::temp_dir().join(format!("tieout-load-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        Library::new(home, offline)
+    }
+    fn why(r: Result<Opened, Failure>) -> String {
+        match r {
+            Err(Failure::Other(e)) => e,
+            Err(Failure::NeedsContact) => "needs contact".into(),
+            Ok(o) => panic!("opened {}", o.company.name),
+        }
+    }
+
+    #[test]
+    fn every_saved_company_opens_offline_with_a_value_and_dated_assumptions() {
+        let l = library("saved", true);
+        for (t, ..) in SAVED {
+            let o = l.load(t).unwrap_or_else(|e| panic!("{t}: {}", match e { Failure::Other(e) => e, _ => "contact".into() }));
+            let m = o.subject.valued().unwrap();
+            let v = m.model.get(&m.start, m.keys.value);
+            assert!(v.is_finite() && v > 0.0, "{t} {v}");
+            assert!(m.warnings.iter().any(|w| w.contains("saved with the app")), "{:?}", m.warnings);
+            for key in ["RiskFree", "Price"] {
+                if let Some(c) = m.model.find(key) {
+                    let note = &m.model.cell(c).note;
+                    assert!(note.contains("2026") && note.contains("saved with the app"), "{t} {key}: {note}");
+                }
+            }
+        }
+        assert!(!l.home().exists(), "opening saved companies writes nothing");
+    }
+
+    #[test]
+    fn unknown_companies_say_what_to_do() {
+        let e = why(library("unknown", true).load("ZZZZ"));
+        assert!(e.contains("offline") && e.contains("SEC ticker list"), "{e}");
+        // Asked before anything is sent.
+        assert_eq!(why(library("contact", false).load("ZZZZ")), "needs contact");
+    }
+
+    #[test]
+    fn contact_is_private_and_can_be_deleted() {
+        use std::os::unix::fs::PermissionsExt;
+        let l = library("private", true);
+        assert!(l.set_contact("no address").is_err());
+        // Even over a file that others could read.
+        std::fs::create_dir_all(l.home()).unwrap();
+        std::fs::write(l.home().join("contact.txt"), "old").unwrap();
+        std::fs::set_permissions(l.home().join("contact.txt"), std::fs::Permissions::from_mode(0o644)).unwrap();
+        l.set_contact(" Jane Doe jane@example.com\r\nX-Injected: 1 ").unwrap();
+        let path = l.home().join("contact.txt");
+        let saved = std::fs::read_to_string(&path).unwrap();
+        assert!(saved.starts_with("Jane Doe jane@example.com") && !saved.contains(['\r', '\n']), "{saved:?}");
+        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        assert!(Library::new(l.home().into(), true).has_contact());
+        l.forget_contact().unwrap();
+        assert!(!path.exists() && !l.has_contact());
+    }
+
+    #[test]
+    fn damaged_cache_falls_back_to_the_saved_copy() {
+        let l = library("damaged", true);
+        let url = "https://data.sec.gov/api/xbrl/companyfacts/CIK0000021344.json";
+        l.store().put("SEC company facts", url, b"<html>Access denied</html>").unwrap();
+        let o = l.load("KO").unwrap_or_else(|_| panic!("KO did not open"));
+        assert!(o.origin.contains("saved with the app"), "{}", o.origin);
+    }
+}

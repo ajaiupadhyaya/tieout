@@ -1,0 +1,27 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+license = "MIT"
+
+[workspace.dependencies]
+tieout-engine = { path = "crates/engine" }
+tieout-data = { path = "crates/data" }
+tieout-models = { path = "crates/models" }
+tieout-tui = { path = "crates/tui" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+chrono = { version = "0.4", default-features = false, features = ["clock", "serde", "std"] }
+rust_decimal = "1"
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+panic = "unwind"
+
+[profile.dev]
+opt-level = 1

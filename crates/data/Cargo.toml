@@ -1,0 +1,16 @@
+[package]
+name = "tieout-data"
+description = "Filings and market data: fetch, cache, normalise, prove"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { version = "1", features = ["raw_value"] }
+chrono = { workspace = true }
+rust_decimal = { workspace = true }
+flate2 = "1"
+ureq = { version = "3", features = ["gzip"] }
+zip = { version = "7", default-features = false, features = ["deflate"] }
+calamine = { version = "0.30", features = ["dates"] }

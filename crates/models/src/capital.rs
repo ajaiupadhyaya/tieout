@@ -1,0 +1,161 @@
+use tieout_data::Line;
+use tieout_engine::{CellId, Expr, Unit, if_gt};
+
+use crate::company::Work;
+
+pub(crate) struct Capital {
+    pub price: CellId,
+    pub shares: CellId,
+    pub risk_free: CellId,
+    pub cost_of_equity: CellId,
+    pub cost_of_debt: CellId,
+    pub wacc: CellId,
+    pub wacc_shift: CellId,
+    pub marginal_tax: CellId,
+    pub debt: CellId,
+    /// Rough pre-tax cost of debt, for defaults set before the graph is evaluated.
+    pub debt_rate_guess: f64,
+    pub rough_wacc: f64,
+}
+
+impl Work<'_> {
+    pub fn capital(&mut self) -> Capital {
+        use Unit::*;
+        let m = self.market;
+        let dated = |source: &str, d: Option<chrono::NaiveDate>, stale: bool| {
+            let when = d.map(|d| format!(", {}", d.format("%-d %b %Y"))).unwrap_or_default();
+            format!("{source}{when}{}", if stale { " (old copy; the source could not be reached)" } else { "" })
+        };
+        const GAP: &str = "no source available; type a value";
+        let price = self.observed(
+            "Price", "Share price", PerShare, m.quote.as_ref().map(|q| q.value.price),
+            m.quote.as_ref().map_or(GAP.into(), |q| dated(&q.source, q.as_of, q.stale)),
+        );
+        let rf = m.curve.as_ref().map(|c| c.value.at(10.0));
+        let risk_free = self.observed(
+            "RiskFree", "Risk-free rate", Percent, rf,
+            m.curve.as_ref().map_or(GAP.into(), |c| format!("10-year yield, {}", dated(&c.source, c.as_of, c.stale))),
+        );
+        let premium = self.observed(
+            "EquityPremium", "Equity risk premium", Percent, m.equity_premium.as_ref().map(|e| e.value),
+            m.equity_premium.as_ref().map_or(GAP.into(), |e| dated(&e.source, e.as_of, e.stale)),
+        );
+        let unlevered = self.observed(
+            "UnleveredBeta", "Industry beta, unlevered", Number, m.industry.as_ref().map(|i| i.value.unlevered_beta),
+            m.industry.as_ref().map_or(GAP.into(), |i| {
+                format!("{}, {} firms, {}", i.value.name, i.value.firms, dated(&i.source, i.as_of, i.stale))
+            }),
+        );
+        let regression = m.beta.as_ref().map(|b| {
+            let note = format!(
+                "{}; raw {:.2} ± {:.2}, moved one third of the way to 1",
+                dated(&b.source, b.as_of, b.stale), b.value.raw, b.value.error
+            );
+            self.observed("RegressionBeta", "Beta from share prices", Number, Some(b.value.adjusted), note)
+        });
+        let marginal_tax = self.input("MarginalTax", None, "Marginal tax rate", Percent, "21% federal plus about 4% state", 0.25);
+
+        let latest = self.label(self.balance);
+        let year = self.label(self.s.last_annual());
+        let interest = self.line(Line::InterestExpense, "LTM").or_else(|| self.line(Line::InterestExpense, &year));
+        let count = self.s.shares_outstanding();
+        let shares = match &count {
+            Some(x) => self.filed("BasicShares", None, "Shares outstanding", Shares, x),
+            None => self.input("BasicShares", None, "Shares outstanding", Shares, GAP, f64::NAN),
+        };
+        let equity = self.formula("MarketCap", None, "Market value of equity", Money, "", price * shares);
+        // Some filers bundle finance leases into debt; count them once.
+        let bundled = [Line::ShortDebt, Line::LongDebt]
+            .iter()
+            .filter_map(|&l| self.opening(l, &latest))
+            .filter_map(|c| self.sources.get(&c))
+            .any(|s| s.facts.iter().any(|f| f.tag.contains("CapitalLease")));
+        let leases = self.opening(Line::FinanceLeases, &latest).filter(|_| !bundled);
+        let debt = match self.opening_debt(&latest) {
+            Some(d) => {
+                let e = leases.map_or(d.clone(), |l| d + l);
+                self.formula("Debt", None, "Debt & finance leases", Money, "book value; operating leases stay in operating costs", e)
+            }
+            // Absent and unreported look the same in the data, so do not assume zero
+            // for a company that pays interest.
+            None if interest.is_some() => {
+                self.warnings.push("Its debt is not reported in a form this app can read. Type it on the Capital screen to finish the valuation.".into());
+                self.input("Debt", None, "Debt & finance leases", Money, "not reported in a usable form; type a value", f64::NAN)
+            }
+            None => self.input("Debt", None, "Debt & finance leases", Money, "none reported, and no interest expense", 0.0),
+        };
+
+        let de = self.formula("DebtToEquity", None, "Debt ÷ equity, at market", Percent, "", debt / equity);
+        let relevered = self.formula("IndustryBeta", None, "Industry beta, at this leverage", Number, "Hamada: unlevered × (1 + (1 − tax) × debt ÷ equity)", unlevered * (1.0 + (1.0 - Expr::from(marginal_tax)) * de));
+        let beta = match regression {
+            Some(r) => {
+                let few = m.industry.as_ref().is_some_and(|i| i.value.firms < 10.0);
+                let (w, note) = if few {
+                    (0.5, "default: half, because the industry average covers fewer than ten firms")
+                } else {
+                    (1.0, "default: all, because an average of many firms has far less error than one regression")
+                };
+                let weight = self.input("BetaWeight", None, "Weight on industry beta", Percent, note, w);
+                self.formula("Beta", None, "Beta", Number, "", weight * relevered + (1.0 - Expr::from(weight)) * r)
+            }
+            None => self.formula("Beta", None, "Beta", Number, "industry only; no price history for a regression", relevered),
+        };
+        let cost_of_equity = self.formula("CostOfEquity", None, "Cost of equity", Percent, "capital asset pricing model", risk_free + beta * premium);
+        if let Some(f) = &m.factors {
+            let [mk, size, value, profit, invest] = f.value.regression.slopes[..] else { unreachable!() };
+            let note = format!(
+                "cross-check only; {}: market {mk:.2}, size {size:.2}, value {value:.2}, profitability {profit:.2}, investment {invest:.2}, each priced at its average since 1963; {} days",
+                dated(&f.source, f.as_of, f.stale), f.value.days
+            );
+            let p = self.observed("FactorPremium", "Five-factor premium", Percent, Some(f.value.premium), note);
+            self.formula("FactorCostOfEquity", None, "Cost of equity, five factors", Percent, "cross-check only; not used in the valuation", risk_free + p);
+        }
+
+        // Rating from interest coverage.
+        let ebit = self.line(Line::OperatingIncome, "LTM");
+        let note = match interest {
+            Some(_) if self.line(Line::InterestExpense, "LTM").is_some() => "last twelve months",
+            Some(_) => "last full year; the latest quarterly report does not give it",
+            None => "interest is not reported, so it is estimated as debt × the risk-free rate",
+        };
+        let interest = interest.map_or(debt * risk_free, Expr::from);
+        let coverage = match ebit {
+            Some(e) => {
+                let i = self.formula("CoverageInterest", None, "Interest for coverage", Money, note, interest);
+                // A company without interest to pay has the best rating, not an error.
+                self.formula("InterestCoverage", None, "Interest coverage", Multiple, "operating income over interest, last twelve months; capped at 100", if_gt(i, 0.0, tieout_engine::min(e / i, 100.0), 100.0))
+            }
+            None => self.input("InterestCoverage", None, "Interest coverage", Multiple, GAP, f64::NAN),
+        };
+        let spread = match &m.spreads {
+            Some(t) => {
+                let rows = &t.value.rows;
+                let e = rows[1..].iter().fold(Expr::Num(rows[0].2), |below, r| if_gt(coverage, r.0 - 1e-9, r.2, below));
+                let note = format!("rating implied by coverage, {}", dated(&t.source, t.as_of, t.stale));
+                self.formula("DebtSpread", None, "Default spread", Percent, &note, e)
+            }
+            None => self.input("DebtSpread", None, "Default spread", Percent, GAP, f64::NAN),
+        };
+        let cost_of_debt = self.formula("CostOfDebt", None, "Cost of debt, before tax", Percent, "", risk_free + spread);
+        let share = self.formula("EquityShare", None, "Equity share of capital", Percent, "at market value", equity / (equity + debt));
+        let wacc_shift = self.input("WaccShift", None, "Discount rate adjustment", Percent, "your own addition to the computed rate", 0.0);
+        let wacc = self.formula(
+            "Wacc", None, "Cost of capital", Percent, "weighted average of equity and after-tax debt",
+            share * cost_of_equity + (1.0 - Expr::from(share)) * cost_of_debt * (1.0 - Expr::from(marginal_tax)) + wacc_shift,
+        );
+        let base = rf.unwrap_or(0.045);
+        Capital {
+            price,
+            shares,
+            risk_free,
+            cost_of_equity,
+            cost_of_debt,
+            wacc,
+            wacc_shift,
+            marginal_tax,
+            debt,
+            debt_rate_guess: base + 0.01,
+            rough_wacc: base + m.equity_premium.as_ref().map_or(0.045, |e| e.value) * m.industry.as_ref().map_or(1.0, |i| i.value.unlevered_beta),
+        }
+    }
+}

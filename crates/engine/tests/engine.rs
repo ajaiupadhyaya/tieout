@@ -1,0 +1,205 @@
+use tieout_engine::*;
+
+/// Small deterministic generator so failures reproduce.
+struct Rng(u64);
+impl Rng {
+    fn next(&mut self) -> f64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        (self.0 >> 11) as f64 / (1u64 << 53) as f64
+    }
+    fn below(&mut self, n: usize) -> usize {
+        ((self.next() * n as f64) as usize).min(n - 1)
+    }
+}
+
+fn close(a: f64, b: f64, tol: f64) -> bool {
+    (a - b).abs() <= tol * a.abs().max(b.abs()).max(1.0)
+}
+
+fn input(b: &mut Builder, key: &str, v: f64) -> CellId {
+    b.input(Meta::new(key, key, Unit::Number), v)
+}
+fn formula(b: &mut Builder, key: &str, e: impl Into<Expr>) -> CellId {
+    b.formula(Meta::new(key, key, Unit::Number), e)
+}
+
+fn random_model(seed: u64) -> (Model, Vec<CellId>) {
+    let mut r = Rng(seed);
+    let mut b = Builder::new();
+    let inputs: Vec<_> = (0..12).map(|i| input(&mut b, &format!("i{i}"), r.next() * 4.0 - 1.0)).collect();
+    let mut all = inputs.clone();
+    for i in 0..150 {
+        let (p, q, s) = (all[r.below(all.len())], all[r.below(all.len())], all[r.below(all.len())]);
+        let e = match r.below(7) {
+            0 => p + q,
+            1 => p - q,
+            2 => (p * q) * 0.3,
+            3 => Expr::from(p) / (q * q + 1.0),
+            4 => max(p, q),
+            5 => if_gt(p, q, s, s * 0.5),
+            _ => sum([p.into(), q.into(), s.into()]) * 0.4,
+        };
+        all.push(formula(&mut b, &format!("f{i}"), e));
+    }
+    (b.build().unwrap(), inputs)
+}
+
+#[test]
+fn edit_equals_full_recompute() {
+    for seed in 1..40 {
+        let (m, inputs) = random_model(seed * 7919);
+        let mut r = Rng(seed + 99);
+        let mut live = m.state();
+        let mut wanted: Vec<f64> = inputs.iter().map(|&i| m.get(&live, i)).collect();
+        for _ in 0..30 {
+            let k = r.below(inputs.len());
+            wanted[k] = r.next() * 6.0 - 3.0;
+            m.set(&mut live, &[(inputs[k], wanted[k])]);
+        }
+        let mut fresh = m.state();
+        let edits: Vec<_> = inputs.iter().copied().zip(wanted).collect();
+        m.set(&mut fresh, &edits);
+        for c in m.ids() {
+            assert_eq!(m.get(&live, c).to_bits(), m.get(&fresh, c).to_bits(), "{}", m.cell(c).key);
+        }
+    }
+}
+
+#[test]
+fn edit_reports_only_changed_cells() {
+    let mut b = Builder::new();
+    let a = input(&mut b, "a", 1.0);
+    let z = input(&mut b, "z", 5.0);
+    let twice = formula(&mut b, "twice", a * 2.0);
+    let floor = formula(&mut b, "floor", max(a, 10.0));
+    let other = formula(&mut b, "other", z + 1.0);
+    let m = b.build().unwrap();
+    let mut s = m.state();
+    let changed = m.set(&mut s, &[(a, 3.0)]);
+    assert!(changed.contains(&a) && changed.contains(&twice));
+    assert!(!changed.contains(&floor) && !changed.contains(&other));
+    assert!(m.set(&mut s, &[(a, 3.0)]).is_empty());
+}
+
+#[test]
+fn undeclared_loop_is_build_error() {
+    let mut b = Builder::new();
+    let x = b.forward(Meta::new("x", "x", Unit::Number));
+    let y = formula(&mut b, "y", x * 0.5 + 1.0);
+    b.define(x, y + 1.0);
+    match b.build() {
+        Err(BuildError::UndeclaredLoop(keys)) => {
+            assert!(keys.contains(&"x".to_string()) && keys.contains(&"y".to_string()))
+        }
+        other => panic!("expected loop error, got {:?}", other.map(|_| ())),
+    }
+}
+
+/// Interest earned on average cash: closing = opening + flow + rate * (opening + closing) / 2.
+fn interest_loop() -> (Model, [CellId; 4]) {
+    let mut b = Builder::new();
+    let open = input(&mut b, "open", 1000.0);
+    let flow = input(&mut b, "flow", 250.0);
+    let rate = input(&mut b, "rate", 0.06);
+    let interest = b.tear(Meta::new("interest", "interest", Unit::Money), 0.0);
+    let end = formula(&mut b, "end", open + flow + interest);
+    b.define(interest, rate * (open + end) / 2.0);
+    (b.build().unwrap(), [open, flow, rate, end])
+}
+
+#[test]
+fn declared_loop_matches_closed_form() {
+    let (m, [_, _, rate, end]) = interest_loop();
+    let mut s = m.state();
+    for r in [0.06, 0.12, 0.0] {
+        m.set(&mut s, &[(rate, r)]);
+        let exact = (1000.0 * (1.0 + r / 2.0) + 250.0) / (1.0 - r / 2.0);
+        assert!(close(m.get(&s, end), exact, 1e-11), "{} vs {exact}", m.get(&s, end));
+    }
+    assert!(m.loop_errors(&s).is_empty());
+}
+
+#[test]
+fn divergent_loop_is_error_and_nan() {
+    let (m, [_, _, rate, end]) = interest_loop();
+    let mut s = m.state();
+    m.set(&mut s, &[(rate, 2.5)]);
+    assert!(m.get(&s, end).is_nan());
+    assert_eq!(m.loop_errors(&s), vec!["interest".to_string()]);
+    m.set(&mut s, &[(rate, 0.06)]);
+    assert!(m.get(&s, end).is_finite() && m.loop_errors(&s).is_empty());
+}
+
+#[test]
+fn gradient_matches_bumps() {
+    for seed in 1..20 {
+        let (m, inputs) = random_model(seed * 104729);
+        let s = m.state();
+        let out = m.ids().last().unwrap();
+        let g = m.gradient(&s, out);
+        for &i in &inputs {
+            let v = m.get(&s, i);
+            let at = |x: f64| { let mut t = s.clone(); m.set(&mut t, &[(i, x)]); m.get(&t, out) };
+            let h = 1e-6;
+            let (up, down) = ((at(v + h) - at(v)) / h, (at(v) - at(v - h)) / h);
+            // At a kink the two sides differ; the gradient must equal one of them.
+            assert!(close(g[i.index()], up, 1e-4) || close(g[i.index()], down, 1e-4), "{} vs {up}/{down}", g[i.index()]);
+        }
+    }
+}
+
+#[test]
+fn gradient_passes_through_solved_loops() {
+    let (m, [open, flow, rate, end]) = interest_loop();
+    let s = m.state();
+    let g = m.gradient(&s, end);
+    let r = 0.06;
+    let d = 1.0 - r / 2.0;
+    let e = (1000.0 * (1.0 + r / 2.0) + 250.0) / d;
+    assert!(close(g[open.index()], (1.0 + r / 2.0) / d, 1e-10));
+    assert!(close(g[flow.index()], 1.0 / d, 1e-10));
+    assert!(close(g[rate.index()], (500.0 + e / 2.0) / d, 1e-10));
+}
+
+#[test]
+fn errors_propagate_instead_of_vanishing() {
+    let mut b = Builder::new();
+    let a = input(&mut b, "a", 0.0);
+    let bad = formula(&mut b, "bad", Expr::from(1.0) / a);
+    let hidden = [
+        formula(&mut b, "min", min(bad, 3.0)),
+        formula(&mut b, "max", max(3.0, bad)),
+        formula(&mut b, "if", if_gt(bad, 0.0, 1.0, 2.0)),
+        formula(&mut b, "sum", sum([bad.into(), 1.0.into()])),
+    ];
+    let m = b.build().unwrap();
+    let s = m.state();
+    for h in hidden {
+        assert!(m.get(&s, h).is_nan(), "{} hid an error", m.cell(h).key);
+    }
+}
+
+#[test]
+fn goal_seek_finds_root_or_says_no_root() {
+    let mut b = Builder::new();
+    let g = input(&mut b, "g", 0.05);
+    let v = formula(&mut b, "v", pow(Expr::from(1.0) + g, 5.0) * 100.0);
+    let m = b.build().unwrap();
+    let s = m.state();
+    let x = m.goal_seek(&s, g, v, 200.0, -0.5, 1.0).unwrap();
+    assert!(close(x, 2f64.powf(0.2) - 1.0, 1e-11));
+    assert_eq!(m.goal_seek(&s, g, v, -5.0, -0.5, 1.0), Err(SolveError::NoSolution));
+}
+
+#[test]
+fn duplicate_keys_and_missing_definitions_are_rejected() {
+    let mut b = Builder::new();
+    input(&mut b, "a", 0.0);
+    input(&mut b, "a", 1.0);
+    assert!(matches!(b.build(), Err(BuildError::DuplicateKey(k)) if k == "a"));
+    let mut b = Builder::new();
+    b.forward(Meta::new("x", "x", Unit::Number));
+    assert!(matches!(b.build(), Err(BuildError::Undefined(k)) if k == "x"));
+}

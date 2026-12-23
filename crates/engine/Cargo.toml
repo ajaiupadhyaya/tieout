@@ -1,0 +1,6 @@
+[package]
+name = "tieout-engine"
+description = "Formula graph: incremental evaluation, declared loops, gradients, goal seek"
+version.workspace = true
+edition.workspace = true
+license.workspace = true

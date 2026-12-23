@@ -1,0 +1,18 @@
+[package]
+name = "tieout-models"
+description = "Linked company models: statements, forecast, cost of capital, DCF"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+tieout-engine = { workspace = true }
+tieout-data = { workspace = true }
+rust_decimal = { workspace = true }
+chrono = { workspace = true }
+rust_xlsxwriter = "0.99"
+zip = { version = "7", default-features = false, features = ["deflate"] }
+
+[dev-dependencies]
+serde_json = { workspace = true }
+flate2 = "1"

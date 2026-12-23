@@ -1,0 +1,18 @@
+[package]
+name = "tieout-tui"
+description = "The terminal app: screens, keys and drawing"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+tieout-engine = { workspace = true }
+tieout-data = { workspace = true }
+tieout-models = { workspace = true }
+chrono = { workspace = true }
+ratatui = "0.30.2"
+signal-hook = "0.3"
+
+[dev-dependencies]
+serde_json = { workspace = true }
+flate2 = "1"
