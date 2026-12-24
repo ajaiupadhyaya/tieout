@@ -1220,7 +1220,7 @@ fn finish(bytes: &[u8], tables: &[DataTable]) -> Result<Vec<u8>, ExportError> {
     let mut done = 0;
     for i in 0..zip.len() {
         let mut f = zip.by_index(i)?;
-        let name = f.name().to_string();
+        let name = f.name()?.into_owned();
         let mut data = vec![];
         f.read_to_end(&mut data)?;
         let here: Vec<&DataTable> = tables.iter().filter(|t| name == format!("xl/worksheets/sheet{}.xml", t.sheet + 1)).collect();
