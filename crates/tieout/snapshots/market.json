@@ -3,14 +3,15 @@
   "treasury": [[0.25, 0.0446], [2, 0.0486], [5, 0.0487], [10, 0.0503], [30, 0.0542]],
   "equity_premium": 0.0397,
   "equity_premium_date": "2026-12-01",
-  "debt_spreads": [["B1/B+", 0.0275], ["B3/B-", 0.0509], ["Caa/CCC", 0.0885]],
+  "ratings": [[-100000, "D2/D", 0.19], [0.2, "C2/C", 0.16], [0.65, "Ca2/CC", 0.1261], [0.8, "Caa/CCC", 0.0885], [1.25, "B3/B-", 0.0509], [1.5, "B2/B", 0.0321], [1.75, "B1/B+", 0.0275], [2, "Ba2/BB", 0.0184], [2.25, "Ba1/BB+", 0.0138], [2.5, "Baa2/BBB", 0.0111], [3, "A3/A-", 0.0089], [4.25, "A2/A", 0.0078], [5.5, "A1/A+", 0.007], [6.5, "Aa2/AA", 0.0055], [8.5, "Aaa/AAA", 0.004]],
   "splits": { "AAPL": [["2020-08-31", 4]] },
   "companies": {
-    "KO": { "price": 93.59, "year": [67.54, 99.48], "industry": "Beverage (Soft)", "firms": 27, "unlevered_beta": 0.58, "beta": 0.31, "beta_error": 0.06, "weeks": 259, "rating": "Aaa/AAA", "spread": 0.004 },
-    "AAPL": { "price": 342.43, "year": [246.63, 358.54], "industry": "Computers/Peripherals", "firms": 36, "unlevered_beta": 1.32, "beta": 1.07, "beta_error": 0.07, "weeks": 259, "rating": "Aaa/AAA", "spread": 0.004 },
-    "MSFT": { "price": 460.21, "year": [352.83, 555.80], "industry": "Software (System & Application)", "firms": 309, "unlevered_beta": 1.25, "beta": 1.08, "beta_error": 0.08, "weeks": 259, "rating": "Aaa/AAA", "spread": 0.004 },
-    "HD": { "price": 331.41, "year": [281.15, 391.05], "industry": "Retail (Building Supply)", "firms": 14, "unlevered_beta": 1.32, "beta": 0.83, "beta_error": 0.08, "weeks": 259, "rating": "Aaa/AAA", "spread": 0.004 },
-    "NUE": { "price": 274.08, "year": [158.58, 277.65], "industry": "Steel", "firms": 19, "unlevered_beta": 0.94, "beta": 1.26, "beta_error": 0.12, "weeks": 259, "rating": "Aaa/AAA", "spread": 0.004 },
-    "DAL": { "price": 83.60, "year": [57.94, 93.66], "industry": "Air Transport", "firms": 23, "unlevered_beta": 0.76, "beta": 1.16, "beta_error": 0.12, "weeks": 259, "rating": "A1/A+", "spread": 0.007 }
+    "KO": { "price": 93.59, "year": [67.54, 99.48], "volatility": 0.189, "industry": "Beverage (Soft)", "firms": 27, "unlevered_beta": 0.58, "levered_beta": 0.64, "beta": 0.31, "beta_error": 0.06, "weeks": 259 },
+    "AAPL": { "price": 342.43, "year": [246.63, 358.54], "volatility": 0.254, "industry": "Computers/Peripherals", "firms": 36, "unlevered_beta": 1.32, "levered_beta": 1.35, "beta": 1.07, "beta_error": 0.07, "weeks": 259 },
+    "MSFT": { "price": 460.21, "year": [352.83, 555.80], "volatility": 0.348, "industry": "Software (System & Application)", "firms": 309, "unlevered_beta": 1.25, "levered_beta": 1.28, "beta": 1.08, "beta_error": 0.08, "weeks": 259 },
+    "HD": { "price": 331.41, "year": [281.15, 391.05], "volatility": 0.268, "industry": "Retail (Building Supply)", "firms": 14, "unlevered_beta": 1.32, "levered_beta": 1.54, "beta": 0.83, "beta_error": 0.08, "weeks": 259 },
+    "NUE": { "price": 274.08, "year": [158.58, 277.65], "volatility": 0.341, "industry": "Steel", "firms": 19, "unlevered_beta": 0.94, "levered_beta": 1.06, "beta": 1.26, "beta_error": 0.12, "weeks": 259 },
+    "DAL": { "price": 83.60, "year": [57.94, 93.66], "volatility": 0.397, "industry": "Air Transport", "firms": 23, "unlevered_beta": 0.76, "levered_beta": 1.19, "beta": 1.16, "beta_error": 0.12, "weeks": 259 },
+    "JPM": { "price": 308.99, "year": [282.84, 365.18], "volatility": 0.227, "industry": "Bank (Money Center)", "firms": 15, "unlevered_beta": 0.44, "levered_beta": 0.76, "beta": 1.02, "beta_error": 0.07, "weeks": 259 }
   }
 }

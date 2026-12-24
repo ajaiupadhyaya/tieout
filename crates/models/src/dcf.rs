@@ -141,21 +141,7 @@ impl Work<'_> {
         let to_date = |e: Expr| e * pow(1.0 + Expr::from(cap.cost_of_equity), elapsed) + dividends * elapsed;
         let equity_now = self.formula("EquityValue", None, "Equity value", Money, &note, to_date(equity.into()));
 
-        // Dilution by the treasury stock method, at the value per share itself.
-        let (unvested, options) = self.awards();
-        let value = match options {
-            None => {
-                let d = self.formula("DilutedCount", None, "Diluted shares", Shares, "shares outstanding plus unvested awards", unvested.map_or(Expr::from(cap.shares), |u| cap.shares + u));
-                self.formula("ValuePerShare", None, "Value per share", PerShare, "", equity_now / d)
-            }
-            Some((count, strike)) => {
-                let extra = self.tear("OptionShares", None, "Shares from options", Shares, "treasury stock method at the value per share; solved together with it");
-                let d = self.formula("DilutedCount", None, "Diluted shares", Shares, "shares outstanding, unvested awards and in-the-money options", unvested.map_or(Expr::from(cap.shares), |u| cap.shares + u) + extra);
-                let v = self.formula("ValuePerShare", None, "Value per share", PerShare, "", equity_now / d);
-                self.b.define(extra, if_gt(v, strike, count * (1.0 - strike / v), 0.0));
-                v
-            }
-        };
+        let value = self.per_share(cap.shares, equity_now);
         let diluted = self.find_plain("DilutedCount");
         let upside = self.formula("Upside", None, "Value over price", Percent, "", value / cap.price - 1.0);
 
@@ -211,6 +197,26 @@ impl Work<'_> {
             enterprise,
             exit_value,
             exit_multiple,
+        }
+    }
+
+    /// Value per share, with awards and options counted in.
+    pub fn per_share(&mut self, shares: tieout_engine::CellId, equity_now: tieout_engine::CellId) -> tieout_engine::CellId {
+        use Unit::*;
+        // Dilution by the treasury stock method, at the value per share itself.
+        let (unvested, options) = self.awards();
+        match options {
+            None => {
+                let d = self.formula("DilutedCount", None, "Diluted shares", Shares, "shares outstanding plus unvested awards", unvested.map_or(Expr::from(shares), |u| shares + u));
+                self.formula("ValuePerShare", None, "Value per share", PerShare, "", equity_now / d)
+            }
+            Some((count, strike)) => {
+                let extra = self.tear("OptionShares", None, "Shares from options", Shares, "treasury stock method at the value per share; solved together with it");
+                let d = self.formula("DilutedCount", None, "Diluted shares", Shares, "shares outstanding, unvested awards and in-the-money options", unvested.map_or(Expr::from(shares), |u| shares + u) + extra);
+                let v = self.formula("ValuePerShare", None, "Value per share", PerShare, "", equity_now / d);
+                self.b.define(extra, if_gt(v, strike, count * (1.0 - strike / v), 0.0));
+                v
+            }
         }
     }
 

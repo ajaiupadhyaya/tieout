@@ -174,12 +174,13 @@ impl Work<'_> {
             };
             let g = self.input("GrowthRate", here, "Revenue growth", Percent, note, g);
             let r0 = self.line(Line::Revenue, &open).unwrap();
-            let rev = self.formula(Line::Revenue.key(), here, Line::Revenue.label(), Money, "", r0 * (1.0 + g + growth_shift));
+            let (growth_shock, margin_shock) = self.shocks(p);
+            let rev = self.formula(Line::Revenue.key(), here, Line::Revenue.label(), Money, "", r0 * (1.0 + g + growth_shift + growth_shock));
             let mut spent = vec![];
             for &(n, l) in &costs {
                 let key = format!("{}Rate", l.key());
                 let r = self.input(&key, here, &format!("{} ÷ revenue", l.label()), Percent, if i == 0 && split_so_far.is_some() && !splits.is_empty() { rate_note(0) } else { &cost_note }, cost_rate(n, i));
-                let e = if l == Line::OtherOperating { rev * (r - margin_shift) } else { rev * r };
+                let e = if l == Line::OtherOperating { rev * (r - margin_shift - margin_shock) } else { rev * r };
                 let c = self.formula(l.key(), here, l.label(), Money, "", e);
                 spent.push(c);
             }
@@ -212,7 +213,7 @@ impl Work<'_> {
                 e = e - extra;
             }
             if !has_other {
-                e = e + rev * margin_shift;
+                e = e + rev * (margin_shift + margin_shock);
             }
             let oi = self.formula(Line::OperatingIncome.key(), here, Line::OperatingIncome.label(), Money, "", e);
 

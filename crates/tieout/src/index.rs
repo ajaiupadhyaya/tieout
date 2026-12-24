@@ -37,7 +37,7 @@ const PEERS: usize = 6;
 
 /// Companies in the same line of business, closest in size first. `revenue` is in millions.
 pub fn peers(cik: u64, sic: u32, revenue: f64) -> Vec<String> {
-    let comparable = |sic| Template::from_sic(sic).unsupported().is_none();
+    let comparable = |sic| Template::from_sic(sic) == Template::Industrial;
     if !comparable(sic) || revenue.is_nan() || revenue <= 0.0 {
         return vec![];
     }
@@ -86,7 +86,7 @@ mod tests {
         assert!(!ko.contains(&"KO".to_string()));
         assert!(near("DAL").iter().any(|x| x == "UAL"), "{:?}", near("DAL"));
         assert!(near("NUE").iter().any(|x| x == "STLD"), "{:?}", near("NUE"));
-        // A bank is not valued, and is nobody's peer.
+        // Banks have no EBITDA to compare.
         assert!(peers(19617, 6021, 180_000.0).is_empty());
         assert!(peers(0, 2080, f64::NAN).is_empty());
     }

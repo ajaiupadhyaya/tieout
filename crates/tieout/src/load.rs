@@ -13,7 +13,7 @@ use tieout_tui::{Failure, Opened, Source, Subject};
 
 use crate::index;
 
-/// Companies to start with. The first six also ship with their data.
+/// Companies to start with. The first seven also ship with their data.
 const KNOWN: [(&str, u64, &str); 18] = [
     ("KO", 21344, "Coca-Cola"),
     ("AAPL", 320193, "Apple"),
@@ -21,12 +21,12 @@ const KNOWN: [(&str, u64, &str); 18] = [
     ("HD", 354950, "Home Depot"),
     ("NUE", 73309, "Nucor"),
     ("DAL", 27904, "Delta Air Lines"),
+    ("JPM", 19617, "JPMorgan Chase"),
     ("CAT", 18230, "Caterpillar"),
     ("COST", 909832, "Costco"),
     ("F", 37996, "Ford"),
     ("GOOGL", 1652044, "Alphabet"),
     ("HCA", 860730, "HCA Healthcare"),
-    ("JPM", 19617, "JPMorgan Chase"),
     ("NFLX", 1065280, "Netflix"),
     ("O", 726728, "Realty Income"),
     ("PFE", 78003, "Pfizer"),
@@ -41,9 +41,9 @@ macro_rules! saved {
     };
 }
 type Saved = (&'static str, &'static [u8], &'static [u8]);
-static SAVED: &[Saved] = saved!["KO", "AAPL", "MSFT", "HD", "NUE", "DAL"];
+static SAVED: &[Saved] = saved!["KO", "AAPL", "MSFT", "HD", "NUE", "DAL", "JPM"];
 static SAVED_MARKET: &str = include_str!("../snapshots/market.json");
-/// The peers of those six, in brief, for use without a connection.
+/// The peers of the six that are not a bank, in brief, for use without a connection.
 static SAVED_PARTIES: &str = include_str!("../snapshots/parties.json");
 
 #[derive(Deserialize)]
@@ -52,8 +52,8 @@ struct SavedMarket {
     treasury: Vec<(f64, f64)>,
     equity_premium: f64,
     equity_premium_date: chrono::NaiveDate,
-    /// The ratings that buyout debt is priced from.
-    debt_spreads: Vec<(String, f64)>,
+    /// Lowest interest cover for each rating, and its default spread.
+    ratings: Vec<(f64, String, f64)>,
     companies: std::collections::HashMap<String, SavedCompany>,
     splits: std::collections::HashMap<String, Vec<(chrono::NaiveDate, f64)>>,
 }
@@ -61,14 +61,20 @@ struct SavedMarket {
 struct SavedCompany {
     price: f64,
     year: (f64, f64),
+    volatility: f64,
     industry: String,
     firms: f64,
     unlevered_beta: f64,
+    /// Only banks need it.
+    #[serde(default = "unknown")]
+    levered_beta: f64,
     beta: f64,
     beta_error: f64,
     weeks: usize,
-    rating: String,
-    spread: f64,
+}
+
+fn unknown() -> f64 {
+    f64::NAN
 }
 
 /// The single dated market figures kept for a company that ships with the app.
@@ -79,15 +85,12 @@ fn saved_market(ticker: &str) -> Option<MarketInputs> {
         Some(Observed { value, source: format!("{source}, saved with the app"), as_of: Some(as_of), stale: false })
     }
     let date = m.date;
-    // Only the company's own rating can be looked up by coverage; the others by name.
-    let mut spreads = vec![(f64::MIN, c.rating, c.spread)];
-    spreads.extend(m.debt_spreads.into_iter().map(|(name, x)| (f64::INFINITY, name, x)));
     Some(MarketInputs {
-        quote: kept(Quote { price: c.price, date, currency: "USD".into(), history: vec![], range: Some(c.year) }, "Yahoo Finance", date),
+        quote: kept(Quote { price: c.price, date, currency: "USD".into(), history: vec![], range: Some(c.year), volatility: Some(c.volatility) }, "Yahoo Finance", date),
         curve: kept(Curve { date, points: m.treasury }, "US Treasury daily par yields", date),
         equity_premium: kept(m.equity_premium, "Damodaran implied equity premium", m.equity_premium_date),
-        spreads: kept(SpreadTable { updated: None, rows: spreads }, "Damodaran ratings and spreads", date),
-        industry: kept(IndustryBeta { name: c.industry, firms: c.firms, unlevered_beta: c.unlevered_beta }, "Damodaran industry averages", date),
+        spreads: kept(SpreadTable { updated: None, rows: m.ratings }, "Damodaran ratings and spreads", date),
+        industry: kept(IndustryBeta { name: c.industry, firms: c.firms, unlevered_beta: c.unlevered_beta, levered_beta: c.levered_beta }, "Damodaran industry averages", date),
         beta: kept(
             Beta { raw: c.beta, adjusted: c.beta * 2.0 / 3.0 + 1.0 / 3.0, error: c.beta_error, r2: f64::NAN, weeks: c.weeks },
             "weekly returns against the S&P 500, Yahoo Finance",
@@ -193,6 +196,9 @@ impl Library {
     fn brief(&self, ticker: &str) -> Result<Party, Failure> {
         let why = match self.load(ticker) {
             Ok(o) => match o.subject {
+                Subject::Valued(m) if m.is_bank() => {
+                    return Err(Failure::Other(format!("{ticker} is a bank. Peers and mergers here compare enterprise value and EBITDA, which banks do not have")));
+                }
                 Subject::Valued(m) => {
                     let mut p = Party::from_model(&m);
                     p.saved = o.origin.contains("saved with the app");
@@ -409,6 +415,10 @@ mod tests {
         for (t, ..) in SAVED {
             let o = l.load(t).unwrap_or_else(|_| panic!("{t} did not open"));
             let m = o.subject.valued().unwrap();
+            if m.is_bank() {
+                assert!(l.suggest(&o.company, 1e11).is_empty(), "{t}");
+                continue;
+            }
             let revenue = m.model.get(&m.start, m.model.find("Revenue.LTM").unwrap());
             let found: Vec<Party> = l.suggest(&o.company, revenue).iter().filter_map(|p| l.party(p).ok()).collect();
             assert!(found.len() == 6, "{t} has {:?}", found.iter().map(|p| &p.ticker).collect::<Vec<_>>());
@@ -419,7 +429,7 @@ mod tests {
         }
         let e = l.party("ZZZZ");
         assert!(matches!(e, Err(Failure::Other(e)) if e.contains("offline")));
-        assert!(matches!(l.party("JPM"), Err(Failure::Other(_))));
+        assert!(matches!(l.party("JPM"), Err(Failure::Other(e)) if e.contains("is a bank")));
     }
 
     #[test]

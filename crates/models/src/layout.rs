@@ -17,6 +17,11 @@ pub enum SheetId {
     Buyout,
     Merger,
     Range,
+    Credit,
+    Risk,
+    Options,
+    /// Has no rows: it compares models of the past, which are not part of this one.
+    Hindcast,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -81,7 +86,7 @@ fn list(m: &Model, spec: &[(&str, Style)]) -> Vec<Row> {
         .collect()
 }
 
-pub(crate) fn sheets(m: &Model, actual: &[String], interim: &[String], forecast: &[String], ticker: &str, others: &[Party], buyout: &[String], merger: &[String], target: Option<&str>) -> Vec<Sheet> {
+pub(crate) fn sheets(m: &Model, actual: &[String], interim: &[String], forecast: &[String], ticker: &str, others: &[Party], buyout: &[String], merger: &[String], credit: Option<&[String]>, target: Option<&str>) -> Vec<Sheet> {
     let mut filed: Vec<(&str, Style)> = vec![];
     for (section, name) in [
         (Section::Income, "Income statement"),
@@ -109,10 +114,20 @@ pub(crate) fn sheets(m: &Model, actual: &[String], interim: &[String], forecast:
     let shown = &actual[actual.len().saturating_sub(3)..];
     let mut columns = shown.to_vec();
     columns.extend_from_slice(forecast);
-    let plan = Sheet { id: SheetId::Forecast, title: "Forecast", rows: table(m, &columns, FORECAST), actual: shown.len(), columns, terms: 0 };
-    let capital = Sheet { id: SheetId::Capital, title: "Capital", columns: vec![], actual: 0, rows: list(m, CAPITAL), terms: usize::MAX };
-    let value = Sheet { id: SheetId::Value, title: "Value", columns: vec![], actual: 0, rows: list(m, VALUE), terms: usize::MAX };
-    vec![filings, plan, capital, value, peers(m, ticker, others, buyout.get(1).map_or("", |s| s)), deal(m, SheetId::Buyout, "LBO", 1, buyout, BUYOUT, SCHEDULE, None), deal(m, SheetId::Merger, "Merger", 0, merger, MERGER, COMBINED, target), range(m)]
+    let bank = m.find("OpeningCommon").is_some();
+    let (yearly, rates, worth) = if bank { (BANK_FORECAST, BANK_CAPITAL, BANK_VALUE) } else { (FORECAST, CAPITAL, VALUE) };
+    let plan = Sheet { id: SheetId::Forecast, title: "Forecast", rows: table(m, &columns, yearly), actual: shown.len(), columns, terms: 0 };
+    let capital = Sheet { id: SheetId::Capital, title: "Capital", columns: vec![], actual: 0, rows: list(m, rates), terms: usize::MAX };
+    let value = Sheet { id: SheetId::Value, title: "Value", columns: vec![], actual: 0, rows: list(m, worth), terms: usize::MAX };
+    let risk = deal(m, SheetId::Risk, "Risk", 0, forecast, RISK, LUCK, None);
+    let hindcast = Sheet { id: SheetId::Hindcast, title: "Hindcast", columns: vec![], actual: 0, rows: vec![], terms: 0 };
+    if bank {
+        return vec![filings, plan, capital, value, risk, hindcast];
+    }
+    let options = Sheet { id: SheetId::Options, title: "Options", columns: vec![], actual: 0, rows: list(m, OPTIONS), terms: usize::MAX };
+    let years = credit.map_or(vec![], |past| past.iter().chain(forecast).cloned().collect::<Vec<_>>());
+    let lending = deal(m, SheetId::Credit, "Credit", credit.map_or(0, |past| past.len()), &years, CREDIT, LENDING, None);
+    vec![filings, plan, capital, value, peers(m, ticker, others, buyout.get(1).map_or("", |s| s)), deal(m, SheetId::Buyout, "LBO", 1, buyout, BUYOUT, SCHEDULE, None), deal(m, SheetId::Merger, "Merger", 0, merger, MERGER, COMBINED, target), range(m), lending, risk, options, hindcast]
 }
 
 /// One row per method of valuing the shares, in the order they are drawn.
@@ -152,6 +167,86 @@ fn deal(m: &Model, id: SheetId, title: &'static str, actual: usize, columns: &[S
     rows.extend(table(m, columns, years));
     Sheet { id, title, actual, columns: columns.to_vec(), rows, terms }
 }
+
+const CREDIT: &[(&str, Style)] = &[
+    ("Where it stands", Heading),
+    ("Debt", Plain),
+    ("InterestCoverage", Plain),
+    ("DebtSpread", Plain),
+    ("DefaultRate", Ratio),
+    ("AltmanWorking", Ratio),
+    ("AltmanRetained", Ratio),
+    ("AltmanProfit", Ratio),
+    ("AltmanMarket", Ratio),
+    ("AltmanSales", Ratio),
+    ("AltmanBook", Ratio),
+    ("AltmanZ", Total),
+    ("AltmanZ2", Total),
+    ("What it could borrow", Heading),
+    ("TargetLeverage", Plain),
+    ("TargetCoverage", Plain),
+    ("CapacitySpread", Plain),
+    ("CapacityRate", Ratio),
+    ("CapacityByLeverage", Plain),
+    ("CapacityByCoverage", Plain),
+    ("DebtCapacity", Total),
+    ("DebtRoom", Ratio),
+    ("In a downturn", Heading),
+    ("DownsideRevenue", Plain),
+    ("DownsideMargin", Plain),
+    ("DownsideCapex", Plain),
+    ("DownsideYears", Plain),
+    ("StressOpeningCash", Plain),
+    ("StressOpeningDebt", Plain),
+    ("CashNeed", Total),
+    ("PeakLeverage", Ratio),
+    ("WorstCoverage", Ratio),
+    ("WorstSpread", Ratio),
+    ("If it failed", Heading),
+    ("DistressEbitda", Plain),
+    ("DistressMultiple", Plain),
+    ("DistressValue", Total),
+    ("AdminShare", Plain),
+    ("AdminCosts", Plain),
+    ("SecuredDebt", Plain),
+    ("SecuredClaim", Ratio),
+    ("PaidSecured", Plain),
+    ("TradeClaims", Plain),
+    ("UnsecuredClaims", Ratio),
+    ("PaidUnsecured", Plain),
+    ("LeftForOwners", Plain),
+    ("SecuredRecovery", Ratio),
+    ("UnsecuredRecovery", Total),
+    ("UsualRecovery", Plain),
+];
+const LENDING: &[(&str, Style)] = &[
+    ("Ratios", Heading),
+    ("Borrowings", Plain),
+    ("DebtToEbitda", Total),
+    ("Leverage", Plain),
+    ("EbitdaCoverage", Plain),
+    ("Coverage", Plain),
+    ("ImpliedSpread", Ratio),
+    ("FundsToDebt", Plain),
+    ("FlowToDebt", Plain),
+    ("DebtToCapital", Plain),
+    ("The downturn", Heading),
+    ("StressLeft", Ratio),
+    ("StressRevenue", Plain),
+    ("StressEbitda", Total),
+    ("StressInterest", Plain),
+    ("StressTax", Plain),
+    ("StressWorking", Plain),
+    ("StressCapex", Plain),
+    ("StressDividends", Plain),
+    ("StressFiled", Plain),
+    ("StressFlow", Total),
+    ("StressCash", Plain),
+    ("StressBorrowing", Plain),
+    ("StressLeverage", Ratio),
+    ("StressCoverage", Ratio),
+    ("StressSpread", Ratio),
+];
 
 const BUYOUT: &[(&str, Style)] = &[
     ("Price", Heading),
@@ -336,7 +431,7 @@ const FIT: &[(&str, Style)] = &[
 
 const RATIOS: &[&str] = &[
     "Growth", "GrossMargin", "OperatingMargin", "NetMargin", "AssetTurn", "EquityMultiplier", "ReturnOnEquity",
-    "ReturnOnCapital", "ReceivableDays", "InventoryDays", "PayableDays", "CashConversion", "Accruals", "Leverage", "Coverage",
+    "ReturnOnCapital", "NetInterestRate", "FeeRate", "CostRatio", "ProvisionRate", "ReturnOnAssets", "ReturnOnTangible", "TangibleRatio", "LoansToDeposits", "ReceivableDays", "InventoryDays", "PayableDays", "CashConversion", "Accruals", "Leverage", "Coverage",
 ];
 
 const FORECAST: &[(&str, Style)] = &[
@@ -497,4 +592,150 @@ const VALUE: &[(&str, Style)] = &[
     ("ExitMultiple", Plain),
     ("ImpliedGrowth", Ratio),
     ("ExitValue", Total),
+];
+
+const BANK_FORECAST: &[(&str, Style)] = &[
+    ("Assumptions", Heading),
+    ("GrowthRate", Plain),
+    ("NetInterestRate", Plain),
+    ("FeeRate", Plain),
+    ("CostRatio", Plain),
+    ("ProvisionRate", Plain),
+    ("TaxRate", Plain),
+    ("Income statement", Heading),
+    ("NetInterestIncome", Plain),
+    ("Fees", Plain),
+    ("Revenue", Total),
+    ("Growth", Ratio),
+    ("BankCosts", Plain),
+    ("Provision", Plain),
+    ("PretaxIncome", Total),
+    ("IncomeTax", Plain),
+    ("MinorityIncome", Plain),
+    ("NetIncome", Total),
+    ("PreferredDividends", Plain),
+    ("CommonIncome", Total),
+    ("Balance sheet", Heading),
+    ("Loans", Plain),
+    ("TotalAssets", Total),
+    ("Deposits", Plain),
+    ("TotalLiabilities", Total),
+    ("CommonEquity", Plain),
+    ("ParentEquity", Total),
+    ("MinorityEquity", Plain),
+    ("BalanceCheck", Ratio),
+    ("Value", Heading),
+    ("IncomeAhead", Plain),
+    ("Distributions", Plain),
+    ("ExcessReturn", Total),
+    ("PresentValue", Plain),
+    ("Analysis", Heading),
+    ("ReturnOnEquity", Ratio),
+    ("ReturnOnTangible", Ratio),
+    ("ReturnOnAssets", Ratio),
+    ("TangibleRatio", Ratio),
+    ("LoansToDeposits", Ratio),
+];
+
+const BANK_CAPITAL: &[(&str, Style)] = &[
+    ("Cost of equity", Heading),
+    ("RiskFree", Plain),
+    ("EquityPremium", Plain),
+    ("IndustryBeta", Plain),
+    ("RegressionBeta", Plain),
+    ("BetaWeight", Plain),
+    ("Beta", Plain),
+    ("CostOfEquity", Total),
+    ("WaccShift", Plain),
+    ("EquityRate", Total),
+    ("FactorPremium", Ratio),
+    ("FactorCostOfEquity", Ratio),
+    ("The shares", Heading),
+    ("Price", Plain),
+    ("BasicShares", Plain),
+    ("MarketCap", Plain),
+    ("DividendsPaid", Plain),
+    ("Capital it keeps", Heading),
+    ("OpeningCommon", Plain),
+    ("OpeningIntangibles", Plain),
+    ("OpeningTangible", Total),
+    ("CapitalShift", Plain),
+    ("CapitalTarget", Plain),
+    ("Balance sheet", Heading),
+    ("LoanShare", Plain),
+    ("DepositShare", Plain),
+    ("PreferredYearly", Plain),
+    ("MinorityShare", Plain),
+];
+
+const BANK_VALUE: &[(&str, Style)] = &[
+    ("Levers", Heading),
+    ("GrowthShift", Plain),
+    ("MarginShift", Plain),
+    ("WaccShift", Plain),
+    ("CapitalShift", Plain),
+    ("ReturnKept", Plain),
+    ("NewReturnSpread", Plain),
+    ("TerminalGrowth", Plain),
+    ("ExitShift", Plain),
+    ("Build-up", Heading),
+    ("EquityRate", Plain),
+    ("PreferredBook", Plain),
+    ("OpeningCommon", Plain),
+    ("ValueOfForecast", Plain),
+    ("ValueOfTerminal", Plain),
+    ("EquityAtBalance", Total),
+    ("EquityValue", Total),
+    ("DilutedCount", Plain),
+    ("ValuePerShare", Total),
+    ("Price", Plain),
+    ("Upside", Ratio),
+    ("Cross-check", Heading),
+    ("DistributionValue", Plain),
+    ("ValueCheck", Ratio),
+    ("TerminalShare", Ratio),
+    ("ValueToBook", Ratio),
+    ("MarketToBook", Ratio),
+    ("MarketToTangible", Ratio),
+    ("MarketPe", Ratio),
+    ("ImpliedReturn", Ratio),
+    ("ExitMultiple", Plain),
+    ("ExitValue", Total),
+];
+
+const RISK: &[(&str, Style)] = &[
+    ("How much each can vary", Heading),
+    ("RiskGrowth", Plain),
+    ("RiskMargin", Plain),
+    ("RiskKeep", Plain),
+    ("RiskLink", Plain),
+    ("RiskRate", Plain),
+    ("RiskTerminal", Plain),
+    ("RiskLeft", Plain),
+];
+
+const LUCK: &[(&str, Style)] = &[("Shocks, drawn at random", Heading), ("GrowthShock", Plain), ("MarginShock", Plain)];
+
+const OPTIONS: &[(&str, Style)] = &[
+    ("The business", Heading),
+    ("EnterpriseValue", Plain),
+    ("ShareVolatility", Plain),
+    ("OptionVolatility", Plain),
+    ("OptionPayout", Plain),
+    ("OptionRate", Plain),
+    ("OptionYears", Plain),
+    ("Expanding it", Heading),
+    ("ExpandShare", Plain),
+    ("ExpandPrice", Plain),
+    ("ExpandCost", Total),
+    ("Closing it", Heading),
+    ("SellReceivables", Plain),
+    ("SellInventory", Plain),
+    ("SellFixed", Plain),
+    ("SaleValue", Total),
+    ("A new project", Heading),
+    ("ProjectCost", Plain),
+    ("ProjectReturn", Plain),
+    ("ProjectValue", Total),
+    ("ProjectPayout", Plain),
 ];

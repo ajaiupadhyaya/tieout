@@ -29,8 +29,7 @@ impl Template {
     /// Why this company cannot be valued here, if it cannot.
     pub fn unsupported(self) -> Option<&'static str> {
         match self {
-            Template::Industrial => None,
-            Template::Bank => Some("Banks and brokers need a bank model, which this version does not have"),
+            Template::Industrial | Template::Bank => None,
             Template::Insurer => Some("Insurers are not supported"),
             Template::Reit => Some("Real estate investment trusts are not supported"),
         }
@@ -114,8 +113,11 @@ impl Statements {
             facts: c.facts.clone(),
         };
         for &l in Line::ALL {
-            let v = s.columns().map(|c| s.resolve(l, c)).collect();
+            let v = s.columns().map(|c| s.resolve(l, c).filter(|_| l.applies(s.is_bank()))).collect();
             s.values.insert(l, v);
+        }
+        if s.is_bank() {
+            s.derive_bank();
         }
         s.derive();
         Ok(s)
@@ -190,7 +192,14 @@ impl Statements {
     }
     /// Every total with the lines and signs that make it up.
     pub fn subtotals(&self) -> impl Iterator<Item = (Line, &'static [(Line, i32)])> {
-        rules::SUBTOTALS.iter().map(|(t, p, _)| (*t, *p))
+        self.totals().iter().map(|(t, p, _)| (*t, *p))
+    }
+
+    fn is_bank(&self) -> bool {
+        self.template == Template::Bank
+    }
+    fn totals(&self) -> &'static [(Line, &'static [(Line, i32)], Option<Line>)] {
+        if self.is_bank() { rules::BANK_SUBTOTALS } else { rules::SUBTOTALS }
     }
 
     /// Share of assets, liabilities and operating costs that sits in named lines
@@ -198,7 +207,7 @@ impl Statements {
     pub fn mapped(&self, c: Col) -> Option<f64> {
         let v = |l| self.value(l, c);
         let abs = |l| v(l).unwrap_or_default().abs();
-        let costs = v(Line::Revenue)? - v(Line::OperatingIncome)?;
+        let costs = if self.is_bank() { Decimal::ZERO } else { v(Line::Revenue)? - v(Line::OperatingIncome)? };
         let whole = v(Line::TotalAssets)? + v(Line::TotalLiabilities)? + costs;
         let rest = [
             Line::OtherCurrentAssets,
@@ -252,7 +261,8 @@ impl Statements {
     }
 
     fn resolve(&self, l: Line, c: Col) -> Option<Sourced> {
-        for (r, rule) in rules::rules(l).iter().enumerate() {
+        let rules = if self.is_bank() { rules::bank_rules(l) } else { rules::rules(l) };
+        for (r, rule) in rules.iter().enumerate() {
             let mut got = match rule {
                 Rule::Tag(tags) => {
                     let Some((i, f)) = self.first(tags, l, c) else { continue };
@@ -281,10 +291,52 @@ impl Statements {
         self.values.get_mut(&l).unwrap()[c.0] = s;
     }
 
+    /// A figure worked out from others, or the filing's own if one of these tags agrees with it.
+    fn agreeing(&self, tags: Any, l: Line, c: Col, terms: &[(Line, i32)], how: &str) -> Option<Sourced> {
+        let mut value = Decimal::ZERO;
+        let mut facts = vec![];
+        for &(t, sign) in terms {
+            let x = self.get(t, c)?;
+            value += x.value * Decimal::from(sign);
+            facts.extend(x.facts.clone());
+        }
+        if let Some(f) = tags.iter().filter_map(|t| self.find(t, l, c)).find(|f| f.val == value) {
+            return Some(Sourced { value, how: How::Reported, facts: vec![f] });
+        }
+        Some(Sourced { value, how: How::Derived(how.into()), facts })
+    }
+
+    /// The parts of a bank's income that filers tag in different ways, worked out from the
+    /// totals they all report, so that every statement adds up.
+    fn derive_bank(&mut self) {
+        use Line::*;
+        for c in self.columns() {
+            let paid = self.agreeing(rules::BANK_INTEREST_PAID, InterestPaid, c, &[(InterestEarned, 1), (NetInterestIncome, -1)], "interest income less net interest income");
+            self.put(InterestPaid, c, paid);
+            let fees = self.first(&["NoninterestIncome"], Fees, c).map(|(_, f)| Sourced { value: f.val, how: How::Reported, facts: vec![f] }).or_else(|| {
+                let (net, (_, all)) = (self.get(NetInterestIncome, c)?, self.first(rules::BANK_REVENUE, Revenue, c)?);
+                let mut facts = vec![all];
+                let value = facts[0].val - net.value;
+                facts.extend(net.facts.clone());
+                Some(Sourced { value, how: How::Derived("reported net revenue less net interest income".into()), facts })
+            });
+            self.put(Fees, c, fees);
+            let revenue = self.agreeing(rules::BANK_REVENUE, Revenue, c, &[(NetInterestIncome, 1), (Fees, 1)], "net interest income plus all other income");
+            self.put(Revenue, c, revenue);
+            let how = "revenue less operating costs less pre-tax income; the filing tags only part of it";
+            let provision = self.agreeing(rules::BANK_PROVISION, Provision, c, &[(Revenue, 1), (BankCosts, -1), (PretaxIncome, -1)], how);
+            self.put(Provision, c, provision);
+            // Some banks tag preferred stock at its par value, which is nothing.
+            if self.value(PreferredEquity, c) == Some(Decimal::ZERO) && self.value(PreferredDividends, c).is_some_and(|x| x > Decimal::ZERO) {
+                self.put(PreferredEquity, c, None);
+            }
+        }
+    }
+
     /// Fills lines that are computed rather than looked up, in dependency order.
     fn derive(&mut self) {
         for c in self.columns() {
-            if self.get(Line::OperatingIncome, c).is_none() {
+            if !self.is_bank() && self.get(Line::OperatingIncome, c).is_none() {
                 let d = self.derive_operating_income(c);
                 self.put(Line::OperatingIncome, c, d);
             }
@@ -328,7 +380,7 @@ impl Statements {
                 });
                 self.put(Line::TotalLiabilities, c, d);
             }
-            for &(total, parts, rest) in rules::SUBTOTALS {
+            for &(total, parts, rest) in self.totals() {
                 let sum = |s: &Statements| -> Decimal {
                     let known = parts.iter().filter(|p| Some(p.0) != rest);
                     known.filter_map(|&(l, sign)| Some(s.value(l, c)? * Decimal::from(sign))).sum()
@@ -346,7 +398,7 @@ impl Statements {
                         self.put(r, c, d);
                     }
                     Some(_) => {}
-                    None if self.get(parts[0].0, c).is_some() => {
+                    None if total == Line::TotalLiabilitiesEquity && self.get(parts[0].0, c).is_some() => {
                         let facts = parts.iter().filter_map(|p| self.get(p.0, c)).flat_map(|s| s.facts.clone()).collect();
                         let how = How::Derived("sum of liabilities and every class of equity".into());
                         self.put(total, c, Some(Sourced { value: sum(self), how, facts }));
@@ -408,7 +460,9 @@ fn is_instant(l: Line) -> bool {
     matches!(l.section(), Section::Assets | Section::Liabilities)
         || matches!(
             l,
-            Line::FinanceLeases
+            Line::RetainedEarnings
+                | Line::PreferredEquity
+                | Line::FinanceLeases
                 | Line::RestrictedCashTotal
                 | Line::SharesOutstanding
                 | Line::OptionsOutstanding

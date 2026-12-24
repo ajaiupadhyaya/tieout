@@ -158,6 +158,7 @@ pub(crate) fn rules(l: Line) -> &'static [Rule] {
             "CashAndCashEquivalentsPeriodIncreaseDecrease",
         ])],
 
+        Line::RetainedEarnings => &[Tag(&["RetainedEarningsAccumulatedDeficit"])],
         Line::FinanceLeases => &[
             Tag(&["FinanceLeaseLiability"]),
             Sum(&[&["FinanceLeaseLiabilityCurrent"], &["FinanceLeaseLiabilityNoncurrent"]]),
@@ -172,7 +173,33 @@ pub(crate) fn rules(l: Line) -> &'static [Rule] {
         Line::UnvestedShares => {
             &[Tag(&["ShareBasedCompensationArrangementByShareBasedPaymentAwardEquityInstrumentsOtherThanOptionsNonvestedNumber"])]
         }
+        Line::InterestEarned => &[Tag(&["InterestAndDividendIncomeOperating", "InterestIncomeOperating"])],
+        Line::NetInterestIncome => &[Tag(&["InterestIncomeExpenseNet"])],
+        Line::BankCosts => &[Tag(&["NoninterestExpense"])],
+        Line::PreferredDividends => &[Tag(&[
+            "DividendsPreferredStock",
+            "PreferredStockDividendsIncomeStatementImpact",
+            "PreferredStockDividendsAndOtherAdjustments",
+            "DividendsPreferredStockCash",
+        ])],
+        Line::Securities => &[Sum(&[
+            &["DebtSecuritiesAvailableForSaleExcludingAccruedInterest", "AvailableForSaleSecuritiesDebtSecurities", "AvailableForSaleSecurities"],
+            &["DebtSecuritiesHeldToMaturityExcludingAccruedInterestAfterAllowanceForCreditLoss", "HeldToMaturitySecurities"],
+        ])],
+        Line::Loans => &[Tag(&[
+            "FinancingReceivableExcludingAccruedInterestAfterAllowanceForCreditLoss",
+            "LoansAndLeasesReceivableNetReportedAmount",
+            "LoansReceivableNet",
+            "NotesReceivableNet",
+        ])],
+        Line::Deposits => &[Tag(&["Deposits"])],
+        Line::PreferredEquity => &[Tag(&[
+            "PreferredStockIncludingAdditionalPaidInCapitalNetOfDiscount",
+            "PreferredStockIncludingAdditionalPaidInCapital",
+            "PreferredStockValue",
+        ])],
         // Computed, or handled where the period matters.
+        Line::InterestPaid | Line::Fees | Line::Provision => &[],
         Line::OtherOperating
         | Line::OtherNonOperating
         | Line::OtherAfterTax
@@ -187,6 +214,36 @@ pub(crate) fn rules(l: Line) -> &'static [Rule] {
         | Line::SharesOutstanding => &[],
     }
 }
+
+/// Where a bank's filing puts a shared line under another name.
+pub(crate) fn bank_rules(l: Line) -> &'static [Rule] {
+    match l {
+        // Checked against its parts, so worked out with them.
+        Line::Revenue => &[],
+        Line::NetIncome => &[Tag(&["NetIncomeLoss", "ProfitLoss"])],
+        Line::Cash => &[
+            Tag(&["CashAndCashEquivalentsAtCarryingValue"]),
+            All(&[&["CashAndDueFromBanks"], &["InterestBearingDepositsInBanks"]]),
+            Tag(&["CashCashEquivalentsRestrictedCashAndRestrictedCashEquivalents"]),
+        ],
+        Line::ShortDebt => &[Tag(&["ShortTermBorrowings"])],
+        Line::LongDebt => &[Tag(&[
+            "LongTermDebtAndCapitalLeaseObligationsIncludingCurrentMaturities",
+            "LongTermDebt",
+            "LongTermDebtAndCapitalLeaseObligations",
+        ])],
+        _ => rules(l),
+    }
+}
+
+pub(crate) const BANK_REVENUE: Any = &["Revenues", "RevenuesNetOfInterestExpense"];
+pub(crate) const BANK_INTEREST_PAID: Any = &["InterestExpenseOperating", "InterestExpense"];
+pub(crate) const BANK_PROVISION: Any = &[
+    "ProvisionForLoanLeaseAndOtherLosses",
+    "FinancingReceivableExcludingAccruedInterestCreditLossExpenseReversal",
+    "ProvisionForLoanAndLeaseLosses",
+    "ProvisionForLoanLossesExpensed",
+];
 
 /// Lines reported as positive payments but shown as cash outflows.
 pub(crate) fn is_outflow(l: Line) -> bool {
@@ -276,4 +333,35 @@ pub(crate) const SUBTOTALS: &[(Line, &[(Line, i32)], Option<Line>)] = &[
         &[(Line::Dividends, 1), (Line::Buybacks, 1), (Line::OtherFinancingCash, 1)],
         Some(Line::OtherFinancingCash),
     ),
+];
+
+/// The same for banks, whose statements lead with interest and have no current items.
+pub(crate) const BANK_SUBTOTALS: &[(Line, &[(Line, i32)], Option<Line>)] = &[
+    (Line::NetInterestIncome, &[(Line::InterestEarned, 1), (Line::InterestPaid, -1)], None),
+    (Line::Revenue, &[(Line::NetInterestIncome, 1), (Line::Fees, 1)], None),
+    (Line::PretaxIncome, &[(Line::Revenue, 1), (Line::BankCosts, -1), (Line::Provision, -1)], None),
+    SUBTOTALS[2],
+    SUBTOTALS[3],
+    (
+        Line::TotalAssets,
+        &[
+            (Line::Cash, 1),
+            (Line::Securities, 1),
+            (Line::Loans, 1),
+            (Line::Ppe, 1),
+            (Line::Goodwill, 1),
+            (Line::Intangibles, 1),
+            (Line::OtherAssets, 1),
+        ],
+        Some(Line::OtherAssets),
+    ),
+    (
+        Line::TotalLiabilities,
+        &[(Line::Deposits, 1), (Line::ShortDebt, 1), (Line::LongDebt, 1), (Line::OtherLiabilities, 1)],
+        Some(Line::OtherLiabilities),
+    ),
+    SUBTOTALS[8],
+    SUBTOTALS[9],
+    SUBTOTALS[10],
+    SUBTOTALS[11],
 ];

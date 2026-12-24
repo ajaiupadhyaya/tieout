@@ -27,7 +27,13 @@ macro_rules! lines {
 }
 
 lines! {
+    InterestEarned Income "Interest income" line;
+    InterestPaid Income "Interest expense" line;
+    NetInterestIncome Income "Net interest income" total;
+    Fees Income "Fees, trading & other income" line;
     Revenue Income "Revenue" total;
+    BankCosts Income "Operating costs" line;
+    Provision Income "Provision for credit losses" line;
     CostOfRevenue Income "Cost of revenue" line;
     Sga Income "Selling, general & admin" line;
     ResearchDevelopment Income "Research & development" line;
@@ -41,10 +47,13 @@ lines! {
     NetIncomeAll Income "Net income incl. minorities" total;
     MinorityIncome Income "Minority interest" line;
     NetIncome Income "Net income" total;
+    PreferredDividends Income "Preferred dividends" line;
     DilutedEps Income "Diluted earnings per share" line;
     DilutedShares Income "Diluted shares" line;
 
     Cash Assets "Cash & equivalents" line;
+    Securities Assets "Debt securities" line;
+    Loans Assets "Loans, after allowance" line;
     ShortInvestments Assets "Short-term investments" line;
     Receivables Assets "Receivables" line;
     Inventory Assets "Inventory" line;
@@ -58,6 +67,7 @@ lines! {
     OtherAssets Assets "Other assets" line;
     TotalAssets Assets "Total assets" total;
 
+    Deposits Liabilities "Deposits" line;
     Payables Liabilities "Accounts payable" line;
     ShortDebt Liabilities "Short-term & current debt" line;
     OtherCurrentLiabilities Liabilities "Other current liabilities" line;
@@ -87,6 +97,8 @@ lines! {
     CurrencyEffect CashFlow "Currency effect" line;
     NetCashChange CashFlow "Net change in cash" total;
 
+    PreferredEquity Memo "Preferred stock" line;
+    RetainedEarnings Memo "Retained earnings" line;
     FinanceLeases Memo "Finance leases" line;
     Amortization Memo "Amortization of intangibles" line;
     InterestIncome Memo "Interest income" line;
@@ -95,4 +107,19 @@ lines! {
     OptionsOutstanding Memo "Options outstanding" line;
     OptionsStrike Memo "Average option strike" line;
     UnvestedShares Memo "Unvested share awards" line;
+}
+
+impl Line {
+    /// Whether this line belongs on the statements of a bank, or of any other company.
+    pub fn applies(self, bank: bool) -> bool {
+        use Line::*;
+        match self {
+            InterestEarned | InterestPaid | NetInterestIncome | Fees | BankCosts | Provision | PreferredDividends | Securities | Loans | Deposits
+            | PreferredEquity => bank,
+            CostOfRevenue | Sga | ResearchDevelopment | OtherOperating | OperatingIncome | InterestExpense | OtherNonOperating | ShortInvestments
+            | Receivables | Inventory | OtherCurrentAssets | CurrentAssets | LeaseAssets | LongInvestments | Payables | OtherCurrentLiabilities
+            | CurrentLiabilities | LeaseLiabilities | FinanceLeases | InterestIncome => !bank,
+            _ => true,
+        }
+    }
 }

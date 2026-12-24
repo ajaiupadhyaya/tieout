@@ -4,6 +4,7 @@ use tieout_data::market::*;
 use tieout_data::{Company, Statements};
 use tieout_models::{CompanyModel, Options};
 
+pub const BANKS: [&str; 7] = ["JPM", "BAC", "WFC", "GS", "PNC", "USB", "SCHW"];
 pub const INDUSTRIAL: [&str; 16] = [
     "AAPL", "CAT", "COST", "DAL", "F", "GOOGL", "HCA", "HD", "KO", "MSFT", "NFLX", "NUE", "PFE", "UNP", "WMT", "XOM",
 ];
@@ -18,6 +19,14 @@ pub fn company_without(t: &str, tags: &[&str], end: &str) -> Company {
             list.as_array_mut().unwrap().retain(|f| end != "*" && f["end"] != end);
         }
     }
+    Company::parse(&serde_json::to_vec(&v).unwrap(), &index).unwrap()
+}
+
+/// The company as if it had never used any tag whose name contains one of these words.
+pub fn company_without_words(t: &str, words: &[&str]) -> Company {
+    let (facts, index) = files(t);
+    let mut v: serde_json::Value = serde_json::from_slice(&facts).unwrap();
+    v["facts"]["us-gaap"].as_object_mut().unwrap().retain(|tag, _| !words.iter().any(|w| tag.contains(w)));
     Company::parse(&serde_json::to_vec(&v).unwrap(), &index).unwrap()
 }
 
@@ -57,11 +66,11 @@ pub fn market(price: f64) -> MarketInputs {
         (2.25, "Ba1/BB+", 0.0138), (2.5, "Baa2/BBB", 0.0111), (3.0, "A3/A-", 0.0089), (4.25, "A2/A", 0.0078),
         (5.5, "A1/A+", 0.007), (6.5, "Aa2/AA", 0.0055), (8.5, "Aaa/AAA", 0.004)];
     MarketInputs {
-        quote: seen(Quote { price, date, currency: "USD".into(), history: vec![], range: Some((0.8 * price, 1.2 * price)) }),
+        quote: seen(Quote { price, date, currency: "USD".into(), history: vec![], range: Some((0.8 * price, 1.2 * price)), volatility: Some(0.25) }),
         curve: seen(Curve { date, points: vec![(0.25, 0.0446), (10.0, 0.0503), (30.0, 0.0542)] }),
         equity_premium: seen(0.0397),
         spreads: seen(SpreadTable { updated: None, rows: rows.map(|(a, b, c)| (a, b.to_string(), c)).to_vec() }),
-        industry: seen(IndustryBeta { name: "Test".into(), firms: 30.0, unlevered_beta: 0.9 }),
+        industry: seen(IndustryBeta { name: "Test".into(), firms: 30.0, unlevered_beta: 0.9, levered_beta: 1.0 }),
         beta: seen(Beta { raw: 1.1, adjusted: 1.0667, error: 0.1, r2: 0.3, weeks: 260 }),
         ..Default::default()
     }

@@ -51,7 +51,12 @@ fn mistakes_get_one_clear_line_and_a_failing_status() {
         (&["--colour"], "no option"),
         (&["KO", "PEP"], "more than one"),
         (&["KO"], "needs a terminal"),
-        (&["export", "JPM"], "offline"),
+        (&["export", "WMT"], "offline"),
+        (&["lbo", "JPM"], "is a bank"),
+        (&["credit", "JPM"], "is a bank"),
+        (&["simulate", "KO", "many"], "number of trials"),
+        (&["simulate", "KO", "5"], "number of trials"),
+        (&["hindcast"], "Which company"),
     ] {
         let o = run("mistakes", args);
         let e = text(&o.stderr);
@@ -93,4 +98,39 @@ fn deals_print_and_agree_in_both_forms() {
     assert!(text(&o.stderr).contains("itself"));
     let o = run("bank", &["merger", "KO", "JPM"]);
     assert!(!o.status.success() && !text(&o.stderr).contains("panicked"), "{}", text(&o.stderr));
+}
+
+fn parsed(name: &str, args: &[&str]) -> serde_json::Value {
+    let o = run(name, args);
+    assert!(o.status.success(), "{args:?}: {}", text(&o.stderr));
+    serde_json::from_slice(&o.stdout).unwrap()
+}
+
+#[test]
+fn deeper_models_print_and_agree_in_both_forms() {
+    for (args, want) in [
+        (&["credit", "KO"][..], &["Rating implied by interest coverage: Aaa/AAA", "Debt capacity", "THE DOWNTURN"][..]),
+        (&["simulate", "KO", "2000"], &["2,000 trials", "Median", "Worth more than today's price", "WHAT MOVES IT"]),
+        (&["simulate", "JPM", "2,000"], &["2,000 trials", "Median"]),
+        (&["options", "KO"], &["Either of the two", "Volatility of the business"]),
+        (&["hindcast", "KO"], &["1 year", "not a trading signal", "No change"]),
+        (&["dcf", "JPM"], &["Excess returns, forecast years", "Cost of equity"]),
+    ] {
+        let o = run("deeper", args);
+        let s = text(&o.stdout);
+        assert!(o.status.success(), "{args:?}: {}", text(&o.stderr));
+        for w in want {
+            assert!(s.contains(w), "{args:?}: no {w:?} in\n{s}");
+        }
+    }
+    let v = parsed("deeper-credit", &["credit", "KO", "--json"]);
+    assert_eq!(v["rating"], "Aaa/AAA");
+    let v = parsed("deeper-simulate", &["simulate", "KO", "2000", "--json"]);
+    assert_eq!(v["trials"], 2000);
+    assert!(v["percentiles"]["5"].as_f64() < v["percentiles"]["50"].as_f64() && v["percentiles"]["50"].as_f64() < v["percentiles"]["95"].as_f64());
+    let v = parsed("deeper-options", &["options", "KO", "--json"]);
+    let of = |k: &str| v["choices"][k]["value"].as_f64().unwrap();
+    assert!(of("either") >= of("expand").max(of("close")));
+    let v = parsed("deeper-hindcast", &["hindcast", "KO", "--json"]);
+    assert!(v["horizons"].as_array().unwrap().len() == 5 && v["forecasts"].as_array().unwrap().len() > 10);
 }

@@ -13,7 +13,7 @@ use ratatui::layout::{Position, Rect};
 use tieout_data::market::MarketInputs;
 use tieout_data::{Company, Statements};
 use tieout_engine::{CellId, Kind};
-use tieout_models::{Book, CompanyModel, Party, Sheet, SheetId, Style as RowStyle};
+use tieout_models::{Book, CompanyModel, Hindcast, Party, Sheet, SheetId, Style as RowStyle};
 
 use crate::desk::Desk;
 use crate::theme::{Depth, Theme};
@@ -166,7 +166,7 @@ pub struct App {
     pub(crate) desk: Option<Desk>,
     pub(crate) known: Vec<(String, String)>,
     pub(crate) sheet: SheetId,
-    pub(crate) cursors: [Cursor; 8],
+    pub(crate) cursors: [Cursor; 12],
     pub(crate) mode: Mode,
     pub(crate) message: Option<Message>,
     loading: Option<Loading>,
@@ -181,14 +181,29 @@ pub struct App {
     /// The window is too small to show anything, set by the last drawing.
     pub(crate) hidden: bool,
     quit: bool,
+    /// Past forecasts being checked, for the company with this number.
+    checking: Option<(u64, Receiver<Result<Hindcast, String>>)>,
 }
 
 pub(crate) const GLOW: Duration = Duration::from_millis(180);
-const SHEETS: [SheetId; 8] =
-    [SheetId::Filings, SheetId::Forecast, SheetId::Capital, SheetId::Value, SheetId::Peers, SheetId::Buyout, SheetId::Merger, SheetId::Range];
+/// Every screen with the key that opens it.
+pub(crate) const SHEETS: [(SheetId, char); 12] = [
+    (SheetId::Filings, '1'),
+    (SheetId::Forecast, '2'),
+    (SheetId::Capital, '3'),
+    (SheetId::Value, '4'),
+    (SheetId::Peers, '5'),
+    (SheetId::Buyout, '6'),
+    (SheetId::Merger, '7'),
+    (SheetId::Range, '8'),
+    (SheetId::Credit, '9'),
+    (SheetId::Risk, '0'),
+    (SheetId::Options, 'O'),
+    (SheetId::Hindcast, 'H'),
+];
 
 pub(crate) fn place(id: SheetId) -> usize {
-    SHEETS.iter().position(|s| *s == id).unwrap()
+    SHEETS.iter().position(|s| s.0 == id).unwrap()
 }
 
 impl App {
@@ -212,6 +227,7 @@ impl App {
             page: 10,
             hidden: false,
             quit: false,
+            checking: None,
         }
     }
 
@@ -268,7 +284,7 @@ impl App {
         self.glow.as_ref().is_some_and(|(t, _)| t.elapsed() < GLOW)
     }
     pub fn waiting(&self) -> bool {
-        self.loading.is_some() || !self.search.waiting.is_empty()
+        self.loading.is_some() || !self.search.waiting.is_empty() || self.checking.is_some()
     }
 
     // --- Opening companies -----------------------------------------------------
@@ -289,6 +305,12 @@ impl App {
     /// Picks up a finished lookup. Returns whether anything changed.
     pub fn poll(&mut self) -> bool {
         let mut any = false;
+        if let Some((_, from)) = &self.checking
+            && let Ok(h) = from.try_recv()
+        {
+            self.learn(h);
+            any = true;
+        }
         while let Ok(n) = self.news.1.try_recv() {
             self.hear(n);
             any = true;
@@ -309,6 +331,10 @@ impl App {
                 Ok(n) => self.hear(n),
                 Err(_) => break,
             }
+        }
+        if let Some((_, from)) = &self.checking {
+            let h = from.recv().unwrap_or_else(|_| Err("Its past reports could not be read".into()));
+            self.learn(h);
         }
         if let Some(l) = &self.loading {
             match l.from.recv() {
@@ -344,8 +370,39 @@ impl App {
 
     // --- Other companies -------------------------------------------------------------
 
-    /// Finds peers the first time a screen needs them.
+    /// Starts checking past forecasts the first time that screen is open. It takes a
+    /// moment, because it builds a model for every annual report.
+    fn look_back(&mut self) {
+        let round = self.round.load(Ordering::Relaxed);
+        let Some(d) = self.desk.as_ref().filter(|d| self.sheet == SheetId::Hindcast && d.past().is_none()) else { return };
+        if self.checking.as_ref().is_some_and(|c| c.0 == round) {
+            return;
+        }
+        let (to, from) = mpsc::channel();
+        let company = d.company.clone();
+        std::thread::spawn(move || {
+            let h = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| Hindcast::new(&company)));
+            let _ = to.send(h.unwrap_or_else(|_| Err("Its past reports have an unexpected form".into())));
+        });
+        self.checking = Some((round, from));
+    }
+
+    fn learn(&mut self, h: Result<Hindcast, String>) {
+        let round = self.checking.take().map(|c| c.0);
+        if round != Some(self.round.load(Ordering::Relaxed)) {
+            return;
+        }
+        if let Some(d) = &mut self.desk {
+            // Start on the newest report whose five years are all known.
+            let at = h.as_ref().map_or(0, |h| h.vintages.iter().rposition(|v| v.points.len() == 5).unwrap_or(0));
+            self.cursors[place(SheetId::Hindcast)].row = at;
+            d.set_past(h);
+        }
+    }
+
+    /// Finds what a screen needs the first time it is open.
     fn look_around(&mut self) {
+        self.look_back();
         if self.search.started || !matches!(self.sheet, SheetId::Peers | SheetId::Merger | SheetId::Range) {
             return;
         }
@@ -431,7 +488,7 @@ impl App {
         // The figure under each cursor or, on an empty cell, another one of its row.
         let at: Vec<Option<(String, bool)>> = SHEETS
             .iter()
-            .map(|id| {
+            .map(|(id, _)| {
                 let s = d.book().sheets.iter().find(|s| s.id == *id)?;
                 let c = self.cursors[place(*id)];
                 let cells = &s.rows.get(c.row)?.cells;
@@ -453,7 +510,7 @@ impl App {
             let same: Option<Vec<_>> = path.into_iter().map(|(k, i)| Some((m.find(&k)?, i))).collect();
             self.mode = same.map_or(Mode::Normal, Mode::Trace);
         }
-        for s in &d.book().sheets {
+        for s in d.book().sheets.iter().filter(|s| s.id != SheetId::Hindcast) {
             let cur = &mut self.cursors[place(s.id)];
             let (cell, exact) = at[place(s.id)].as_ref().map_or((None, false), |(k, exact)| (m.find(k), *exact));
             let found = cell.and_then(|c| s.rows.iter().enumerate().find_map(|(r, row)| Some((r, row.cells.iter().position(|x| *x == Some(c))?))));
@@ -563,6 +620,11 @@ impl App {
     }
 
     fn step_row(&mut self, by: isize) {
+        if let (SheetId::Hindcast, Some(Ok(h))) = (self.sheet, self.desk.as_ref().and_then(|d| d.past())) {
+            let c = &mut self.cursors[place(SheetId::Hindcast)];
+            c.row = (c.row as isize).saturating_add(by).clamp(0, h.vintages.len() as isize - 1) as usize;
+            return;
+        }
         let Some(s) = self.current() else { return };
         let stops: Vec<usize> = (0..s.rows.len()).filter(|&r| s.rows[r].style != RowStyle::Heading).collect();
         if stops.is_empty() {
@@ -574,6 +636,9 @@ impl App {
     }
 
     fn step_col(&mut self, by: isize) {
+        if self.sheet == SheetId::Hindcast {
+            return self.step_row(by);
+        }
         let Some(s) = self.current() else { return };
         let n = s.columns.len().max(1) as isize;
         let c = &mut self.cursors[place(self.sheet)].col;
@@ -974,11 +1039,16 @@ impl App {
                 }
             }
             Char('r') if ctrl => self.turn_back(true),
-            Char(c @ '1'..='8') => {
-                let id = SHEETS[c as usize - '1' as usize];
+            Char(c) if SHEETS.iter().any(|s| s.1 == c) => {
+                let id = SHEETS.iter().find(|s| s.1 == c).unwrap().0;
                 if self.desk.as_ref().unwrap().book().sheets.iter().any(|s| s.id == id) {
                     self.sheet = id;
                 }
+            }
+            Char(c @ ('[' | ']')) => {
+                let all: Vec<SheetId> = self.desk.as_ref().unwrap().book().sheets.iter().map(|s| s.id).collect();
+                let at = all.iter().position(|s| *s == self.sheet).unwrap_or(0);
+                self.sheet = all[(at + if c == ']' { 1 } else { all.len() - 1 }) % all.len()];
             }
             Up | Char('k') => self.step_row(-1),
             Down | Char('j') => self.step_row(1),

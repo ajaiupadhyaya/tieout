@@ -8,10 +8,10 @@ use tieout_data::{TieKind, TieStatus};
 use tieout_engine::{CellId, Kind, Unit};
 use tieout_models::{Row, Sheet, SheetId, Style as RowStyle};
 
-use crate::app::{App, Cursor, Hit, Message, Mode, place};
+use crate::app::{App, Cursor, Hit, Message, Mode, SHEETS, place};
 use crate::desk::{Desk, GRID_GROWTH, GRID_RATES};
 use crate::theme::Theme;
-use crate::{deals, digits, format, words};
+use crate::{deals, depth, digits, format, words};
 
 pub const MIN: (u16, u16) = (100, 30);
 
@@ -113,6 +113,10 @@ pub fn draw(app: &mut App, f: &mut Frame) {
             SheetId::Buyout => deals::buyout(app, &mut p, body),
             SheetId::Merger => deals::merger(app, &mut p, body),
             SheetId::Range => deals::range(app, &mut p, body),
+            SheetId::Credit => depth::credit(app, &mut p, body),
+            SheetId::Risk => depth::risk(app, &mut p, body),
+            SheetId::Options => depth::options(app, &mut p, body),
+            SheetId::Hindcast => depth::hindcast(app, &mut p, body),
         };
         app.hits.extend(hits);
         status(app, &mut p, Rect { y: area.bottom() - 3, height: 1, ..body });
@@ -172,8 +176,20 @@ fn footer(app: &mut App, p: &mut Pen, r: Rect) {
     let t = p.t;
     let mut x = r.x;
     let sheets: Vec<_> = app.desk.as_ref().unwrap().book().sheets.iter().map(|s| (s.id, s.title)).collect();
-    for (id, title) in sheets {
-        let s = format!("{} {title}", place(id) + 1);
+    // Every key stays in sight. When there is no room for all the names, the ones furthest
+    // from the open screen go first.
+    let here = sheets.iter().position(|s| s.0 == app.sheet).unwrap_or(0);
+    let mut named = vec![true; sheets.len()];
+    let long = |named: &[bool]| sheets.iter().zip(named).map(|(s, n)| if *n { s.1.len() + 4 } else { 3 }).sum::<usize>();
+    // A wide window keeps room for the keys used most; a narrow one leaves them to the help.
+    let spare = if r.width >= 130 { 46 } else { 8 };
+    while long(&named) + spare > r.width as usize {
+        let Some(far) = (0..sheets.len()).filter(|&i| named[i] && i != here).max_by_key(|&i| i.abs_diff(here)) else { break };
+        named[far] = false;
+    }
+    for ((id, title), named) in sheets.into_iter().zip(named) {
+        let key = SHEETS[place(id)].1;
+        let s = if named { format!("{key} {title}") } else { key.to_string() };
         let w = s.chars().count() as u16;
         let style = if id == app.sheet { t.accent().add_modifier(Modifier::BOLD | Modifier::UNDERLINED) } else { t.quiet() };
         p.put(x, r.y, w, &s, style);
@@ -187,6 +203,7 @@ fn footer(app: &mut App, p: &mut Pen, r: Rect) {
         SheetId::Peers => vec!["←→ move", "/ go", "⏎ trace", "d drop", "a add", "? help"],
         SheetId::Merger => vec!["- + nudge", "/ go", "⏎ trace", "e type", "a target", "? help"],
         SheetId::Buyout => vec!["c case", "- + nudge", "/ go", "⏎ trace", "e type", "? help"],
+        SheetId::Hindcast => vec!["/ go", "←→ report", "? help"],
         SheetId::Range => vec!["↑↓ move", "c case", "⏎ trace", "/ go", "? help"],
         _ => vec!["u undo", "c case", "←→ nudge", "e type", "⏎ trace", "/ go", "? help"],
     };
@@ -284,7 +301,7 @@ pub(crate) fn unknown(d: &Desk, of: CellId) -> Option<String> {
 }
 
 /// Why there is no value, if there is none.
-fn trouble(d: &Desk) -> Option<String> {
+pub(crate) fn trouble(d: &Desk) -> Option<String> {
     let m = d.subject.valued()?;
     if d.get(m.keys.value).is_finite() {
         return None;
@@ -293,7 +310,7 @@ fn trouble(d: &Desk) -> Option<String> {
         return Some(s);
     }
     if d.get(m.keys.terminal_growth) >= d.get(m.keys.wacc) {
-        return Some("Terminal growth must stay below the cost of capital".into());
+        return Some(format!("Terminal growth must stay below the cost of {}", if m.is_bank() { "equity" } else { "capital" }));
     }
     if !d.book().model.loop_errors(d.state()).is_empty() {
         return Some("Interest and cash do not settle at these assumptions".into());
@@ -342,7 +359,8 @@ fn value(app: &mut App, p: &mut Pen, r: Rect) -> Vec<(Rect, Hit)> {
             p.put(r.x + 1, y + 1, left - 2, &line, t.text());
             let x = d.get(k.exit_value);
             if x.is_finite() {
-                let line = format!("{} if sold at {} EBITDA instead", format::alone(Unit::PerShare, x), format::alone(Unit::Multiple, d.get(k.exit_multiple)));
+                let of = if m.is_bank() { "book value" } else { "EBITDA" };
+                let line = format!("{} if sold at {} {of} instead", format::alone(Unit::PerShare, x), format::alone(Unit::Multiple, d.get(k.exit_multiple)));
                 p.put(r.x + 1, y + 2, left - 2, &line, t.quiet());
             }
         }
@@ -526,7 +544,7 @@ fn capital(app: &App, p: &mut Pen, r: Rect) -> Vec<(Rect, Hit)> {
     let (sheet, cur) = (app.current().unwrap(), app.cursor());
     let w = d.get(k.wacc);
     loud(p, Rect { x: r.x + 1, y: r.y, width: 52, height: 5 }, &[format::alone(Unit::Percent, w), "n/a".into()], t.glow(t.strong(), app.heat(k.wacc)));
-    p.put(r.x + 1, r.y + 5, 44, "cost of capital, the discount rate", t.strong());
+    p.put(r.x + 1, r.y + 5, 44, if m.is_bank() { "cost of equity, the discount rate" } else { "cost of capital, the discount rate" }, t.strong());
 
     // What the rate is made of.
     let get = |key: &str| m.model.find(key).map_or(f64::NAN, |c| d.get(c));
@@ -534,10 +552,18 @@ fn capital(app: &App, p: &mut Pen, r: Rect) -> Vec<(Rect, Hit)> {
     let x = r.x + 48;
     let room = r.right().saturating_sub(x);
     p.heading(x, r.y, room, "Made of");
-    let parts = [("Equity", e, ke), ("Debt, after tax", 1.0 - e, kd * (1.0 - tax))];
-    for (i, (name, share, rate)) in parts.into_iter().enumerate() {
+    let parts = if m.is_bank() {
+        // Shares of the rate itself, as there is only one kind of capital in it.
+        let (rf, own) = (get("RiskFree"), get("Beta") * get("EquityPremium"));
+        let say = |x: f64, what: String| (x / (rf + own), format!("{} {what}", format::alone(Unit::Percent, x)));
+        let (a, b) = (say(rf, "without any risk".into()), say(own, format!("for a beta of {}", format::alone(Unit::Number, get("Beta")))));
+        [("Treasury", a.0, a.1), ("Risk", b.0, b.1)]
+    } else {
+        let say = |share: f64, rate: f64| format!("{} of capital at {} adds {}", format::alone(Unit::Percent, share), format::alone(Unit::Percent, rate), format::alone(Unit::Percent, share * rate));
+        [("Equity", e, say(e, ke)), ("Debt, after tax", 1.0 - e, say(1.0 - e, kd * (1.0 - tax)))]
+    };
+    for (i, (name, share, s)) in parts.into_iter().enumerate() {
         let y = r.y + 1 + 2 * i as u16;
-        let s = format!("{} of capital at {} adds {}", format::alone(Unit::Percent, share), format::alone(Unit::Percent, rate), format::alone(Unit::Percent, share * rate));
         p.put(x, y, 16, name, t.text());
         p.put(x + 16, y, room.saturating_sub(16), &s, t.quiet());
         if share.is_finite() {
@@ -868,6 +894,7 @@ fn help(app: &App, p: &mut Pen, area: Rect) {
     if table {
         keys.insert(1, ("← →", "move between years"));
     }
+    keys.push(("[ ]", "previous and next screen"));
     if valued {
         if table {
             keys.push(("- +", "nudge an assumption (_ goes four steps down)"));
@@ -943,7 +970,7 @@ fn compare(app: &App, p: &mut Pen, area: Rect) {
     let mut all = vec![(k.value, t.strong())];
     all.extend([k.upside, k.enterprise, k.wacc].map(|c| (c, t.text())));
     if let Some(year) = v.forecast_labels.last() {
-        let keys = ["Revenue", "OperatingMargin", "FreeCashFlow"];
+        let keys = ["Revenue", "OperatingMargin", "FreeCashFlow", "CommonIncome", "ReturnOnEquity"];
         all.extend(keys.iter().filter_map(|key| m.find(&format!("{key}.{year}"))).map(|c| (c, t.text())));
     }
     let differs = |c: &CellId| {

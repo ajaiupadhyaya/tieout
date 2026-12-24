@@ -34,6 +34,8 @@ pub struct Quote {
     pub history: Series,
     /// Lowest and highest close of the past year, adjusted for splits but not dividends.
     pub range: Option<(f64, f64)>,
+    /// How much the shares moved in the past year: a yearly standard deviation.
+    pub volatility: Option<f64>,
 }
 
 #[derive(Clone, Debug)]
@@ -79,6 +81,8 @@ pub struct IndustryBeta {
     pub firms: f64,
     /// Without debt or cash.
     pub unlevered_beta: f64,
+    /// As traded, with the debt these companies have.
+    pub levered_beta: f64,
 }
 
 #[derive(Clone, Debug)]
@@ -310,6 +314,18 @@ impl MarketInputs {
     }
 }
 
+/// Standard deviation of daily log returns over the last 252 trading days, times √252.
+/// `None` with less than a quarter of a year of prices.
+pub fn volatility(history: &[(NaiveDate, f64)]) -> Option<f64> {
+    let recent = &history[history.len().saturating_sub(253)..];
+    let r: Vec<f64> = recent.windows(2).map(|w| (w[1].1 / w[0].1).ln()).filter(|x| x.is_finite()).collect();
+    if r.len() < 60 {
+        return None;
+    }
+    let mean = r.iter().sum::<f64>() / r.len() as f64;
+    Some((r.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / (r.len() - 1) as f64 * 252.0).sqrt())
+}
+
 pub fn parse_quote(json: &[u8]) -> Result<Quote, String> {
     let v: serde_json::Value = serde_json::from_slice(json).map_err(|e| format!("unreadable reply ({e})"))?;
     let r = &v["chart"]["result"][0];
@@ -323,7 +339,7 @@ pub fn parse_quote(json: &[u8]) -> Result<Quote, String> {
     let date = meta["regularMarketTime"].as_i64().and_then(day).ok_or("no price date in the reply")?;
     let times = r["timestamp"].as_array().map_or(&[][..], |v| v);
     let closes = r["indicators"]["adjclose"][0]["adjclose"].as_array().map_or(&[][..], |v| v);
-    let history = times
+    let history: Series = times
         .iter()
         .zip(closes)
         .filter_map(|(t, c)| Some((day(t.as_i64()?)?, c.as_f64().filter(|c| *c > 0.0)?)))
@@ -337,7 +353,8 @@ pub fn parse_quote(json: &[u8]) -> Result<Quote, String> {
         .collect();
     let range = (year.len() > 1).then(|| (year.iter().copied().fold(f64::INFINITY, f64::min), year.iter().copied().fold(0.0, f64::max)));
     let currency = meta["currency"].as_str().unwrap_or("").to_string();
-    Ok(Quote { price, date, currency, history, range })
+    let volatility = volatility(&history);
+    Ok(Quote { price, date, currency, history, range, volatility })
 }
 
 pub fn parse_treasury(csv: &[u8]) -> Result<Curve, String> {
@@ -456,11 +473,11 @@ fn parse_industry(rows: &Rows, name: &str) -> Result<(Option<NaiveDate>, Industr
     let bad = "Damodaran industry betas: the layout has changed";
     let head = rows.iter().position(|r| text(r.first()) == Some("Industry Name")).ok_or(bad)?;
     let at = |want: &str| rows[head].iter().position(|c| text(Some(c)) == Some(want)).ok_or(bad);
-    let (firms, beta) = (at("Number of firms")?, at("Unlevered beta corrected for cash")?);
+    let (firms, beta, traded) = (at("Number of firms")?, at("Unlevered beta corrected for cash")?, at("Beta")?);
     let row = rows.iter().find(|r| text(r.first()) == Some(name)).ok_or(format!("Damodaran has no industry called {name}"))?;
     let updated = rows.iter().find(|r| text(r.first()) == Some("Date updated:")).and_then(|r| day(r.get(1)));
     let get = |i| number(row.get(i)).ok_or(bad);
-    Ok((updated, IndustryBeta { name: name.into(), firms: get(firms)?, unlevered_beta: get(beta)? }))
+    Ok((updated, IndustryBeta { name: name.into(), firms: get(firms)?, unlevered_beta: get(beta)?, levered_beta: get(traded)? }))
 }
 
 /// Least squares with an intercept. `None` if there are too few points or the

@@ -1,6 +1,6 @@
 # Tieout
 
-Company valuation and deal models in the terminal, where every figure traces back to an SEC filing.
+Company valuation, deals, credit and risk in the terminal, where every figure traces back to an SEC filing.
 
 ![Value screen](docs/images/value.png)
 
@@ -16,7 +16,7 @@ Needs Rust 1.89 or later. Built and tested on macOS.
 cargo run --release -p tieout -- KO
 ```
 
-Six companies work with no network (`--offline`), with their peers: KO, AAPL, MSFT, HD, NUE and DAL. About 1,500 of
+Seven companies work with no network (`--offline`): KO, AAPL, MSFT, HD, NUE and DAL with their peers, and JPM, a bank. About 1,500 of
 the largest US companies open by ticker. For any other US filer, use its SEC company number, or let the app look up the
 ticker. SEC asks
 programs that do this to say who is calling, so the app asks for a name and email once. They are kept in a file only
@@ -32,10 +32,12 @@ you can read and are sent only to sec.gov. `tieout contact --forget` deletes the
 | `x` | export to Excel with live formulas |
 | `a` `d` | add a peer or choose a company to buy; drop a peer |
 | `/` | go to any company, screen, line or case |
+| `[` `]` | step through the screens; `1`–`9`, `0`, `O` and `H` open one |
 | `?` | all keys |
 
 The same models without the app: `tieout statements KO`, `tieout dcf KO --json`, `tieout comps KO PEP KDP`,
-`tieout lbo DAL`, `tieout merger DAL UAL`, `tieout range KO` and `tieout export KO`.
+`tieout lbo DAL`, `tieout merger DAL UAL`, `tieout range KO`, `tieout credit DAL`, `tieout simulate KO 1000000`,
+`tieout options KO`, `tieout hindcast KO` and `tieout export KO`.
 
 ## What is modelled
 
@@ -55,18 +57,40 @@ The same models without the app: `tieout statements KO`, `tieout dcf KO --json`,
 - **Merger.** Cash, stock and debt; purchase price allocation with deferred tax; savings; change in earnings per share;
   break-even savings; return on the price against the cost of capital; the combined balance sheet.
 - **Range.** Every method's value side by side, against today's price and the past year.
+- **Credit.** Cover and leverage, a rating implied by interest cover, both Altman scores, how much debt the company could
+  carry at a chosen rating, a downturn run year by year, and what each class of lender would recover in a failure.
+- **Banks.** Interest, fees, costs, provisions and required capital, then the value of returns above the cost of equity.
+  The same value has to come out of the cash a bank can pay its owners, and does.
+- **Simulation.** Yearly growth and margins drawn from how much the company's own have varied, and moving together as they
+  did, through the whole linked model. The discount rate and long-run growth are drawn separately: the first from how far
+  estimates of beta disagree, the second from a judgement. Months already filed are not drawn. The screen shows 20,000
+  futures and what drives their spread.
+- **Real options.** What it is worth to be able to expand, close or delay, on a 500-step lattice fed by the model's own
+  value, cash flow and assets.
+- **Hindcast.** The default forecast rebuilt as of each past annual report, with only what was public then, against what
+  happened. One year ahead, the defaults miss revenue by more than a guess of no change for five of the seven companies
+  shipped with the app, and margin for all seven. That is why the app treats them as a starting point. The hindcast measures
+  error; it is not a trading signal.
 
 ![Buyout screen](docs/images/lbo.png)
 ![Range screen](docs/images/range.png)
+![Simulation screen](docs/images/risk.png)
+![Hindcast screen](docs/images/hindcast.png)
 
 ## How it is checked
 
-- `checks/verify.py` recalculates every formula in 32 exported workbooks (16 companies, base and stressed) with separate
-  Python code, and rebuilds each forecast, valuation, peer comparison, buyout and merger by hand. All agree to one part in a billion.
-- The two-stage method reproduces a published worked example by Damodaran.
-- Tests run on real filings from 18 companies. In every year held, no company's net income disagrees with its reported
-  earnings per share. In the latest year, cash flow ties for each one. The balance sheet check is independent for 15 of the
+- `checks/verify.py` recalculates every formula in 46 exported workbooks (16 companies and 7 banks, base and stressed) with
+  separate Python code, and rebuilds each forecast, valuation, peer comparison, buyout, merger, credit view and bank by
+  hand. It prices the options on its own lattice and repeats single trials of the simulation. All agree to one part in a
+  billion. A second simulation, drawn with Python's own random numbers, has to agree within sampling error on the mean value
+  and on the spread and correlation of what is drawn.
+- Published worked examples are reproduced: Damodaran's two-stage value, his Goldman Sachs valuation of May 2011 and three
+  of his real options, and an American put from Hull.
+- Tests run on real filings from 24 companies. For the first 18, in every year held, no company's net income disagrees
+  with its reported earnings per share. In the latest year, cash flow ties for each one. The balance sheet check is independent for 15 of the
   18; Coca-Cola, HCA and Walmart do not report total liabilities, and the app says "not testable" instead of ticking them.
+  For the seven banks the latest year ties. JPMorgan's, Wells Fargo's and Goldman's income statements also add up to the
+  dollar from filed lines in all ten years; for the other four, some years have a line worked out from the rest.
 
 ```bash
 cargo test --workspace
@@ -76,23 +100,36 @@ uv run --no-project --with openpyxl python checks/verify.py books
 
 ## Speed
 
-Measured on an Apple M2 Pro with `cargo run --release -p tieout-tui --example speed`. Coca-Cola's model has 1,656 cells,
-and 2,008 with six peers and a company to buy.
+Measured on an Apple M2 Pro with `cargo run --release -p tieout-tui --example speed`. Coca-Cola's model has 1,854 cells,
+and 2,206 with six peers and a company to buy.
 
 | | Median | 99th percentile |
 |---|---|---|
-| Edit one assumption, value recomputed | 20 µs | 25 µs |
-| Edit growth in every year, value recomputed | 26 µs | 30 µs |
-| Value screen: key press to finished 140 × 40 frame | 4.9 ms | 5.3 ms |
-| Buyout screen: the same | 0.19 ms | 0.21 ms |
-| Whole model rebuilt after adding a peer | 2.1 ms | 2.7 ms |
+| Edit one assumption, value recomputed | 22 µs | 34 µs |
+| Edit growth in every year, value recomputed | 28 µs | 38 µs |
+| Value screen: key press to finished 140 × 40 frame | 5.3 ms | 5.5 ms |
+| Buyout screen: the same | 0.18 ms | 0.21 ms |
+| Simulation screen: the same, 20,000 futures | 6.6 ms | 6.8 ms |
+| 100,000 futures of the whole model | 14 ms | 14 ms |
+| Whole model rebuilt after adding a peer | 2.4 ms | 2.6 ms |
+| Hindcast: a model for each of 17 annual reports | 104 ms | 106 ms |
 
 The value screen's frame includes the sensitivity chart, the 25-cell grid and the reverse DCF, all recomputed on each key press.
 It excludes the time the terminal itself takes to paint.
 
 ## Limits
 
-- Not for banks, insurers or REITs yet. They open with their filings only, and the app says why.
+- Not for insurers or REITs, nor for brokers and fund managers without net interest income. They open with their filings only, and the app says why.
+- For banks there are no peers, deals, credit or option screens. Required capital is held at the latest ratio of tangible
+  equity to tangible assets, not at the bank's regulatory minimum, which the tagged filings do not give.
+  A bank keeps the return it earns above its cost of equity in the last forecast year for ever unless you lower that share.
+  For JPMorgan that is 44% of the value.
+- The simulation's spreads come from ten years at most and are capped, so rare disasters are under-represented. In the
+  hindcast its 5–95% band held fewer results than the 90% it should.
+- A credit rating here is read from interest cover alone. A company that would be worth more than it owes even on earnings
+  that barely pay its way gets no recovery figure in the headline. Recovery uses a usual multiple and typical liquidation rates, not
+  the company's own loan documents.
+- Option values rest on the share price's volatility and on round assumptions about size and cost, which you should replace.
 - US filers that report in US dollars. Prices come from Yahoo Finance, an unofficial source that can change or stop.
 - Default assumptions are mechanical: recent ratios carried forward and growth fading to the long-run rate. They are a
   starting point, and for some companies the result is far from the market price.

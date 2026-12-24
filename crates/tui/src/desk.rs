@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use tieout_data::market::MarketInputs;
 use tieout_data::{Company, Statements};
 use tieout_engine::{CellId, Kind, Model, State};
-use tieout_models::{Bar, Book, CompanyModel, Implied, Options, Party, Range};
+use tieout_models::{Bar, Book, Choices, CompanyModel, Hindcast, Implied, Options, Party, Range, Simulation};
 
 use crate::app::{Opened, Subject};
 
@@ -46,7 +46,15 @@ pub struct Desk {
     undone: Vec<Step>,
     derived: Option<Derived>,
     ranges: Option<Vec<Range>>,
+    simulation: Option<Simulation>,
+    choices: Option<Choices>,
+    /// What came of past forecasts. No assumption touches it, so it is worked out once.
+    past: Option<Result<Hindcast, String>>,
 }
+
+/// Futures drawn after each edit: enough to pin the median to well under 1%, and quick
+/// enough to follow a key held down.
+pub const FUTURES: usize = 20_000;
 
 impl Desk {
     pub fn new(o: Opened) -> Desk {
@@ -66,6 +74,9 @@ impl Desk {
             undone: vec![],
             derived: None,
             ranges: None,
+            simulation: None,
+            choices: None,
+            past: None,
         };
         if let Some(m) = d.subject.valued() {
             let (up, down) = m.default_cases(&base);
@@ -120,7 +131,7 @@ impl Desk {
                 changed = moved;
             }
         }
-        (self.derived, self.ranges) = (None, None);
+        self.forget();
         changed
     }
 
@@ -156,7 +167,7 @@ impl Desk {
 
     pub fn next_case(&mut self) {
         self.active = (self.active + 1) % self.cases.len();
-        (self.derived, self.ranges) = (None, None);
+        self.forget();
     }
 
     /// A copy of the active case under a new name, which becomes the active one.
@@ -165,7 +176,7 @@ impl Desk {
         let (state, own) = (c.state.clone(), c.own.clone());
         self.cases.push(Case { name: name.into(), state, own });
         self.active = self.cases.len() - 1;
-        (self.derived, self.ranges) = (None, None);
+        self.forget();
     }
 
     /// Builds the model again with other companies in it. Every edit in every case stays,
@@ -195,8 +206,36 @@ impl Desk {
         self.undone.retain(|s| !s.cells.is_empty());
         self.subject = Subject::Valued(new);
         (self.peers, self.target) = (options.peers, options.target);
-        (self.derived, self.ranges) = (None, None);
+        self.forget();
         Ok(())
+    }
+
+    /// Drops everything worked out from the assumptions as they were.
+    fn forget(&mut self) {
+        (self.derived, self.ranges, self.simulation, self.choices) = (None, None, None, None);
+    }
+
+    /// The same seed every time, so that a change in the result comes from the edit alone.
+    pub fn simulation(&mut self) -> Option<&Simulation> {
+        if self.simulation.is_none() {
+            let m = self.subject.valued()?;
+            self.simulation = Some(m.simulate(&self.cases[self.active].state, FUTURES, 1));
+        }
+        self.simulation.as_ref()
+    }
+
+    pub fn choices(&mut self) -> Option<&Choices> {
+        if self.choices.is_none() {
+            self.choices = self.subject.valued()?.options(&self.cases[self.active].state);
+        }
+        self.choices.as_ref()
+    }
+
+    pub fn past(&self) -> Option<&Result<Hindcast, String>> {
+        self.past.as_ref()
+    }
+    pub fn set_past(&mut self, h: Result<Hindcast, String>) {
+        self.past = Some(h);
     }
 
     pub fn ranges(&mut self) -> &[Range] {
