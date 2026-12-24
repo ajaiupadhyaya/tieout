@@ -14,3 +14,6 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 chrono = { workspace = true }
 flate2 = "1"
+
+[dev-dependencies]
+calamine = "0.40.0"

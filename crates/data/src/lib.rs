@@ -13,7 +13,7 @@ mod store;
 mod tie;
 pub mod yields;
 
-pub use facts::{Company, Fact, FactRef, Facts, FilingRef, ParseError};
+pub use facts::{Company, Fact, FactRef, Facts, FilingRef, ParseError, filing_url};
 pub use line::{Line, Section};
 pub use normalize::{Col, Column, ColumnKind, How, Sourced, Statements, StatementsError, Template};
 pub use store::{Fetched, Store, StoreError, contact_header};

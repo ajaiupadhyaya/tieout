@@ -1,3 +1,5 @@
 /target
 *.xlsx
+!docs/example/*.xlsx
+__pycache__/
 .DS_Store

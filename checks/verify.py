@@ -1,7 +1,8 @@
 """Checks the engine against two independent calculations.
 
-1. Every formula in each exported workbook is recalculated here, from the inputs
-   up, by a small evaluator that shares no code with the engine.
+1. Every formula on every tab of each exported workbook is recalculated here, from the
+   inputs up, by a small evaluator that shares no code with the engine. So is every cell
+   of the sensitivity tables, by running the whole workbook again.
 2. The forecast, valuation, peers, buyout, merger and credit view, or for a bank its
    forecast and equity value, are rebuilt by hand below, straight from the inputs and
    the filed figures, without looking at any formula.
@@ -25,26 +26,47 @@ from datetime import date
 from pathlib import Path
 
 import openpyxl
+from openpyxl.utils import coordinate_to_tuple, range_boundaries
+from openpyxl.worksheet.formula import DataTableFormula
 
 NAN = float("nan")
 LIMIT = 1e-9
 
 
 def read(path):
+    """Every cell of every tab, by tab and address, and the model's own cells by key."""
     formulas = openpyxl.load_workbook(path)
     values = openpyxl.load_workbook(path, data_only=True)
-    about = {r[0].value: r[1].value for r in formulas["About"].iter_rows() if r[0].value != "Note"}
-    rows = {}
-    for f, v in zip(formulas["Model"].iter_rows(min_row=2), values["Model"].iter_rows(min_row=2)):
-        got = v[3].value
-        got = float(got) if isinstance(got, (int, float)) else NAN
-        rows[f[3].row] = dict(money=f[3].number_format.startswith("#,##0;"), kind=f[2].value, formula=f[3].value, engine=got, key=f[4].value)
-    return about, rows
+    named = {}
+    for r in formulas["Sources"].iter_rows(min_row=5):
+        key, kind, where = r[0].value, r[3].value, r[4].value
+        tab, at = where.split("!")
+        named[(tab, *coordinate_to_tuple(at))] = (key, kind)
+    model, rest, tables, loose = {}, {}, [], {}
+    for tab in formulas:
+        if tab.title == "Sources":
+            continue
+        for row, kept in zip(tab.iter_rows(), values[tab.title].iter_rows()):
+            for f, v in zip(row, kept):
+                at = (tab.title, f.row, f.column)
+                if isinstance(f.value, DataTableFormula):
+                    tables.append((tab.title, f.value))
+                elif at in named or isinstance(f.value, str) and f.value.startswith("=") and f.data_type == "f":
+                    got = float(v.value) if isinstance(v.value, (int, float)) else NAN
+                    key, kind = named.get(at, (f"{tab.title}!{f.coordinate}", "link"))
+                    cell = dict(money=f.number_format.startswith("#,##0"), kind=kind, formula=f.value, engine=got, key=key, tab=tab.title)
+                    (model if at in named else rest)[at] = cell
+                elif tab.title in ("Summary", "Value") and isinstance(f.value, (int, float)):
+                    loose[at] = float(f.value)  # the circuit breaker, and what the tables vary
+    if len(model) != len(named):
+        raise SystemExit(f"{path.name}: a cell the Sources tab lists is empty")
+    # In the order of the model, which is the order of the Sources tab.
+    return {at: model[at] for at in named}, rest, tables, values, loose
 
 
 # --- 1. Recalculate the workbook ---------------------------------------------------
 
-TOKEN = re.compile(r"\s*(?:(\d+(?:\.\d*)?(?:[eE][+-]?\d+)?)|(?:_xlfn\.)?([A-Z]+)\(|D(\d+)|(.))")
+TOKEN = re.compile(r"\s*(?:(\d+(?:\.\d*)?(?:[eE][+-]?\d+)?)|(?:_xlfn\.)?([A-Z]+)\(|((?:[A-Za-z]+!)?[A-Z]{1,3}\d+)|(.))")
 
 
 class Formula:
@@ -54,8 +76,8 @@ class Formula:
     workbook is never run as code.
     """
 
-    def __init__(self, text):
-        self.text, self.at = text, 0
+    def __init__(self, text, tab):
+        self.text, self.at, self.tab, self.cells = text, 0, tab, set()
         self.step()
         self.run = self.compare()
         if self.kind != "end":
@@ -73,7 +95,8 @@ class Formula:
         elif name:
             self.kind, self.value = "call", name
         elif cell:
-            self.kind, self.value = "cell", int(cell)
+            tab, _, at = cell.rpartition("!")
+            self.kind, self.value = "cell", (tab or self.tab, *coordinate_to_tuple(at))
         else:
             self.kind, self.value = "sign", sign
 
@@ -116,6 +139,7 @@ class Formula:
         if kind == "number":
             return lambda v: value
         if kind == "cell":
+            self.cells.add(value)
             return lambda v: v[value]
         if kind == "sign" and value == "-":
             a = self.atom()
@@ -126,6 +150,10 @@ class Formula:
             return a
         if kind == "call" and value == "AGGREGATE":
             return self.aggregate()
+        if kind == "call" and value == "SUM":
+            cells = self.span(self.take_cell())
+            self.take(")")
+            return lambda v: sum(v[c] for c in cells)
         if kind == "call" and value in CALLS:
             args = []
             while not self.next_is(")"):
@@ -136,19 +164,35 @@ class Formula:
             return CALLS[value](*args)
         raise ValueError(f"cannot read {self.text!r}")
 
+    def take_cell(self):
+        if self.kind != "cell":
+            raise ValueError(f"expected a cell in {self.text!r}")
+        cell = self.value
+        self.step()
+        return cell
+
+    def span(self, first):
+        """The cells from `first` to the one after the colon, in one row or column."""
+        self.take(":")
+        _, row, col = self.take_cell()
+        tab, top, left = first
+        cells = [(tab, r, c) for r in range(top, row + 1) for c in range(left, col + 1)]
+        self.cells.update(cells)
+        return cells
+
     def aggregate(self):
-        """AGGREGATE(16,6,Da:Db,q): the percentile of the cells that are not errors."""
-        parts = []
-        for want, after in [("number", ","), ("number", ","), ("cell", ":"), ("cell", ","), ("number", ")")]:
-            if self.kind != want:
+        """AGGREGATE(16,6,a:b,q): the percentile of the cells that are not errors."""
+        for want in (16, 6):
+            if (self.kind, self.value) != ("number", want):
                 raise ValueError(f"cannot read {self.text!r}")
-            parts.append(self.value)
             self.step()
-            self.take(after)
-        if parts[:2] != [16, 6]:
-            raise ValueError(f"cannot read {self.text!r}")
-        _, _, first, last, q = parts
-        return lambda v: percentile([v[r] for r in range(first, last + 1)], q)
+            self.take(",")
+        cells = self.span(self.take_cell())
+        self.take(",")
+        q = self.value
+        self.step()
+        self.take(")")
+        return lambda v: percentile([v[c] for c in cells], q)
 
 
 def percentile(values, q):
@@ -196,24 +240,36 @@ def otherwise(a, b):
 
 
 OPS = {"+": lambda a, b: a + b, "-": lambda a, b: a - b, "*": lambda a, b: a * b, "/": lambda a, b: a / b if b != 0 else NAN, "^": power}
-CALLS = {"IF": choose, "IFERROR": otherwise, "MIN": pick(min), "MAX": pick(max), "EXP": lambda a: lambda v: math.exp(a(v)), "NA": lambda: lambda v: NAN}
+CALLS = {"IF": choose, "IFERROR": otherwise, "MIN": pick(min), "MAX": pick(max), "EXP": lambda a: lambda v: math.exp(a(v)), "NA": lambda: lambda v: NAN,
+         "ISNUMBER": lambda a: lambda v: float(not math.isnan(a(v)))}
 
 
-def recalculate(rows):
-    v, code = {}, {}
+def compiled(cell):
+    if "code" not in cell:
+        cell["code"] = Formula(cell["formula"][1:], cell["tab"])
+    return cell["code"]
+
+
+def recalculate(rows, loose):
+    v, code = dict(loose), {}
     for r, c in rows.items():
         if isinstance(c["formula"], str) and c["formula"].startswith("="):
-            v[r] = 0.0
-            code[r] = Formula(c["formula"][1:]).run
+            v[r], code[r] = 0.0, compiled(c).run
         else:
             v[r] = float(c["formula"])
-    # Plain repeated sweeps in sheet order, as a spreadsheet with iteration on would do.
+    return settle(rows, v, code)
+
+
+def settle(rows, v, code):
+    """Plain repeated sweeps in the model's order, as a spreadsheet with iteration on would do."""
     for sweep in range(2000):
         moved = False
         for r, f in code.items():
             new, old = f(v), v[r]
             if not (new == old or (math.isnan(new) and math.isnan(old))):
-                moved = moved or math.isnan(new) != math.isnan(old) or abs(new - old) > 1e-13 * max(abs(new), 1e-6)
+                # Differences of large sums of money never settle below a fraction of a cent.
+                least = 1e-4 if rows[r]["money"] else 1e-19
+                moved = moved or math.isnan(new) != math.isnan(old) or abs(new - old) > max(1e-13 * abs(new), least)
                 v[r] = new
         if not moved:
             return v, sweep
@@ -223,6 +279,25 @@ def recalculate(rows):
                 if math.isnan(v[r]):
                     v[r] = 0.0
     raise SystemExit("no fixed point")
+
+
+def rerun(rows, users, v, change, answer):
+    """One cell of the solved model `v` after some assumptions change: only what follows from them moves."""
+    after, todo = set(), list(change)
+    while todo:
+        for r in users.get(todo.pop(), ()):
+            if r not in after:
+                after.add(r)
+                todo.append(r)
+    before, todo = {answer}, [answer]
+    while todo:
+        c = rows.get(todo.pop(), {})
+        for r in c["code"].cells if "code" in c else ():
+            if r not in before:
+                before.add(r)
+                todo.append(r)
+    v = {**v, **change}
+    return settle(rows, v, {r: c["code"].run for r, c in rows.items() if r in after and r in before})[0][answer]
 
 
 # --- 2. Rebuild the valuation by hand -----------------------------------------------
@@ -623,6 +698,9 @@ def beyond_the_cells(about, given, known, hand, extra):
     for (a, kind), (b, _) in zip(spreads(own), spreads(extra["draws"])):
         error = (1 - a * a) * math.sqrt(2 / n) if kind else a / math.sqrt(n)
         far = max(far, abs(a - b) / error if error > 1e-12 else 0.0 if abs(a - b) < 1e-12 else math.inf)
+    if not values or theirs["mean"] is None:
+        # Without a figure for debt no future has a value. Both have to say so.
+        return max(gaps), far if not values and theirs["mean"] is None and theirs["failed"] == 1 else math.inf
     apart = abs(statistics.fmean(values) - theirs["mean"]) / math.hypot(theirs["sd"] / math.sqrt(len(values)), theirs["error"])
     return max(gaps), max(apart, far)
 
@@ -828,21 +906,122 @@ def gap(a, b, money):
     return abs(a - b) / max(abs(a), abs(b), 1e6 if money else 1e-3)
 
 
+def verdict(text, v):
+    """What a check on the summary should say, from the cells it names and the room it allows."""
+    cells = [(m[1], *coordinate_to_tuple(m[2])) for m in re.finditer(r"([A-Za-z]+)!([A-Z]+\d+)", text)]
+    seen = [v[c] for c in cells]
+    if "ISNUMBER(" in text:
+        return "LOOK" if math.isnan(seen[0]) else "OK"
+    room = float(re.search(r"<([\d.]+)", text)[1])
+    if "ABS(" in text:
+        seen = [seen[0] - seen[1]]
+    else:
+        seen = seen[: len(seen) // 2]
+    if any(math.isnan(x) for x in seen):
+        return re.search(r'"([^"]+)"\)$', text)[1]
+    return "OK" if all(abs(x) < room for x in seen) else "LOOK"
+
+
+def tabs(rest, tables, values, rows, v):
+    """Links, checks and sensitivity tables: what the workbook adds to the model."""
+    solved, v, users = v, dict(v), {}
+    for at, c in rows.items():
+        for r in c["code"].cells if "code" in c else ():
+            users.setdefault(r, []).append(at)
+    for tab, t in tables:
+        left, top, right, bottom = range_boundaries(t.ref)
+        across, down = (tab, *coordinate_to_tuple(t.r1)), t.r2 and (tab, *coordinate_to_tuple(t.r2))
+        sheet = values[tab]
+        corner = rest[(tab, top - 1 if down else top, left - 1)]["formula"]
+        answer = (tab, *coordinate_to_tuple(corner[1:]))
+        for r in range(top, bottom + 1):
+            for c in range(left, right + 1):
+                change = {across: float(sheet.cell(top - 1, c).value)}
+                if down:
+                    change[down] = float(sheet.cell(r, left - 1).value)
+                kept = sheet.cell(r, c).value
+                key = (tab, r, c)
+                if key in rest or not (isinstance(kept, (int, float)) or kept == "#N/A"):
+                    raise SystemExit(f"{tab}!{r},{c} is in a table, but holds something of its own")
+                v[key] = rerun(rows, users, solved, change, answer)
+                rest[key] = dict(key=f"{tab}!{r},{c}", engine=float(kept) if isinstance(kept, (int, float)) else NAN, money=False, formula=None)
+    for at, c in rest.items():
+        if not c["formula"]:
+            continue
+        said = values[at[0]].cell(at[1], at[2]).value
+        if '"OK"' in c["formula"]:
+            if said != verdict(c["formula"], v):
+                raise SystemExit(f"{c['key']} says {said}")
+        elif '"' not in c["formula"]:
+            v[at] = compiled(c).run(v)
+        elif said != sentence(c["formula"], at[0], values, v):
+            raise SystemExit(f"{c['key']} says {said}")
+    return v
+
+
+def sentence(text, tab, values, v):
+    """The two other cells that hold words: the verdict on all checks, and the heading of the range chart."""
+    if m := re.fullmatch(r'=IF\(COUNTIF\((\w+):(\w+),"LOOK"\)=0,"([^"]+)","([^"]+)"\)', text):
+        seen = [c.value for row in values[tab][f"{m[1]}:{m[2]}"] for c in row]
+        return m[4] if "LOOK" in seen else m[3]
+    if m := re.fullmatch(r'="([^"]+)"&TEXT\((\w+)!(\w+),"#,##0.00"\)', text):
+        return f"{m[1]}{v[(m[2], *coordinate_to_tuple(m[3]))]:,.2f}"
+    raise SystemExit(f"nobody checks {text}")
+
+
+def moved(rows, tables, rest, values, solved):
+    """Changes each lever as a person would in Excel. The middle of every table has to be the new value."""
+    users = {}
+    for at, c in rows.items():
+        for r in c["code"].cells if "code" in c else ():
+            users.setdefault(r, []).append(at)
+    worst = (0.0, "")
+    for lever, by in (("TerminalGrowth", 0.004), ("WaccShift", 0.007), ("ExitShift", -0.6), ("ExitMultiple", 1.5)):
+        cell = next((at for at, c in rows.items() if c["key"] == lever and c["kind"] == "assumption"), None)
+        if cell is None:
+            continue
+        for tab, t in tables:
+            left, top, right, bottom = range_boundaries(t.ref)
+            across, down = (tab, *coordinate_to_tuple(t.r1)), t.r2 and (tab, *coordinate_to_tuple(t.r2))
+            answer = (tab, *coordinate_to_tuple(rest[(tab, top - 1 if down else top, left - 1)]["formula"][1:]))
+            edit = {cell: solved[cell] + by}
+            want = rerun(rows, users, solved, edit, answer)
+            middle = {across: float(values[tab].cell(top - 1, (left + right) // 2).value)}
+            if down:
+                middle[down] = float(values[tab].cell((top + bottom) // 2, left - 1).value)
+            worst = max(worst, (gap(rerun(rows, users, solved, edit | middle, answer), want, False), f"{lever} moved"))
+    return worst
+
+
 def check(path):
-    about, rows = read(path)
-    v, sweeps = recalculate(rows)
-    first = max((gap(v[r], c["engine"], c["money"]), c["key"]) for r, c in rows.items())
+    rows, rest, tables, values, loose = read(path)
+    if len(tables) != 2:
+        raise SystemExit(f"{path.name} has {len(tables)} sensitivity tables")
+    solved, _ = recalculate(rows, loose)
+    v = tabs(rest, tables, values, rows, solved)
+    # Words have been checked already; every other formula has a number to compare.
+    first = max((gap(v[r], c["engine"], c["money"]), c["key"]) for r, c in {**rows, **rest}.items() if '"' not in str(c["formula"]))
+    first = max(first, moved(rows, tables, rest, values, solved))
     engine = {c["key"]: c["engine"] for c in rows.values()}
+    # Two missing answers agree, so say how many there are, and never let the answer itself go missing unnoticed.
+    missing = sum(math.isnan(x) for x in engine.values())
+    if math.isnan(engine["ValuePerShare"]) != (".missing" in path.name):
+        raise SystemExit(f"{path.name}: value per share is {engine['ValuePerShare']}")
     beside = Path(path.parent, path.name.split(".")[0] + ".json")
     others = json.loads(beside.read_text()) if beside.exists() else {}
-    given = {c["key"]: c["engine"] for c in rows.values() if c["kind"] in ("input", "filed")}
+    given = {c["key"]: c["engine"] for c in rows.values() if c["kind"] in ("assumption", "filed")}
     rebuild = bank_by_hand if "CapitalShift" in given else by_hand
-    hand = rebuild(about, given, engine, others)
     extra = json.loads(path.with_suffix(".json").read_text())
+    about = extra["about"]
+    hand = rebuild(about, given, engine, others)
     third, apart = beyond_the_cells(about, given, engine, rebuild, extra)
     money = {c["key"]: c["money"] for c in rows.values()}
+    if ".missing" in path.name:
+        # Python takes a missing figure for the smaller one when it compares, so the rebuild can print a number
+        # where there is none. Compare it where the workbook has a number; part 1 has covered the rest.
+        hand = {k: x for k, x in hand.items() if k == "ValuePerShare" or not math.isnan(engine[k])}
     second = max((gap(x, engine[k], money[k]), k) for k, x in hand.items())
-    return path.name, len(rows), first, second, third, apart, engine["ValuePerShare"], hand["ValuePerShare"]
+    return path.name, len(rows), missing, first, second, third, apart, engine["ValuePerShare"], hand["ValuePerShare"]
 
 
 if __name__ == "__main__":
@@ -850,12 +1029,12 @@ if __name__ == "__main__":
     if not files:
         raise SystemExit("no workbooks found")
     bad = 0
-    print(f"{'workbook':20}{'cells':>7}{'worst recalculated cell':>34}{'worst cell by hand':>34}{'worst option or trial':>24}{'simulations':>13}{'value':>12}")
+    print(f"{'workbook':20}{'cells':>7}{'missing':>9}{'worst recalculated cell':>34}{'worst cell by hand':>34}{'worst option or trial':>24}{'simulations':>13}{'value':>12}")
     with ProcessPoolExecutor(8) as pool:
-        for name, n, a, b, c, apart, x, h in pool.map(check, files):
+        for name, n, gone, a, b, c, apart, x, h in pool.map(check, files):
             # Five standard errors: chance alone goes further about once in two million tries.
             ok = a[0] <= LIMIT and b[0] <= LIMIT and c[0] <= LIMIT and apart < 5
             bad += not ok
-            print(f"{name:20}{n:7}{a[0]:12.1e} {a[1]:>21}{b[0]:12.1e} {b[1]:>21}{c[0]:12.1e} {c[1]:>11}{apart:9.1f} s.e.{x:12.4f}{'' if ok else f'  MISMATCH ({h:.4f})'}")
+            print(f"{name:20}{n:7}{gone:9}{a[0]:12.1e} {a[1]:>21}{b[0]:12.1e} {b[1]:>21}{c[0]:12.1e} {c[1]:>11}{apart:9.1f} s.e.{x:12.4f}{'' if ok else f'  MISMATCH ({h:.4f})'}")
     print(f"{len(files) - bad} of {len(files)} workbooks agree to {LIMIT:g}")
     sys.exit(bad > 0)

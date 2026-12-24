@@ -68,6 +68,8 @@ pub struct Book {
     pub start: State,
     pub name: String,
     pub ticker: String,
+    /// The SEC's number for the company.
+    pub cik: u64,
     /// Label of the last full year reported, such as `FY25`.
     pub last_actual: String,
     pub sources: HashMap<CellId, Source>,
@@ -93,6 +95,7 @@ impl Book {
         let interim: Vec<String> =
             [s.year_to_date(), s.prior_year_to_date()].into_iter().flatten().map(|c| s.column(c).label.clone()).collect();
         Ok(Book {
+            cik: c.cik,
             start: model.state(),
             name: c.name.clone(),
             ticker: w.ticker.clone(),

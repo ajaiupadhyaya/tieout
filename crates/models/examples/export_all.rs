@@ -24,7 +24,11 @@ fn save(dir: &std::path::Path, name: &str, m: &CompanyModel, s: &State) {
     let draws: Vec<Vec<f64>> = (0..4_000).map(|i| m.scenario(s, 7, i).into_iter().map(|x| x.1).collect()).collect();
     let choice = |c: &Choice| serde_json::json!([c.value, c.per_share, c.now]);
     let options = m.options(s).map(|c| serde_json::json!({ "expand": choice(&c.expand), "close": choice(&c.abandon), "both": choice(&c.both), "project": choice(&c.project), "waiting": c.waiting }));
-    let extra = serde_json::json!({ "trials": trials, "draws": draws, "options": options, "simulation": { "mean": sim.mean, "sd": sim.sd, "error": sim.error(), "failed": sim.failed as f64 / sim.trials as f64 } });
+    let about = serde_json::json!({
+        "Last annual report": m.last_actual, "Fiscal year end": m.year_end, "Starting balance sheet": m.balance.0, "Starting balance sheet date": m.balance.1,
+        "Price date": m.price_date, "Forecast years": m.forecast_labels.join(" "),
+    });
+    let extra = serde_json::json!({ "about": about, "trials": trials, "draws": draws, "options": options, "simulation": { "mean": sim.mean, "sd": sim.sd, "error": sim.error(), "failed": sim.failed as f64 / sim.trials as f64 } });
     std::fs::write(dir.join(format!("{name}.json")), extra.to_string()).unwrap();
 }
 
@@ -79,6 +83,8 @@ fn main() {
                 let find = |k: &str| m.model.find(k).unwrap();
                 let mut base = m.start.clone();
                 if m.model.get(&base, find("Debt")).is_nan() {
+                    // No value until someone types the debt. That workbook has to be right too.
+                    save(dir, &format!("{t}.missing"), &m, &base);
                     m.model.set(&mut base, &[(find("Debt"), 150e9)]);
                 }
                 save(dir, &format!("{t}.base"), &m, &base);
