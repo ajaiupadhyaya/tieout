@@ -2,7 +2,7 @@
 //! covenants, and the sponsor's return.
 
 use tieout_data::Line;
-use tieout_engine::{CellId, Expr, Unit, if_gt, max, min, pow, sum};
+use tieout_engine::{CellId, Expr, Unit, if_gt, irr, max, min, pow, sum};
 
 use crate::capital::Capital;
 use crate::company::{Work, dated};
@@ -34,13 +34,21 @@ impl Work<'_> {
             ("BuyoutEbitda", "Ebitda", "EBITDA"),
             ("BuyoutDepreciation", "Depreciation", "Depreciation & amortization"),
             ("BuyoutCapex", "Capex", "Capital expenditure"),
-            ("BuyoutWorking", "OtherOperatingCash", "Working capital & other"),
+            ("BuyoutWorking", "WorkingChange", "Working capital & other"),
             ("BuyoutOther", "OtherNonOperating", "Other income"),
             ("BuyoutPaidOut", "MinorityIncome", "Paid to outside owners"),
         ];
         for (i, p) in columns.iter().enumerate() {
             for (key, from, label) in lines {
+                // A report since closing has changed more than working capital and investment did:
+                // a business bought or sold, a currency that moved. That is the buyer's too.
+                let since = plan.rest.as_ref().filter(|r| i == 1 && key == "BuyoutWorking" && r.year == *p);
                 let (note, e) = match (self.find(from, p), i) {
+                    (Some(_), _) if since.is_some() => {
+                        let moved = self.assets_kept(&columns[0]) - self.assets_kept(p);
+                        let (capex, worn) = (self.find("Capex", p).expect("the plan has it"), self.find("Depreciation", p).expect("the plan has it"));
+                        ("from the forecast, with whatever else the latest report has changed since closing".into(), moved - capex - worn)
+                    }
                     (Some(c), _) => ("from the forecast".to_string(), Expr::from(c)),
                     (None, 0) => (String::new(), Expr::Num(0.0)),
                     (None, _) if key == "BuyoutWorking" => {
@@ -61,7 +69,7 @@ impl Work<'_> {
 
     /// Operating, fixed and other long-lived assets that the deal leaves in place, without goodwill.
     fn assets_kept(&self, p: &str) -> Expr {
-        let lines = [Line::Ppe, Line::Intangibles, Line::LongInvestments];
+        let lines = [Line::Ppe, Line::Intangibles, Line::Trademarks, Line::LongInvestments];
         sum(self.find("NetOperating", p).into_iter().chain(lines.iter().filter_map(|&l| self.line(l, p))).map(Expr::from))
     }
 
@@ -119,12 +127,21 @@ impl Work<'_> {
         let undrawn = self.input("RevolverFee", None, "Fee on the undrawn revolver", Percent, "default: 0.5%", 0.005);
         let debt_fee = self.input("DebtFee", None, "Financing fees", Percent, "of new debt. default: 2%", 0.02);
         let fee_years = self.input("FeeYears", None, "Years to write off financing fees", Number, "default: seven, the life of a term loan; at least one", 7.0);
+        let mut off = |key: &str, label: &str, note: &str, x: f64| self.input(key, None, label, Percent, note, x);
+        let below = "of what has to be repaid, so 2% means issued at 98. default: none; a point or two is common";
+        let discounts = [("TermDiscount", "Term loan, issue discount"), ("NoteDiscount", "Senior notes, issue discount"), ("PikDiscount", "Pay-in-kind notes, issue discount")].map(|(k, l)| off(k, l, below, 0.0));
+        let added = "share of the interest that is added to the debt instead of paid, on what is owed when the year begins. default: ";
+        off("TermInKind", "Term loan, interest in kind", &format!("{added}none"), 0.0);
+        off("NoteInKind", "Senior notes, interest in kind", &format!("{added}none"), 0.0);
+        off("PikInKind", "Pay-in-kind notes, in kind", &format!("{added}all of it"), 1.0);
+        let rolled = off("RolloverShare", "Managers' part of the equity", "shares they keep instead of selling, as a share of all the equity put in. default: none; 10% to 20% is common", 0.0);
+        let pool = off("OptionPool", "Option pool for managers", "their share of whatever the equity earns above what was put in. default: none; 5% to 15% is common", 0.0);
         let interest_limit = self.input("InterestLimit", None, "Interest deductible, of EBITDA", Percent, "plus interest earned. default: 30%, section 163(j) as it applies to years from 2025", 0.30);
         let advice = self.input("AdviceFee", None, "Advisory & other fees", Percent, "of the price paid for the shares; expensed at closing. default: 1%", 0.01);
 
         // Sources and uses.
         let loan0 = self.formula("TermLoan", Some(&close), "Term loan", Money, "no answer below nothing", if_gt(0.0, term, f64::NAN, term * base.clone()));
-        let notes = self.formula("SeniorNotes", None, "Senior notes", Money, "repaid at the sale", note * base.clone());
+        let notes = self.formula("SeniorNotes", Some(&close), "Senior notes", Money, "repaid at the sale", note * base.clone());
         let pik0 = self.formula("PikNotes", Some(&close), "Pay-in-kind notes", Money, "", pik * base.clone());
         let commitment = self.formula("RevolverLimit", None, "Revolver size", Money, "", limit * base);
         let raised = self.formula("NewDebt", None, "New debt", Money, "", sum([loan0.into(), notes.into(), pik0.into()]));
@@ -132,10 +149,17 @@ impl Work<'_> {
         let on_hand = self.or_zero(Line::Cash, &close) + self.or_zero(Line::ShortInvestments, &close);
         let own_cash = self.formula("CashFromBalance", None, "The company's own cash", Money, &format!("cash and short-term investments at closing, above the minimum of {}", if k == 0 { "the last balance sheet" } else { "the forecast" }), on_hand.clone() - min_cash);
         let fees = self.formula("FinancingFees", None, "Financing fees paid", Money, "", debt_fee * raised);
+        let discount = self.formula("IssueDiscount", None, "Issue discount", Money, "what lenders keep back of the amount to be repaid", sum(discounts.iter().zip([loan0, notes, pik0]).map(|(&d, x)| d * x)));
         let advice_paid = self.formula("AdvicePaid", None, "Advisory fees paid", Money, "", advice * equity);
-        let uses = self.formula("UsesTotal", None, "Total uses", Money, "", sum([equity, old_debt, fees, advice_paid].map(Expr::from)));
-        let sponsor = self.formula("SponsorEquity", None, "Sponsor's equity", Money, "whatever debt and the company's own cash do not cover", uses - raised - own_cash);
-        self.formula("SourcesTotal", None, "Total sources", Money, "", sum([loan0, notes, pik0, own_cash, sponsor].map(Expr::from)));
+        let uses = self.formula("UsesTotal", None, "Total uses", Money, "", sum([equity, old_debt, fees, discount, advice_paid].map(Expr::from)));
+        let needed = self.formula("EquityNeeded", None, "Equity put in", Money, "whatever debt and the company's own cash do not cover", uses - raised - own_cash);
+        let keeps = self.formula("RolledEquity", None, "Managers' shares kept", Money, "exchanged for shares of the new owner at the price paid", rolled * needed);
+        let sponsor = self.formula("SponsorEquity", None, "Sponsor's equity", Money, "the rest of the equity put in", needed - keeps);
+        let part = self.formula("SponsorPart", None, "Sponsor's part of the shares", Percent, "managers who keep shares rank equally with the sponsor", 1.0 - Expr::from(rolled));
+        self.formula("SourcesTotal", None, "Total sources", Money, "", sum([loan0, notes, pik0, own_cash, keeps, sponsor].map(Expr::from)));
+        self.formula("LoanRaised", Some(&close), "Term loan borrowed so far", Money, "", loan0);
+        self.formula("DiscountLeft", Some(&close), "Issue discount not yet written off", Money, "", discount);
+        self.given("DividendsToDate", Some(&close), "Dividends paid so far", Money, "", 0.0);
 
         // What stays outside the deal's debt: investments kept, leases and outside owners.
         let bs = self.label(self.balance);
@@ -160,7 +184,7 @@ impl Work<'_> {
         self.formula("BuyoutCash", Some(&close), "Cash", Money, "", min_cash);
         self.given("BuyoutRevolver", Some(&close), "Revolver", Money, "undrawn at closing", 0.0);
         self.formula("BuyoutFees", Some(&close), "Financing fees not yet written off", Money, "", fees);
-        self.formula("BuyoutEquity", Some(&close), "Shareholders' equity", Money, "sponsor's equity, less the advisory fees expensed", sponsor - advice_paid);
+        self.formula("BuyoutEquity", Some(&close), "Shareholders' equity", Money, "equity put in, less the advisory fees expensed", needed - advice_paid);
 
         let years_to_close = ((self.year_end_after(k) - self.price_date).num_days() as f64 / 365.0).max(0.0);
         let curve = self.market.curve.clone();
@@ -175,14 +199,14 @@ impl Work<'_> {
                     curve_from: years_to_close + i as f64 - 1.0,
                     curve: curve.as_ref(),
                     final_year: &final_year,
-                    floor, term_spread, note_rate, pik_rate, amortize, sweep, undrawn, commitment, notes, loan0, fees, fee_years, interest_limit, min_cash,
+                    floor, term_spread, note_rate, pik_rate, amortize, sweep, undrawn, commitment, loan0, fees, discount, debt_fee, term_discount: discounts[0], fee_years, interest_limit, min_cash,
                 });
             }
             // Totals, checks and what a sale at this year end would return.
             let g = |w: &Self, key: &str| w.find(key, p).unwrap();
-            let (cash, drawn, loan, pik) = (g(self, "BuyoutCash"), g(self, "BuyoutRevolver"), g(self, "TermLoan"), g(self, "PikNotes"));
+            let (cash, drawn, loan, notes, pik) = (g(self, "BuyoutCash"), g(self, "BuyoutRevolver"), g(self, "TermLoan"), g(self, "SeniorNotes"), g(self, "PikNotes"));
             let debt = self.formula("BuyoutDebt", here, "Total debt", Money, "revolver, term loan and both notes", sum([drawn, loan, notes, pik].map(Expr::from)));
-            let assets = cash + g(self, "BuyoutAssets") + goodwill + g(self, "BuyoutFees");
+            let assets = cash + g(self, "BuyoutAssets") + goodwill + g(self, "BuyoutFees") + g(self, "DiscountLeft");
             let check = assets - debt - outside_book.clone() - g(self, "BuyoutEquity");
             self.formula("BuyoutCheck", here, "Assets less claims", Money, "zero when the balance sheet balances", check);
             let ebitda = g(self, "BuyoutEbitda");
@@ -201,30 +225,59 @@ impl Work<'_> {
             let gone = self.formula("RoomWithoutProfit", here, "Leverage covenant, room without EBITDA", Percent, "broken by any debt at all, and safe without", if_gt(debt, 0.0, -1.0, 1.0));
             self.formula("LeverageRoom", here, "Leverage covenant, room", Percent, "how far EBITDA could fall before the covenant breaks; negative when it is broken", if_gt(ebitda, 0.0, 1.0 - debt / most / ebitda, gone));
             self.formula("CoverageRoom", here, "Interest covenant, room", Percent, "how far EBITDA could fall before the covenant breaks; negative when it is broken", if_gt(ebitda, 0.0, 1.0 - interest * least / ebitda, -1.0));
-            self.formula("FundingGap", here, "Need beyond the revolver", Money, "zero unless the revolver would have to exceed its limit", max(drawn - commitment, 0.0));
+            let before = self.find("LineOpening", p).unwrap();
+            let need = before - self.find("SpareCash", p).unwrap();
+            self.formula("FundingGap", here, "Need beyond the revolver", Money, "how far cash falls below the minimum with the revolver full; new money has to come by then", max(need - max(commitment, 0.0), 0.0));
 
             let sale = self.formula("ExitEnterpriseAt", here, "Enterprise value at a sale", Money, "today's market multiple, without the premium, so that overpaying is not rewarded", exit_multiple * ebitda);
             let worth = self.formula("ExitEquity", here, "Equity at a sale", Money, "after debt and outside owners", sale * (1.0 - Expr::from(outside)) - debt + cash + kept);
-            let times = self.formula("Moic", here, "Money multiple", Multiple, "an error when the sponsor puts in nothing", if_gt(sponsor, 0.0, max(worth, 0.0) / sponsor, f64::NAN));
-            self.formula("Irr", here, "Yearly return if sold", Percent, "", pow(times, 1.0 / Expr::from(g(self, "HeldYears"))) - 1.0);
+            let paid = g(self, "DividendsToDate");
+            let gets = self.formula("PoolPaid", here, "Paid to the option pool", Money, "their share of the gain, dividends included; nothing on a loss, and no more than there is", min(pool * max(paid + max(worth, 0.0) - needed, 0.0), max(worth, 0.0)));
+            let proceeds = self.formula("SponsorProceeds", here, "Sponsor's part of a sale", Money, "after the option pool, shared with managers who kept shares", (max(worth, 0.0) - gets) * part);
+            let times = self.formula("Moic", here, "Money multiple", Multiple, "dividends and the sale over what was put in; an error when the sponsor puts in nothing", if_gt(sponsor, 0.0, (paid * part + proceeds) / sponsor, f64::NAN));
+            // What the sponsor pays and gets, a year apart, if the sale is in this one.
+            let mut flows = vec![self.formula("SaleFlow0", here, "At closing", Money, "what the sponsor puts in", -sponsor)];
+            for (n, y) in (1..).zip(&columns[1..]) {
+                let label = if n == 1 { "A year later".to_string() } else { format!("{n} years later") };
+                let (key, note) = (format!("SaleFlow{n}"), "the sponsor's dividends, and its part of the sale in the year of the column");
+                let dividend = (n <= i).then(|| self.find("SponsorDividend", y).unwrap());
+                flows.push(match dividend {
+                    None => self.given(&key, here, &label, Money, "sold by then", 0.0),
+                    Some(d) if n == i => self.formula(&key, here, &label, Money, note, d + proceeds),
+                    Some(d) => self.formula(&key, here, &label, Money, note, d),
+                });
+            }
+            let guess = self.formula("ReturnGuess", here, "Yearly return without dividends", Percent, "were all of it paid at the sale: where the search for the return begins", pow(times, 1.0 / Expr::from(g(self, "HeldYears"))) - 1.0);
+            self.formula("Irr", here, "Yearly return if sold", Percent, "on the sponsor's cash flows; everything is lost when nothing comes back", if_gt(times, 0.0, irr(flows, guess), -1.0));
         }
 
         // The return and where it comes from.
         let end = columns.last().unwrap().clone();
         let at_end = |w: &Self, key: &str| w.find(key, &end).unwrap();
         let (worth, sold) = (at_end(self, "ExitEquity"), at_end(self, "ExitEnterpriseAt"));
-        let irr = at_end(self, "Irr");
-        self.formula("SponsorIrr", None, "Sponsor's yearly return", Percent, &format!("bought {when}, sold {hold} years later"), irr);
+        let rate = at_end(self, "Irr");
+        self.formula("SponsorIrr", None, "Sponsor's yearly return", Percent, &format!("bought {when}, sold {hold} years later"), rate);
+        // What the return takes for granted.
+        let worst = |w: &Self, key: &str, pick: fn(Expr, Expr) -> Expr| columns[1..].iter().map(|y| Expr::from(w.find(key, y).unwrap())).reduce(pick).unwrap();
+        let (most, tight, thin) = (worst(self, "FundingGap", |a, b| max(a, b)), worst(self, "LeverageRoom", |a, b| min(a, b)), worst(self, "CoverageRoom", |a, b| min(a, b)));
+        self.formula("MoneyShort", None, "New money it needs besides", Money, "the most the revolver cannot cover. The return and the highest price hold only if someone puts it in", most);
+        self.formula("LeverageWorst", None, "Leverage covenant, least room", Percent, "below zero the covenant is broken; lenders may waive it, at a price", tight);
+        self.formula("CoverageWorst", None, "Interest covenant, least room", Percent, "below zero the covenant is broken", thin);
         let times = at_end(self, "Moic");
         self.formula("SponsorMultiple", None, "Money multiple", Multiple, "", times);
-        self.formula("BuyoutGain", None, "Gain", Money, "", worth - sponsor);
+        let paid = at_end(self, "DividendsToDate");
+        let gain = self.formula("BuyoutGain", None, "Gain of all shareholders", Money, "the sale and any dividends, less the equity put in", worth + paid - needed);
         let profit_end = at_end(self, "BuyoutEbitda");
         self.formula("FromGrowth", None, "from EBITDA growth", Money, "at the multiple paid", (profit_end - profit) * entry_multiple);
         self.formula("FromMultiple", None, "from the change in multiple", Money, "the sale is at today's market multiple, so a premium paid is lost here", (exit_multiple - entry_multiple) * profit_end);
+        let more = self.formula("RecapTotal", None, "Borrowed to pay dividends", Money, "", at_end(self, "LoanRaised") - loan0);
         let (debt_end, cash_end) = (at_end(self, "BuyoutDebt"), at_end(self, "BuyoutCash"));
-        self.formula("FromDebt", None, "from repaying debt", Money, "fall in debt less cash", (raised - min_cash) - (debt_end - cash_end));
-        self.formula("FromFees", None, "lost to fees", Money, "", -(fees + advice_paid));
+        self.formula("FromDebt", None, "from repaying debt", Money, "fall in debt less cash, leaving out debt that paid a dividend", (raised + more - min_cash) - (debt_end - cash_end));
+        self.formula("FromFees", None, "lost to fees and discounts", Money, "", -(fees + discount + advice_paid) - (more - paid));
         self.formula("FromOutside", None, "to outside owners", Money, "", outside0 - outside * sold);
+        let gets = at_end(self, "PoolPaid");
+        let shared = self.formula("GainToManagers", None, "Managers' part of it", Money, "their options, and the gain on shares they kept", -(gets + rolled * (gain - gets)));
+        self.formula("SponsorGain", None, "Sponsor's gain", Money, "", gain + shared);
 
         // Nothing after closing depends on the price, so the highest price for a return has a closed form.
         let want = self.input("TargetIrr", None, "Return the sponsor wants", Percent, "default: 20%, a customary hurdle", 0.20);
@@ -233,9 +286,19 @@ impl Work<'_> {
         let held = at_end(self, "HeldYears");
         let wanted = 1.0 + Expr::from(want);
         for (key, wanted, label) in [("MaxPrice", wanted.clone(), "Highest price for that return"), ("MaxPriceHigh", wanted.clone() - points, "Highest price for a lower return"), ("MaxPriceLow", wanted + points, "Highest price for a higher return")] {
-            let put_in = worth * pow(wanted, -held);
-            let pay = (put_in + raised + own_cash - old_debt - fees) / (1.0 + Expr::from(advice));
-            let pay = self.formula(&format!("{key}Equity"), None, &format!("{label}, all shares"), Money, "what the sponsor could put in, plus debt and cash, less old debt and fees; an error when a sale leaves nothing for the sponsor", if_gt(worth, 0.0, pay, f64::NAN));
+            let after = |what: &str| format!("{}, {what}", label.replacen("Highest price for", "To earn", 1));
+            let growth = self.formula(&format!("{key}Growth"), None, &after("growth a year"), Number, "one plus the return", wanted);
+            let grown = self.formula(&format!("{key}Grown"), None, &after("growth to the sale"), Number, "", pow(growth, held));
+            // Each dividend, grown from the year it is paid to the sale.
+            let dividends = columns[2..].iter().fold(Expr::from(self.find("RecapDividend", &columns[1]).unwrap()), |sum, y| sum * growth + self.find("RecapDividend", y).unwrap());
+            let dividends = self.formula(&format!("{key}Dividends"), None, &after("dividends by then"), Money, "each grown at that return until the sale", dividends);
+            // Above a return of nothing there is a gain, and the pool takes its share of it: that is on both sides of the
+            // equation, and solved here. If the pool takes all of the sale, only the dividends are left.
+            let shared = (dividends + (1.0 - Expr::from(pool)) * max(worth, 0.0) - pool * paid) / (grown - pool);
+            let put_in = max(dividends / grown, if_gt(growth, 1.0, shared, (dividends + max(worth, 0.0)) / grown));
+            let put_in = self.formula(&format!("{key}Invested"), None, &after("equity put in"), Money, "all of it, managers' shares included", put_in);
+            let pay = (put_in + raised + own_cash - old_debt - fees - discount) / (1.0 + Expr::from(advice));
+            let pay = self.formula(&format!("{key}Equity"), None, &format!("{label}, all shares"), Money, "what the sponsor could put in, plus debt and cash, less old debt, fees and discount; an error when a sale leaves nothing for the sponsor", if_gt(put_in, 0.0, pay, f64::NAN));
             let plain = pay / sum([Some(self.cells["BasicShares"]), self.awards().0].into_iter().flatten().map(Expr::from));
             let e = match options {
                 None => plain,
@@ -269,21 +332,35 @@ impl Work<'_> {
 
         let interest = self.tear("BuyoutInterest", here, "Cash interest", Money, "on balances over the year, with the fee on the undrawn revolver; solved together with cash");
         let earned = self.tear("BuyoutEarned", here, "Interest earned", Money, "on cash over the year; solved together with it");
-        let pik0 = was(self, "PikNotes");
-        let accrued = self.formula("PikInterest", here, "Pay-in-kind interest", Money, "added to the notes", pik0 * t.pik_rate);
+        // Every tranche opens where it closed. Interest in kind is on that balance, and joins it.
+        let opens = |w: &mut Self, key: &str, from: &str, label: &str| {
+            let c = was(w, from);
+            w.formula(key, here, label, Money, "as the year before closed", c)
+        };
+        let drawn0 = opens(self, "LineOpening", "BuyoutRevolver", "Revolver, opening");
+        let loan0 = opens(self, "LoanOpening", "TermLoan", "Term loan, opening");
+        let notes0 = opens(self, "NotesOpening", "SeniorNotes", "Senior notes, opening");
+        let pik0 = opens(self, "PikOpening", "PikNotes", "Pay-in-kind notes, opening");
+        let [loan_kind, note_kind, pik_kind] = ["TermInKind", "NoteInKind", "PikInKind"].map(|k| self.cells[k]);
+        let loan_added = self.formula("LoanInKind", here, "Term loan, interest added", Money, "", loan_kind * rate * loan0);
+        let notes_added = self.formula("NotesInKind", here, "Senior notes, interest added", Money, "", note_kind * t.note_rate * notes0);
+        let pik_added = self.formula("PikInterest", here, "Pay-in-kind notes, interest added", Money, "", pik_kind * t.pik_rate * pik0);
+        let accrued = self.formula("InterestInKind", here, "Interest in kind", Money, "added to the debt instead of paid", sum([loan_added, notes_added, pik_added].map(Expr::from)));
         let (ebitda, wear, other, paid_out) = (now(self, "BuyoutEbitda"), now(self, "BuyoutDepreciation"), now(self, "BuyoutOther"), now(self, "BuyoutPaidOut"));
-        let write_off = self.formula("FeesWrittenOff", here, "Financing fees written off", Money, "in equal parts, until nothing is left", min(t.fees / max(t.fee_years, 1.0), was(self, "BuyoutFees")));
+        let so_far = was(self, "LoanRaised") - t.loan0;
+        let write_off = self.formula("FeesWrittenOff", here, "Financing fees written off", Money, "in equal parts, until nothing is left", min((t.fees + t.debt_fee * so_far.clone()) / max(t.fee_years, 1.0), was(self, "BuyoutFees")));
+        let discount_off = self.formula("DiscountWrittenOff", here, "Issue discount written off", Money, "as the fees are, but it counts as interest", min((t.discount + t.term_discount * so_far) / max(t.fee_years, 1.0), was(self, "DiscountLeft")));
 
         // Interest is deductible up to a share of EBITDA plus interest earned; the rest waits.
         let (key, label) = ("InterestCarried", "Interest carried forward for tax");
         let waiting = match (self.find(key, open), self.find("InterestAllowed", open)) {
             (Some(c), Some(a)) => {
-                let left = c + was(self, "BuyoutInterest") + was(self, "PikInterest") - a;
+                let left = c + was(self, "BuyoutInterest") + was(self, "InterestInKind") + was(self, "DiscountWrittenOff") - a;
                 self.formula(key, here, label, Money, "above the limit in earlier years", left)
             }
             _ => self.given(key, here, label, Money, "none in the first year", 0.0),
         };
-        let allowed = self.formula("InterestAllowed", here, "Interest deducted for tax", Money, "at most the limit on EBITDA, plus interest earned", min(waiting + interest + accrued, t.interest_limit * max(ebitda, 0.0) + earned));
+        let allowed = self.formula("InterestAllowed", here, "Interest deducted for tax", Money, "at most the limit on EBITDA, plus interest earned", min(waiting + interest + accrued + discount_off, t.interest_limit * max(ebitda, 0.0) + earned));
         let taxable = self.formula("BuyoutTaxable", here, "Taxable profit", Money, "", ebitda - wear + earned + other - write_off - allowed);
         let (key, label, note) = ("BuyoutLosses", "Tax losses brought forward", "made under the sponsor; older ones are not used, because the law restricts them after a sale");
         let losses = match (self.find(key, open), self.find("BuyoutLossesUsed", open)) {
@@ -296,23 +373,44 @@ impl Work<'_> {
         let used = self.formula("BuyoutLossesUsed", here, "Tax losses used", Money, "within the limit on taxable profit", min(losses, self.cells["LossLimit"] * max(taxable, 0.0)));
         let tax_rate = kept(self, "TaxRate");
         let tax = self.formula("BuyoutTax", here, "Tax", Money, "", tax_rate * (max(taxable, 0.0) - used));
-        let net = self.formula("BuyoutNet", here, "Net income", Money, "after interest, fees written off, tax and outside owners", sum([ebitda.into(), -wear, earned.into(), other.into(), -write_off, -interest, -accrued, -tax, -paid_out]));
+        let net = self.formula("BuyoutNet", here, "Net income", Money, "after interest, fees and discount written off, tax and outside owners", sum([ebitda.into(), -wear, earned.into(), other.into(), -write_off, -discount_off, -interest, -accrued, -tax, -paid_out]));
 
         // Cash first covers the minimum, then the revolver, then the term loan.
         let (capex, working) = (now(self, "BuyoutCapex"), now(self, "BuyoutWorking"));
         let flow = self.formula("BuyoutFlow", here, "Cash flow for debt", Money, "after interest, tax, capital expenditure and outside owners; stock compensation counts as paid in cash", sum([ebitda.into(), earned.into(), other.into(), -interest, -tax, -paid_out, capex.into(), working.into()]));
-        let (cash0, drawn0, loan0) = (was(self, "BuyoutCash"), was(self, "BuyoutRevolver"), was(self, "TermLoan"));
-        let due = self.formula("LoanDue", here, "Term loan, scheduled", Money, "", min(t.amortize * t.loan0, loan0));
+        let cash0 = was(self, "BuyoutCash");
+        let due = self.formula("LoanDue", here, "Term loan, repaid on schedule", Money, "a share of all that was borrowed", min(t.amortize * was(self, "LoanRaised"), loan0));
         let spare = self.formula("SpareCash", here, "Cash above the minimum", Money, "before the revolver and extra repayment", cash0 + flow - due - t.min_cash);
-        let drawn = self.formula("BuyoutRevolver", here, "Revolver", Money, "drawn when cash would fall below the minimum", max(drawn0 - spare, 0.0));
-        let extra = self.formula("LoanSwept", here, "Term loan, from spare cash", Money, "", min(t.sweep * max(spare - drawn0, 0.0), loan0 - due));
-        let loan = self.formula("TermLoan", here, "Term loan", Money, "", loan0 - due - extra);
+        let drawn = self.formula("BuyoutRevolver", here, "Revolver", Money, "drawn when cash would fall below the minimum, up to its size", min(max(drawn0 - spare, 0.0), max(t.commitment, 0.0)));
+        self.formula("LineDrawn", here, "Revolver, drawn or repaid", Money, "", drawn - drawn0);
+        let extra = self.formula("LoanSwept", here, "Term loan, repaid from spare cash", Money, "", min(t.sweep * max(spare - drawn0, 0.0), loan0 + loan_added - due));
+
+        // New debt that pays a dividend, on the last day of the year.
+        let turns = self.input("RecapTurns", here, "Borrowed to pay a dividend", Multiple, "times EBITDA of the year, as more term loan at its end. default: none", 0.0);
+        let recap = self.formula("RecapLoan", here, "Term loan, new for a dividend", Money, "no answer below nothing", if_gt(0.0, turns, f64::NAN, turns * max(ebitda, 0.0)));
+        let recap_fees = self.formula("RecapFees", here, "Fees on the new loan", Money, "", t.debt_fee * recap);
+        let recap_discount = self.formula("RecapDiscount", here, "Discount on the new loan", Money, "", t.term_discount * recap);
+        let dividend = self.formula("RecapDividend", here, "Dividend paid", Money, "all the new loan brings in", recap - recap_fees - recap_discount);
+        let raised = was(self, "LoanRaised");
+        self.formula("LoanRaised", here, "Term loan borrowed so far", Money, "", raised + recap);
+        let paid = was(self, "DividendsToDate");
+        self.formula("DividendsToDate", here, "Dividends paid so far", Money, "", paid + dividend);
+        let part = self.cells["SponsorPart"];
+        self.formula("SponsorDividend", here, "Sponsor's part of the dividend", Money, "", dividend * part);
+
+        let loan = self.formula("TermLoan", here, "Term loan", Money, "", loan0 + loan_added - due - extra + recap);
         let cash = self.formula("BuyoutCash", here, "Cash", Money, "", cash0 + flow - due + drawn - drawn0 - extra);
-        self.formula("PikNotes", here, "Pay-in-kind notes", Money, "", pik0 + accrued);
+        self.formula("SeniorNotes", here, "Senior notes", Money, "", notes0 + notes_added);
+        self.formula("PikNotes", here, "Pay-in-kind notes", Money, "", pik0 + pik_added);
 
         let switch = self.cells["AverageInterest"];
         let line = self.formula("LineUsed", here, "Revolver over the year", Money, "", over_the_year(drawn0.into(), drawn.into(), switch));
-        self.b.define(interest, rate * (over_the_year(loan0.into(), loan.into(), switch) + line) + t.note_rate * t.notes + t.undrawn * max(t.commitment - line, 0.0));
+        // The new loan comes on the last day, so it costs nothing until the next year.
+        let paid_in_cash = |kind: CellId| 1.0 - Expr::from(kind);
+        let on_loan = self.formula("LoanInterest", here, "Term loan, interest paid", Money, "on the balance over the year, before any new loan", rate * paid_in_cash(loan_kind) * over_the_year(loan0.into(), loan - recap, switch));
+        let on_notes = self.formula("NotesInterest", here, "Both notes, interest paid", Money, "", paid_in_cash(note_kind) * t.note_rate * notes0 + paid_in_cash(pik_kind) * t.pik_rate * pik0);
+        let on_line = self.formula("LineInterest", here, "Revolver, interest and fee paid", Money, "the fee is on what is not drawn", rate * line + t.undrawn * max(t.commitment - line, 0.0));
+        self.b.define(interest, sum([on_loan, on_notes, on_line].map(Expr::from)));
         let earn = kept(self, "CashYield");
         self.b.define(earned, earn * over_the_year(cash0.into(), cash.into(), switch));
 
@@ -324,9 +422,11 @@ impl Work<'_> {
         };
         self.formula("BuyoutAssets", here, "Net assets, before goodwill", Money, note, assets);
         let left = was(self, "BuyoutFees");
-        self.formula("BuyoutFees", here, "Financing fees not yet written off", Money, "", left - write_off);
+        self.formula("BuyoutFees", here, "Financing fees not yet written off", Money, "", left - write_off + recap_fees);
+        let left = was(self, "DiscountLeft");
+        self.formula("DiscountLeft", here, "Issue discount not yet written off", Money, "", left - discount_off + recap_discount);
         let e0 = was(self, "BuyoutEquity");
-        self.formula("BuyoutEquity", here, "Shareholders' equity", Money, "", e0 + net);
+        self.formula("BuyoutEquity", here, "Shareholders' equity", Money, "", e0 + net - dividend);
     }
 }
 
@@ -343,9 +443,11 @@ struct Terms<'a> {
     sweep: CellId,
     undrawn: CellId,
     commitment: CellId,
-    notes: CellId,
     loan0: CellId,
     fees: CellId,
+    discount: CellId,
+    debt_fee: CellId,
+    term_discount: CellId,
     fee_years: CellId,
     interest_limit: CellId,
     min_cash: CellId,

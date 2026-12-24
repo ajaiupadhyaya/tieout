@@ -72,7 +72,7 @@ impl Work<'_> {
         if !e.is_empty() {
             self.formula("NetOperating", Some(p), "Net working capital & other", Unit::Money, "operating assets less operating liabilities, without fixed assets, goodwill, cash or debt", sum(e));
         }
-        let fixed: Vec<Expr> = [Line::Ppe, Line::Goodwill, Line::Intangibles].iter().filter_map(|&l| self.line(l, p).map(Expr::from)).collect();
+        let fixed: Vec<Expr> = [Line::Ppe, Line::Goodwill, Line::Intangibles, Line::Trademarks].iter().filter_map(|&l| self.line(l, p).map(Expr::from)).collect();
         if let Some(n) = self.find("NetOperating", p) {
             self.formula("InvestedCapital", Some(p), "Invested capital", Unit::Money, "", sum(fixed.into_iter().chain([n.into()])));
         }
@@ -104,7 +104,7 @@ impl Work<'_> {
                 self.formula("ReturnOnEquity", Some(p), "Return on equity", pct, "net margin × asset turnover × assets ÷ equity (DuPont); an error when equity is negative", if_gt(e, 0.0, ni / e, f64::NAN));
             }
             if let (Some(cfo), Some(capex)) = (self.line(Line::OperatingCash, p), self.line(Line::Capex, p)) {
-                self.formula("CashConversion", Some(p), "Free cash flow ÷ net income", pct, "cash from operations less capital expenditure, over net income", if_gt(ni, 0.0, (cfo + capex) / ni, f64::NAN));
+                self.formula("CashConversion", Some(p), "Operating cash less capital expenditure ÷ net income", pct, "after interest and before stock compensation is counted as a cost; the free cash flow that is discounted has neither", if_gt(ni, 0.0, (cfo + capex) / ni, f64::NAN));
                 if let Some(a) = self.line(Line::TotalAssets, p) {
                     self.formula("Accruals", Some(p), "Accruals ÷ assets", pct, "net income less cash from operations, over total assets; persistently high values are a warning about earnings quality", (ni - cfo) / a);
                 }

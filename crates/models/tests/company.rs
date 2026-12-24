@@ -19,8 +19,12 @@ fn check_identities(m: &CompanyModel, s: &State, what: &str) {
         // Rounding in the last filed balance sheet may leave a constant of a few million.
         let allowed = 3e6f64.max(assets.abs() * 1e-12);
         assert!((assets - g("TotalLiabilitiesEquity")).abs() <= allowed, "{what} {p}: out of balance by {}", assets - g("TotalLiabilitiesEquity"));
-        let before = if i == 0 { m.last_actual.clone() } else { m.forecast_labels[i - 1].clone() };
-        let flows = g("OperatingCash") + g("InvestingCash") + g("FinancingCash");
+        // The first year goes on from the latest report, with the flows of the months left.
+        let (before, q) = match &m.rest {
+            Some(r) if i == 0 => (r.filed.clone(), r.left.clone()),
+            _ => (if i == 0 { m.last_actual.clone() } else { m.forecast_labels[i - 1].clone() }, p.clone()),
+        };
+        let flows: f64 = ["OperatingCash", "InvestingCash", "FinancingCash"].iter().map(|k| v(m, s, &format!("{k}.{q}"))).sum();
         assert!(close(v(m, s, &format!("Cash.{before}")) + flows, g("Cash"), 1e-9), "{what} {p}: cash does not roll");
         assert!(g("Revolver") >= 0.0, "{what} {p}: negative revolver");
         // A negative buyback rate is a share issue, which is allowed.
@@ -65,14 +69,35 @@ fn identities_survive_random_edits() {
 fn free_cash_flow_reconciles_to_the_cash_flow_statement() {
     for t in INDUSTRIAL {
         let m = build(t, 100.0);
-        for p in &m.forecast_labels {
+        // Reported months hold more than a forecast does; the months left have their own test.
+        for p in &m.forecast_labels[usize::from(m.rest.is_some())..] {
             let g = |k: &str| if has(&m, &format!("{k}.{p}")) { v(&m, &m.start, &format!("{k}.{p}")) } else { 0.0 };
             let statement = g("OperatingCash") + g("InvestingCash");
             // Tax in the statement is on pre-tax profit; tax in free cash flow is on operating income.
-            let tax_gap = g("IncomeTax") - g("OperatingTax");
+            let tax_gap = g("IncomeTax") + g("OperatingTax");
             let financing = g("InterestIncome") - g("InterestExpense") + g("OtherNonOperating") - tax_gap;
             let stock = g("StockComp");
             assert!(close(g("FreeCashFlow") + financing + stock, statement, 1e-9), "{t} {p}: {} vs {statement}", g("FreeCashFlow") + financing + stock);
+        }
+    }
+}
+
+/// The page from EBITDA to what each year is worth today adds up line by line.
+#[test]
+fn free_cash_flow_is_built_from_ebitda_step_by_step() {
+    for t in INDUSTRIAL {
+        let m = build(t, 100.0);
+        for p in &m.forecast_labels {
+            let g = |k: &str| v(&m, &m.start, &format!("{k}.{p}"));
+            assert!(close(g("Ebitda") + g("LessDepreciation"), g("OperatingIncome"), 1e-9), "{t} {p}");
+            assert!(close(g("OperatingIncome") + g("OperatingTax"), g("ProfitAfterTax"), 1e-12), "{t} {p}");
+            assert!(g("OperatingTax") <= 0.0, "a loss earns no refund");
+            assert!(close(g("ProfitAfterTax") + g("Depreciation") + g("Capex") + g("WorkingChange"), g("FreeCashFlow"), 1e-9), "{t} {p}");
+            if v(&m, &m.start, "Debt").is_nan() {
+                continue; // no cost of capital until someone types the debt
+            }
+            assert!(close(g("DiscountFactor"), (1.0 + v(&m, &m.start, "Wacc")).powf(-g("MidPoint")), 1e-12));
+            assert!(close(g("FlowAhead") * g("DiscountFactor"), g("PresentValue"), 1e-12), "{t} {p}");
         }
     }
 }
@@ -84,9 +109,11 @@ fn residual_income_equals_discounted_payouts() {
     for t in INDUSTRIAL {
         let m = build(t, 100.0);
         let ke = 0.09;
-        let book0 = v(&m, &m.start, &format!("ParentEquity.{}", m.last_actual));
+        // From the end of the first year where that is partly reported.
+        let from = usize::from(m.rest.is_some());
+        let book0 = v(&m, &m.start, &format!("ParentEquity.{}", if from == 1 { &m.forecast_labels[0] } else { &m.last_actual }));
         let (mut book, mut payouts, mut residual, mut df) = (book0, 0.0, 0.0, 1.0);
-        for p in &m.forecast_labels {
+        for p in &m.forecast_labels[from..] {
             let g = |k: &str| if has(&m, &format!("{k}.{p}")) { v(&m, &m.start, &format!("{k}.{p}")) } else { 0.0 };
             df /= 1.0 + ke;
             // Stock compensation is new equity issued, so it nets against what owners receive.
@@ -221,7 +248,7 @@ fn loss_earns_no_refund_and_shelters_later_profit() {
     let m = build("KO", 90.0);
     let mut s = m.start.clone();
     let [a, b] = [&m.forecast_labels[0], &m.forecast_labels[1]];
-    let other = m.model.find(&format!("OtherNonOperating.{a}")).unwrap();
+    let other = m.model.find(&format!("OtherNonOperating.{}", m.rest.as_ref().unwrap().left)).unwrap();
     m.model.set(&mut s, &[(other, -60e9)]);
     assert!(v(&m, &s, &format!("PretaxIncome.{a}")) < 0.0);
     assert_eq!(v(&m, &s, &format!("IncomeTax.{a}")), 0.0);
@@ -240,7 +267,7 @@ fn reverse_dcf_round_trips() {
         let mut s = m.start.clone();
         m.model.set(&mut s, &[(m.keys.price, target)]);
         let implied = m.implied(&s);
-        for (cell, x) in [(m.keys.growth_shift, implied.growth), (m.keys.margin_shift, implied.margin)] {
+        for (cell, x) in [(m.keys.growth_shift, implied.growth), (m.keys.margin_shift, implied.margin)].map(|(c, x)| (c, x.possible())) {
             let x = x.unwrap();
             let mut t = s.clone();
             m.model.set(&mut t, &[(cell, x)]);
@@ -389,18 +416,20 @@ fn quarter_without_debt_falls_back_to_the_annual_balance_sheet() {
     }
 }
 
-/// With nine months reported, the first year's default margin is mostly what was reported.
+/// The quarter still to come is forecast at the usual cost ratio; the nine months stay as reported.
 #[test]
-fn first_year_defaults_include_the_months_already_reported() {
+fn first_year_defaults_apply_to_the_months_left() {
     let m = build("KO", 90.0);
     let cols = &m.sheets[0].columns;
     let ytd = &cols[cols.len() - 2];
     let g = |k: &str, p: &str| v(&m, &m.start, &format!("{k}.{p}"));
     let share = |p: &str| g("CostOfRevenue", p) / g("Revenue", p);
     let average = g("CostOfRevenueRate", &m.forecast_labels[1]);
-    let first = g("CostOfRevenueRate", &m.forecast_labels[0]);
-    let expect = average + (share(ytd) - average) * 0.75;
-    assert!((first - expect).abs() < 0.002, "{first} vs {expect}, {ytd}");
+    let year = &m.forecast_labels[0];
+    assert_eq!(g("CostOfRevenueRate", year), average);
+    assert!(close(share(&m.rest.as_ref().unwrap().left), average, 1e-12));
+    let sold = g("Revenue", ytd) / g("Revenue", year);
+    assert!(close(share(year), share(ytd) * sold + average * (1.0 - sold), 1e-12), "{ytd}");
 }
 
 // --- Findings of the independent review ------------------------------------------------
@@ -468,7 +497,7 @@ fn interest_does_not_shelter_operating_income() {
     assert!(m.model.get(&s, m.keys.value) <= m.model.get(&m.start, m.keys.value) + 1e-9);
     let f = common::build("F", 12.59);
     for p in &f.forecast_labels {
-        let (tax, oi) = (v(&f, &f.start, &format!("OperatingTax.{p}")), v(&f, &f.start, &format!("OperatingIncome.{p}")));
+        let (tax, oi) = (-v(&f, &f.start, &format!("OperatingTax.{p}")), v(&f, &f.start, &format!("OperatingIncome.{p}")));
         assert!(tax >= 0.0 && (oi <= 0.0 || tax > 0.0), "{p}: {tax} on {oi}");
     }
 }

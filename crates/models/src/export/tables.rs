@@ -24,6 +24,13 @@ pub struct Placed {
     pub left: u16,
 }
 
+impl Placed {
+    /// The cell in the middle, where nothing is changed.
+    pub fn middle(&self, tab: &str) -> String {
+        format!("{tab}!{}{}", letters(self.left + 3), self.top + 6)
+    }
+}
+
 impl Export<'_> {
     /// Finds room for every table below what its tab holds, in pairs, and for the cells they vary.
     /// The formulas are written first, and they read those cells, so this has to be known before.
@@ -127,24 +134,27 @@ impl Export<'_> {
                 }
                 format!("dt2D=\"1\" dtr=\"1\" r1=\"{over}\" r2=\"{}\"", self.step(a.lever, here).cell())
             }
-            Down::Years(years) => {
+            Down::Years(rows) | Down::Lines(rows) => {
                 w.write_with_format(top + 2, left, "Change →", &right(quiet()))?;
-                for (row, (year, c)) in (first..).zip(years) {
-                    // The figure as it stands, with the year in its place.
-                    let words = if left == 0 { format!("\"Sold in {year}\"") } else { format!("\"{year}\"") };
-                    w.write_with_format(row, left, live(self.cell(here, *c), self.get(*c)), &right(strong().set_num_format(format!("{words};{words};{words}"))))?;
+                for (row, (name, c)) in (first..).zip(rows) {
+                    // The figure as it stands, with its name in its place. The column on the right is narrow.
+                    let words = match &g.down {
+                        _ if left > 0 => format!("\"{name}\""),
+                        Down::Years(_) => format!("\"Sold in {name}\""),
+                        _ => format!("\"{}\"", m.model.cell(*c).label),
+                    };
+                    w.write_with_format(row, left, live(self.cell(here, *c), held(m.model.cell(*c).unit, self.get(*c))), &right(strong().set_num_format(format!("{words};{words};{words}"))))?;
                 }
                 format!("dt2D=\"0\" dtr=\"1\" r1=\"{over}\"")
             }
         };
 
         let figures = m.table(s, g);
-        let unit = m.model.cell(g.result).unit;
-        let f = plain().set_num_format(self.number(unit));
-        let middle = if matches!(g.down, Down::Years(_)) { figures.len() - 1 } else { 2 };
         for (i, line) in figures.iter().enumerate() {
+            let unit = m.model.cell(g.shows(i)).unit;
+            let f = plain().set_num_format(self.number(unit));
             for (j, v) in line.iter().enumerate() {
-                let f = if (i, j) == (middle, 2) { f.clone().set_bold().set_background_color(color(BAND)) } else { f.clone() };
+                let f = if g.stands(i, j) { f.clone().set_bold().set_background_color(color(BAND)) } else { f.clone() };
                 self.table_cell(w, first + i as u32, left + 1 + j as u16, held(unit, *v), &f)?;
             }
         }

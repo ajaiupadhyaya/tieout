@@ -17,8 +17,11 @@ use rust_xlsxwriter::{
 use tieout_engine::{CellId, Expr, Kind, State, Unit};
 
 use crate::cases::Case;
+use crate::checks::{Area, Check, LIMITS, Outcome, Test};
 use crate::company::CompanyModel;
+use crate::grids::Down;
 use crate::layout::{SheetId, Style};
+use crate::limits::limits;
 use formula::{Refs, Spot, Writer, letters, reads, shape};
 use place::{CASES, FIRST, HEAD, INTEREST, PASSES, Places, Table, WORKINGS, place};
 
@@ -67,8 +70,6 @@ const DRAWN: u16 = 11;
 
 /// Money and shares are held in millions, as they are shown.
 const MILLION: f64 = 1e6;
-/// In millions. Assets may differ from claims by what the filed statements were rounded to.
-const ROUNDING: f64 = 5.0;
 /// In millions: a dollar. What is exact in theory is out by less than this in a computer.
 const NOTHING: f64 = 1e-6;
 
@@ -109,16 +110,35 @@ struct Line<'e> {
     link: bool,
 }
 
-/// A test of the model by itself.
-struct Check {
-    label: &'static str,
-    /// With `ROOM` where the most it may be out goes.
+/// A check as the Summary shows it.
+struct Tested {
+    area: Area,
+    label: String,
+    /// With `ROOM` where the limit goes, which stands beside it.
     text: String,
-    /// `None` when there is nothing to compare.
-    ok: Option<bool>,
-    /// In millions.
+    outcome: Outcome,
+    /// As the workbook holds it.
     room: Option<f64>,
+    /// The figure furthest out, and the first year out, each as a formula and what it gives.
+    worst: Option<(String, f64, Unit)>,
+    first: Option<(String, String)>,
+    words: String,
 }
+
+/// The word for what a check found.
+fn shown(o: Outcome) -> &'static str {
+    match o {
+        Outcome::Pass => "OK",
+        Outcome::Look => "LOOK",
+        Outcome::Untested => "n/a",
+    }
+}
+
+/// Columns of the Sources tab about what each assumption may be.
+const NOW: &str = "K";
+const LOWEST: &str = "L";
+const HIGHEST: &str = "M";
+const OUTSIDE: &str = "N";
 
 /// A table Excel fills by running the model again. It has no formula text of its own.
 struct DataTable {
@@ -148,7 +168,7 @@ struct Export<'a> {
     /// What the tables vary: cells beside each lever, added wherever a formula uses the lever.
     steps: HashMap<CellId, Vec<Spot>>,
     /// The cell that sums up the checks, once the summary has placed it, and whether they all pass.
-    verdict: (Spot, bool),
+    verdict: [(Spot, usize); 2],
 }
 
 fn color(c: u32) -> Color {
@@ -429,7 +449,16 @@ impl Export<'_> {
     /// Cells for a list in a formula, as one range if they are neighbours.
     fn list(&self, here: usize, cells: &[CellId]) -> String {
         let w = Writer { at: &|c| self.places.home[&c], names: &self.names, here, plus: &|_| vec![], refs: Refs::Plain, seen: Default::default() };
-        (cells.len() > 1).then(|| w.range(cells)).flatten().unwrap_or_else(|| cells.iter().map(|&c| w.cell(c)).collect::<Vec<_>>().join(","))
+        let mut runs: Vec<Vec<CellId>> = vec![];
+        for &c in cells {
+            let to = self.places.home[&c];
+            match runs.last_mut().filter(|r| r.last().map(|b| self.places.home[b]).is_some_and(|b| (b.sheet, b.row, b.col + 1) == (to.sheet, to.row, to.col) || (b.sheet, b.row + 1, b.col) == (to.sheet, to.row, to.col))) {
+                Some(run) if run.len() == 1 || w.range(&[&run[..], &[c]].concat()).is_some() => run.push(c),
+                _ => runs.push(vec![c]),
+            }
+        }
+        let say = |run: &Vec<CellId>| if run.len() > 1 { w.range(run) } else { None }.unwrap_or_else(|| run.iter().map(|&c| w.cell(c)).collect::<Vec<_>>().join(","));
+        runs.iter().map(say).collect::<Vec<_>>().join(",")
     }
 
     /// Writes a cell where it lives, or a link to it anywhere else.
@@ -447,7 +476,7 @@ impl Export<'_> {
             f = f.set_num_format("0_)"); // a count
         }
         if ink == Ink::Assumption {
-            self.only_numbers(w, here.row, here.col, c.unit)?;
+            self.only_numbers(w, here.row, here.col, id)?;
         }
         match text {
             Some(t) if t.text.len() > 8000 => return Err(ExportError(format!("the formula for {} is too long for Excel", c.key))),
@@ -460,15 +489,23 @@ impl Export<'_> {
     }
 
     /// Text in place of a number would spread an error through the whole model.
-    fn only_numbers(&self, w: &mut Worksheet, row: u32, col: u16, unit: Unit) -> Result<(), ExportError> {
+    fn only_numbers(&self, w: &mut Worksheet, row: u32, col: u16, id: CellId) -> Result<(), ExportError> {
+        let cell = self.m.model.cell(id);
+        let unit = cell.unit;
+        let (lo, hi) = limits(cell);
         let rule = if unit == Unit::Switch {
             let one_or_zero = DataValidation::new().allow_list_strings(&["1", "0"])?;
-            one_or_zero.set_error_title("Choose 1 or 0")?.set_error_message("1 charges interest on average balances, 0 on opening ones.")?
+            one_or_zero.set_error_title("Choose 1 or 0")?.set_error_message("The basis beside it says what each means.")?
         } else {
             DataValidation::new()
-                .allow_decimal_number(DataValidationRule::Between(-1e15, 1e15))
-                .set_error_title("A number is needed")?
-                .set_error_message("Type a number, such as 5% or 0.05. Money and shares are in millions.")?
+                .allow_decimal_number(DataValidationRule::Between(held(unit, lo), held(unit, hi)))
+                .ignore_blank(false)
+                .set_error_title("This figure cannot be used here")?
+                .set_error_message(match (lo <= -1e15, hi >= 1e15) {
+                    (true, _) => "Type a number. Money and shares are in millions.".to_string(),
+                    (_, true) => "Type a number that is not below zero. Money and shares are in millions.".into(),
+                    _ => format!("Type a number from {} to {}.", said(unit, lo), said(unit, hi)),
+                })?
         };
         w.add_data_validation(row, col, row, col, &rule)?;
         Ok(())
@@ -482,10 +519,19 @@ impl Export<'_> {
 
     /// The one line every tab has in its frozen heading: the case on show, and whether the model agrees with itself.
     fn status(&self, w: &mut Worksheet, sheet: usize) -> Result<(), ExportError> {
-        let (spot, pass) = self.verdict;
-        let cell = if sheet == 0 { spot.cell() } else { format!("{}!{}", self.names[0], spot.cell()) };
-        let words = format!("{} case. Checks: {}", self.cases[self.live].name, if pass { PASS } else { FAIL });
-        let text = format!("{}&\" case. Checks: \"&{cell}", self.case_name(sheet));
+        let [(spot, wrong), (count, questions)] = self.verdict;
+        let at = |s: Spot| if sheet == 0 { s.cell() } else { format!("{}!{}", self.names[0], s.cell()) };
+        let cell = at(spot);
+        let mut words = format!("{} case. Checks: {}. Questions: {questions}", self.cases[self.live].name, if wrong == 0 { PASS } else { FAIL });
+        let mut text = format!("{}&\" case. Checks: \"&{cell}&\". Questions: \"&{}", self.case_name(sheet), at(count));
+        // The return means nothing if the business runs out of money on the way to it.
+        if let Some(c) = self.find("MoneyShort").filter(|c| self.places.home[c].sheet == sheet) {
+            const SHORT: &str = ". The return holds only if new money is put in";
+            text += &format!("&IFERROR(IF({}>0,\"{SHORT}\",\"\"),\"\")", self.cell(sheet, c));
+            if self.get(c) > 0.0 {
+                words += SHORT;
+            }
+        }
         w.write_with_format(HEAD - 1, 0, Formula::new(text).set_result(words), &quiet().set_font_color(color(GREEN)))?;
         let wrong = ConditionalFormatFormula::new().set_rule(format!("{cell}<>\"{PASS}\"").as_str()).set_format(Format::new().set_bold().set_font_color(color(RED)));
         w.add_conditional_format(HEAD - 1, 0, HEAD - 1, 0, &wrong)?;
@@ -508,6 +554,7 @@ impl Export<'_> {
         let about = match self.places.pages[i].id {
             Some(SheetId::Filings) => "As filed with the SEC, US$ millions. The Sources tab links each figure to its filing",
             Some(SheetId::Forecast) => "US$ millions. Shaded years are forecasts; change the blue assumptions",
+            Some(SheetId::Stub) => "The first forecast year in two parts: what is reported stays, and only the months left are forecast. US$ millions",
             Some(SheetId::Capital) => "What lenders and owners need to earn. US$ and shares in millions",
             Some(SheetId::Value) => "What the shares are worth. US$ and shares in millions, except per share",
             Some(SheetId::Peers) => "What the market pays for similar companies. US$ millions",
@@ -563,7 +610,7 @@ impl Export<'_> {
         }
         w.set_tab_color(color(match p0.id {
             Some(SheetId::Filings) => GREY,
-            Some(SheetId::Forecast | SheetId::Capital | SheetId::Value) => AMBER,
+            Some(SheetId::Forecast | SheetId::Stub | SheetId::Capital | SheetId::Value) => AMBER,
             None => RULE,
             _ => INK,
         }));
@@ -772,7 +819,15 @@ impl Export<'_> {
                 w.write_with_format(row, col, live(format!("IF(ISNUMBER(B{n}+D{n}),{text},0)"), x), &helper)?;
             }
             if let Some(r) = known.iter().find(|r| r.label == *label) {
-                w.write_with_format(row, 4, r.note, &quiet().set_indent(1))?;
+                let behind = crate::range::METHODS.iter().find(|m| m.0 == r.label).and_then(|m| Some((m.2, self.m.peers_behind(m.1[1])?)));
+                let f = quiet().set_indent(1);
+                match behind.filter(|b| !b.1.is_empty()) {
+                    Some((words, cells)) => {
+                        let text = format!("\"{words}: \"&COUNT({})&\" of {}\"", self.list(here, &cells), cells.len());
+                        w.write_with_format(row, 4, Formula::new(text).set_result(r.note.as_str()), &f.set_border_left(FormatBorder::Dotted).set_border_left_color(color(AMBER)))?
+                    }
+                    None => w.write_with_format(row, 4, r.note.as_str(), &f)?,
+                };
             }
         }
         let (Some(first), Some(last)) = (rows.first(), rows.last()) else { return Ok(()) };
@@ -851,6 +906,10 @@ impl Export<'_> {
                 rows.push((format!("Value per share, {:.0}th percentile", q * 100.0), sim.at(q), Unit::PerShare));
             }
             rows.push(("Mean".into(), sim.mean, Unit::PerShare));
+            rows.push(("Futures drawn".into(), sim.trials as f64, Unit::Number));
+            rows.push(("Futures without a value, left out".into(), sim.failed as f64, Unit::Number));
+            rows.push(("Futures in which the owners get nothing".into(), sim.worthless as f64, Unit::Number));
+            rows.push(("Start of the random numbers; the same start gives the same futures".into(), 7.0, Unit::Number));
             rows.push(("Share of futures worth more than today's price".into(), sim.above(price), Unit::Percent));
             rows.extend(sim.drivers.iter().map(|(n, x)| (format!("Share of the spread: {}", n.to_lowercase()), *x, Unit::Percent)));
         } else if let Some(c) = self.m.options(self.s) {
@@ -870,7 +929,7 @@ impl Export<'_> {
         for (label, v, unit) in rows {
             at += 1;
             w.write_with_format(at, 0, label, &quiet().set_indent(1))?;
-            self.table_cell(w, at, 1, held(unit, v), &quiet().set_num_format(self.number(unit)))?;
+            self.table_cell(w, at, 1, held(unit, v), &quiet().set_num_format(if unit == Unit::Number { "#,##0_)" } else { self.number(unit) }))?;
         }
         Ok(())
     }
@@ -927,7 +986,7 @@ impl Export<'_> {
         } else {
             &[("Revenue", Style::Line), ("Growth", Style::Ratio), ("OperatingIncome", Style::Line), ("OperatingMargin", Style::Ratio), ("NetIncome", Style::Line), ("FreeCashFlow", Style::Total)]
         };
-        // Where the forecast tab shows them, so that every year of a line comes from one row there.
+        // Where the forecast tab shows them, or else where they are worked out, so that every year of a line comes from one row there.
         let forecast = self.page_of(SheetId::Forecast).expect("there is a plan") + FIRST;
         let mut row_of = HashMap::new();
         for &(key, style) in lines {
@@ -938,7 +997,7 @@ impl Export<'_> {
             w.write_with_format(at, 0, m.model.cell(c).label.as_str(), &if style == Style::Ratio { plain().set_italic().set_indent(1) } else { plain().set_indent(1) })?;
             for (j, c) in cells.iter().enumerate() {
                 if let Some(c) = c {
-                    let from = self.places.shown[&(forecast, *c)];
+                    let from = self.places.shown.get(&(forecast, *c)).unwrap_or(&self.places.home[c]);
                     let text = Text { text: format!("{}!{}", self.names[from.sheet], from.cell()), link: true, odd: false };
                     self.put(w, Spot { sheet: 0, row: at, col: j as u16 + 1 }, *c, style, j >= plan.actual, Some(&text), false)?;
                 }
@@ -953,32 +1012,60 @@ impl Export<'_> {
             at += 15;
         }
 
-        at += 1;
-        w.write_with_format(at, 0, "Checks", &heading)?;
-        w.write_with_format(at, 2, "At most", &quiet().set_align(FormatAlign::Right))?;
-        w.write_with_format(at, 3, "US$ millions it may be out", &quiet())?;
-        let first = at + 1;
-        let mut pass = true;
-        for c in self.checks() {
-            at += 1;
-            pass &= c.ok != Some(false);
-            w.write_with_format(at, 0, c.label, &plain().set_indent(1))?;
-            let shown = match c.ok {
-                Some(true) => "OK",
-                Some(false) => "LOOK",
-                None => "n/a",
+        let tests = self.tests();
+        let mut told = vec![];
+        for area in Area::ALL {
+            at += if area == Area::Arithmetic { 1 } else { 2 };
+            w.write_with_format(at, 0, area.title(), &heading)?;
+            let head = quiet().set_align(FormatAlign::Right);
+            let heads: &[&str] = match area {
+                Area::Arithmetic => &["Limit"],
+                Area::Filings => &["Needed", "Found"],
+                Area::Plausible => &["Limit", "Worst", "First in"],
             };
-            let room = format!("C{}", at + 1);
-            w.write_with_format(at, 1, Formula::new(c.text.replace("ROOM", &room)).set_result(shown), &strong().set_align(FormatAlign::Right))?;
-            if let Some(x) = c.room {
-                w.write_with_format(at, 2, x, &quiet().set_num_format("General"))?;
+            for (col, name) in (2..).zip(heads) {
+                w.write_with_format(at, col, *name, &head)?;
             }
+            let first = at + 1;
+            let mut looks = 0;
+            for t in tests.iter().filter(|t| t.area == area) {
+                at += 1;
+                looks += usize::from(t.outcome == Outcome::Look);
+                w.write_with_format(at, 0, t.label.as_str(), &plain().set_indent(1))?;
+                let room = format!("C{}", at + 1);
+                w.write_with_format(at, 1, Formula::new(t.text.replace("ROOM", &room)).set_result(shown(t.outcome)), &strong().set_align(FormatAlign::Right))?;
+                if let Some(x) = t.room {
+                    w.write_with_format(at, 2, x, &quiet().set_num_format("General"))?;
+                }
+                if let Some((text, x, unit)) = &t.worst {
+                    w.write_with_format(at, 3, live(text.clone(), *x), &quiet().set_num_format(if area == Area::Filings { "0_)" } else { self.number(*unit) }))?;
+                }
+                if let Some((text, year)) = &t.first {
+                    let text = text.replace("{}", &(at + 1).to_string());
+                    // Each reads another table, so none is the formula beside it.
+                    let f = quiet().set_align(FormatAlign::Right).set_border_left(FormatBorder::Dotted).set_border_left_color(color(AMBER));
+                    w.write_with_format(at, 4, Formula::new(text).set_result(year.as_str()), &f)?;
+                }
+                if !t.words.is_empty() {
+                    w.write_with_format(at, 3, t.words.as_str(), &quiet())?;
+                }
+            }
+            if area == Area::Filings {
+                continue;
+            }
+            at += 1;
+            let bad = format!("COUNTIF(B{}:B{at},\"LOOK\")", first + 1);
+            let total = strong().set_align(FormatAlign::Right).set_border_top(FormatBorder::Thin);
+            if area == Area::Arithmetic {
+                w.write_with_format(at, 0, "Together, as every tab shows it", &strong())?;
+                w.write_with_format(at, 1, Formula::new(format!("IF({bad}=0,\"{PASS}\",\"{FAIL}\")")).set_result(if looks == 0 { PASS } else { FAIL }), &total)?;
+            } else {
+                w.write_with_format(at, 0, "Questions, as every tab counts them", &strong())?;
+                w.write_with_format(at, 1, live(bad, looks as f64), &total.set_num_format("0_)"))?;
+            }
+            told.push((Spot { sheet: 0, row: at, col: 1 }, looks));
         }
-        at += 1;
-        let all = format!("IF(COUNTIF(B{}:B{at},\"LOOK\")=0,\"{PASS}\",\"{FAIL}\")", first + 1);
-        w.write_with_format(at, 0, "Together, as every tab shows it", &strong())?;
-        w.write_with_format(at, 1, Formula::new(all).set_result(if pass { PASS } else { FAIL }), &strong().set_align(FormatAlign::Right).set_border_top(FormatBorder::Thin))?;
-        self.verdict = (Spot { sheet: 0, row: at, col: 1 }, pass);
+        self.verdict = [told[0], told[1]];
         self.status(w, 0)?;
 
         at += 2;
@@ -1030,6 +1117,7 @@ impl Export<'_> {
             .map(|p| match p.id {
                 Some(SheetId::Filings) => "Ten years and the year to date, as filed, with ratios",
                 Some(SheetId::Forecast) => "Income statement, cash flow and balance sheet, linked",
+                Some(SheetId::Stub) => "The months reported so far, and the months left, beside a year ago",
                 Some(SheetId::Capital) => "The discount rate",
                 Some(SheetId::Value) => "The levers, the value per share and how it moves",
                 Some(SheetId::Peers) => "Multiples of similar companies",
@@ -1047,39 +1135,41 @@ impl Export<'_> {
             .collect()
     }
 
-    /// Whether the model agrees with itself, as formulas.
-    fn checks(&self) -> Vec<Check> {
-        let mut out = vec![];
-        // An error is a failure, except where the check had nothing to look at from the start.
-        let otherwise = |ok: Option<bool>| if ok.is_none() { "n/a" } else { "LOOK" };
-        if let Some(c) = self.find("ValuePerShare") {
-            let text = format!("IF(ISNUMBER({}),\"OK\",\"LOOK\")", self.cell(0, c));
-            out.push(Check { label: "The value per share is a number", text, ok: Some(!self.get(c).is_nan()), room: None });
-        }
-        // Whether all of `list` is nothing, give or take `room`.
-        let zero = |label, list: String, v: &[f64], room: f64| {
-            let ok = (!v.iter().any(|x| x.is_nan())).then(|| v.iter().all(|x| x.abs() < room));
-            let text = format!("IFERROR(IF(AND(MAX({list})<ROOM,MIN({list})>-ROOM),\"OK\",\"LOOK\"),\"{}\")", otherwise(ok));
-            Check { label, text, ok, room: Some(room) }
-        };
-        let millions = |c: &CellId| held(Unit::Money, self.get(*c));
-        for (label, key, room) in [
-            ("The forecast balance sheet balances every year", "BalanceCheck", ROUNDING),
-            ("The buyout balance sheet balances every year", "BuyoutCheck", ROUNDING),
-            ("The buyout never needs more than its revolver", "FundingGap", NOTHING),
-            ("The combined balance sheet balances", "PfCheck", ROUNDING),
-            ("Excess returns and distributions give one value", "ValueCheck", 1e-3),
-        ] {
-            let cells: Vec<CellId> = self.m.model.ids().filter(|&c| place::stem(&self.m.model.cell(c).key) == key).collect();
-            if !cells.is_empty() {
-                out.push(zero(label, self.list(0, &cells), &cells.iter().map(millions).collect::<Vec<_>>(), room));
+    /// The checks of the model as formulas, and those only a workbook needs.
+    fn tests(&self) -> Vec<Tested> {
+        let mut out: Vec<Tested> = self.m.checks().iter().map(|c| self.tested(c)).collect();
+        let last = HEAD + self.m.model.ids().count() as u32 + 1;
+        let column = |l: &str| format!("Sources!{l}{}:{l}{last}", HEAD + 2);
+        let known = |s: &State| self.m.model.ids().filter(|&c| self.m.model.cell(c).kind == Kind::Input && !self.m.model.get(s, c).is_nan()).count();
+        for t in &mut out {
+            if t.label == LIMITS {
+                t.text = format!("IF(SUM({})=0,\"OK\",\"LOOK\")", column(OUTSIDE));
             }
         }
-        if let (Some(a), Some(b)) = (self.find("UsesTotal"), self.find("SourcesTotal")) {
-            let gap = millions(&a) - millions(&b);
-            let ok = (!gap.is_nan()).then(|| gap.abs() < NOTHING);
-            let text = format!("IFERROR(IF(ABS({}-{})<ROOM,\"OK\",\"LOOK\"),\"{}\")", self.cell(0, a), self.cell(0, b), otherwise(ok));
-            out.push(Check { label: "Buyout sources equal uses", text, ok, room: Some(NOTHING) });
+        let mut add = |label: &str, text: String, outcome, room| out.push(Tested { area: Area::Arithmetic, label: label.into(), text, outcome, room: Some(room), worst: None, first: None, words: String::new() });
+        add("Assumptions that are numbers, no fewer than at first", format!("IF(COUNT({})>=ROOM,\"OK\",\"LOOK\")", column(NOW)), Outcome::Pass, known(self.s) as f64);
+
+        // An error is a failure, except where the check had nothing to look at from the start.
+        let near = |label: &str, off: String, known: bool, ok: bool, room: f64| {
+            let outcome = if !known { Outcome::Untested } else if ok { Outcome::Pass } else { Outcome::Look };
+            (label.to_string(), format!("IFERROR(IF({off}<ROOM,\"OK\",\"LOOK\"),\"{}\")", shown(if known { Outcome::Look } else { Outcome::Untested })), outcome, room)
+        };
+        let mut more = vec![];
+        let value = self.m.keys.value;
+        let (at, choices, live) = self.compared_at(value);
+        more.push(near("The case on show is the same as its column in Cases", format!("ABS({at}-INDEX({choices},{live}))"), !self.get(value).is_nan(), true, 1e-6));
+        let mut sheets: Vec<usize> = self.grids.iter().map(|g| g.sheet).collect();
+        sheets.dedup();
+        for sheet in sheets {
+            let square = self.grids.iter().filter(|g| g.sheet == sheet && matches!(g.grid.down, Down::Lever(_)));
+            let (mut off, mut known) = (vec![], true);
+            for g in square {
+                off.push(format!("ABS({}-{})", g.middle(self.names[sheet]), self.cell(0, g.grid.result)));
+                known &= !self.get(g.grid.result).is_nan();
+            }
+            if !off.is_empty() {
+                more.push(near(&format!("The tables of the {} tab sit around its own figures", self.names[sheet]), off.join("+"), known, true, 1e-6));
+            }
         }
         for (g, label) in self.places.groups.iter().zip(["Interest in the forecast has settled", "Interest in the buyout has settled"]) {
             let mut v = vec![];
@@ -1095,9 +1185,79 @@ impl Export<'_> {
             let cols: Vec<u16> = g.loops.iter().map(|l| l.0).collect();
             let (a, b) = (cols.iter().min().expect("a loop has a year"), cols.iter().max().expect("a loop has a year"));
             let list = format!("{INTEREST}!{}{}:{}{}", letters(*a), rows[0], letters(*b), rows[rows.len() - 1]);
-            out.push(zero(label, list, &v, NOTHING));
+            more.push(near(label, format!("MAX(MAX({list}),-MIN({list}))"), !v.iter().any(|x| x.is_nan()), v.iter().all(|x| x.abs() < NOTHING), NOTHING));
+        }
+        for (label, text, outcome, room) in more {
+            add(&label, text, outcome, room);
         }
         out
+    }
+
+    /// One check of the model as a formula.
+    fn tested(&self, c: &Check) -> Tested {
+        let m = self.m;
+        let found = m.look_at(self.s, c);
+        let list = |cells: &[CellId]| self.list(0, cells);
+        let unit = |cells: &[CellId]| m.model.cell(cells[0]).unit;
+        let fallback = shown(if found.outcome == Outcome::Untested { Outcome::Untested } else { Outcome::Look });
+        let judge = |ok: String| format!("IFERROR(IF({ok},\"OK\",\"LOOK\"),\"{fallback}\")");
+        let mut t = Tested { area: c.area, label: c.label.clone(), text: String::new(), outcome: found.outcome, room: None, worst: None, first: None, words: String::new() };
+        match &c.test {
+            Test::Number(c) => t.text = format!("IF(ISNUMBER({}),\"OK\",\"LOOK\")", self.cell(0, *c)),
+            Test::Near { cells, target, room } => {
+                let l = list(cells);
+                t.text = judge(if *target == 0.0 { format!("AND(MAX({l})<ROOM,MIN({l})>-ROOM)") } else { format!("ABS({l}-{target})<ROOM") });
+                t.room = Some(held(unit(cells), *room));
+                if c.area == Area::Plausible {
+                    let most = cells.iter().map(|c| self.get(*c)).fold(f64::NEG_INFINITY, f64::max);
+                    t.worst = Some((format!("MAX({l})"), held(unit(cells), most), unit(cells)));
+                    t.first = self.first_year(cells, ">C{}", found.first.clone());
+                }
+            }
+            Test::AtLeast { cells, floor } => {
+                let l = list(cells);
+                t.text = judge(format!("MIN({l})>=ROOM"));
+                t.room = Some(held(unit(cells), *floor));
+                t.worst = Some((format!("MIN({l})"), held(unit(cells), found.worst), unit(cells)));
+                t.first = self.first_year(cells, "<C{}", found.first.clone());
+            }
+            Test::Like { cells, record, room } => {
+                let (l, r) = (list(cells), list(record));
+                t.text = judge(format!("MAX(MAX({l})-MAX({r}),MIN({r})-MIN({l}))<=ROOM"));
+                t.room = Some(*room);
+                let ends = |cells: &[CellId]| cells.iter().map(|c| self.get(*c)).fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), x| (lo.min(x), hi.max(x)));
+                let ((lo, hi), (low, high)) = (ends(cells), ends(record));
+                t.worst = Some((format!("MAX(MAX({l})-MAX({r}),MIN({r})-MIN({l}))"), (hi - high).max(low - lo), unit(cells)));
+            }
+            Test::NoMore(a, b) => t.text = judge(format!("{}<={}", self.cell(0, *a), self.cell(0, *b))),
+            Test::Same { a, b, room } => {
+                t.text = judge(format!("ABS({}-{})<ROOM", self.cell(0, *a), self.cell(0, *b)));
+                t.room = Some(held(m.model.cell(*a).unit, *room));
+            }
+            Test::Limits => t.words = format!("each limit is on the Sources tab, in columns {LOWEST} and {HIGHEST}"),
+            Test::Enough { cells, .. } => {
+                let l = list(cells);
+                t.text = format!("IF(COUNT({l})>=ROOM,\"OK\",\"LOOK\")");
+                t.room = Some(cells.len() as f64);
+                let n = cells.iter().filter(|c| !self.get(**c).is_nan()).count();
+                t.worst = Some((format!("COUNT({l})"), n as f64, Unit::Number));
+            }
+            Test::Told(_, words) => (t.text, t.words) = (format!("\"{}\"", shown(found.outcome)), words.clone()),
+        }
+        t
+    }
+
+    /// The first year of a line for which something is so, read from the heading of its table.
+    fn first_year(&self, cells: &[CellId], so: &str, found: Option<String>) -> Option<(String, String)> {
+        let at: Vec<Spot> = cells.iter().map(|c| self.places.home[c]).collect();
+        let (a, b) = (at.first()?, at.last()?);
+        if at.len() < 2 || at.iter().zip(a.col..).any(|(s, col)| (s.sheet, s.row, s.col) != (a.sheet, a.row, col)) {
+            return None;
+        }
+        let page = &self.places.pages[a.sheet - FIRST];
+        let head = page.heads.iter().rfind(|h| h.row < a.row && h.names.iter().any(|n| n.0 == a.col))?;
+        let run = |fix: &str, row: u32| format!("{}!{}{fix}{}:{}{fix}{}", self.names[a.sheet], letters(a.col), row + 1, letters(b.col), row + 1);
+        Some((format!("IFERROR(INDEX({},MATCH(1,INDEX(0+({}{so}),0),0)),\"none\")", run("$", head.row), run("", a.row)), found.unwrap_or("none".into())))
     }
 
     fn sources(&self, w: &mut Worksheet) -> Result<(), ExportError> {
@@ -1105,7 +1265,7 @@ impl Export<'_> {
         self.title(w, &format!("Sources: {}", m.name), "Every figure in the model: where it is, how it is worked out, and the filing it came from")?;
         self.status(w, self.names.len() - 1)?;
         let head = strong().set_border_bottom(FormatBorder::Thin).set_border_color(color(INK));
-        let widths = [("Key", 28), ("Line", 40), ("Period", 11), ("Kind", 12), ("Where", 17), ("Basis", 60), ("Tag", 44), ("Form", 8), ("Filed", 11), ("Filing", 23)];
+        let widths = [("Key", 28), ("Line", 40), ("Period", 11), ("Kind", 12), ("Where", 17), ("Basis", 60), ("Tag", 44), ("Form", 8), ("Filed", 11), ("Filing", 23), ("Now", 13), ("Lowest", 11), ("Highest", 11), ("Outside", 9)];
         for (i, (h, width)) in widths.into_iter().enumerate() {
             w.write_with_format(HEAD, i as u16, h, &head)?;
             w.set_column_width(i as u16, width)?;
@@ -1131,6 +1291,21 @@ impl Export<'_> {
             w.write_url_with_format(row, 4, Url::new(format!("internal:'{tab}'!{cell}")).set_text(format!("{tab}!{cell}")), &link)?;
             let by_case = self.layout.live.contains_key(&id).then(|| format!("{BY_CASE}{}{}", if c.note.is_empty() { "" } else { "; " }, c.note));
             w.write_with_format(row, 5, edited.or(by_case).as_deref().unwrap_or(&c.note), &body)?;
+            if c.kind == Kind::Input {
+                let ((lo, hi), here, n) = (limits(c), self.cell(self.names.len() - 1, id), row + 1);
+                let x = self.get(id);
+                let link = plain().set_font_color(color(GREEN)).set_num_format(self.number(c.unit));
+                w.write_with_format(row, 10, live(here, held(c.unit, x)), &link)?;
+                let limit = plain().set_font_color(color(BLUE)).set_num_format(self.number(c.unit));
+                for (col, x) in [(11, lo), (12, hi)] {
+                    if x.abs() < 1e15 {
+                        w.write_with_format(row, col, held(c.unit, x), &limit)?;
+                    }
+                }
+                // An empty limit is left out by MAX and MIN, so one formula serves every row.
+                let text = format!("IFERROR(IF(MAX({NOW}{n},{LOWEST}{n})>MIN({NOW}{n},{HIGHEST}{n}),1,0),0)");
+                w.write_with_format(row, 13, live(text, f64::from(x < lo || x > hi)), &quiet().set_num_format("0_)"))?;
+            }
             let facts = m.sources.get(&id).map_or(&[][..], |s| &s.facts);
             if let Some(f) = facts.first() {
                 let mut tags: Vec<&str> = facts.iter().map(|f| f.tag.as_ref()).collect();
@@ -1175,7 +1350,7 @@ impl CompanyModel {
             tables: vec![],
             grids: vec![],
             steps: HashMap::new(),
-            verdict: (Spot { sheet: 0, row: 0, col: 0 }, false),
+            verdict: [(Spot { sheet: 0, row: 0, col: 0 }, 0); 2],
         };
         x.plan_tables();
 

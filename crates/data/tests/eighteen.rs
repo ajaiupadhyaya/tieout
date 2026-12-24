@@ -191,3 +191,36 @@ fn short_term_investments_are_complete() {
         }
     }
 }
+
+/// Ford and Caterpillar tag no net income to shareholders by quarter, only the whole and the minority share.
+#[test]
+fn net_income_follows_from_the_whole_and_the_minority_share() {
+    for (t, want) in [("F", 3270), ("CAT", 9429)] {
+        let s = load(t);
+        let c = s.year_to_date().unwrap();
+        assert_eq!(s.value(Line::NetIncome, c), Some(m(want)), "{t}");
+    }
+}
+
+/// Coca-Cola and Exxon name trade payables once a year, and in between only a total with accrued costs.
+#[test]
+fn payables_are_the_same_thing_in_every_column() {
+    for (t, year, now) in [("KO", 5_649, None), ("XOM", 36_049, None), ("F", 25_809, Some(27_997)), ("UNP", 804, Some(1_038))] {
+        let s = load(t);
+        assert_eq!(s.value(Line::Payables, s.last_annual()), Some(m(year)), "{t}");
+        assert_eq!(s.value(Line::Payables, s.year_to_date().unwrap()), now.map(m), "{t}");
+    }
+}
+
+/// Never written off, and in no total of intangibles that the filing gives.
+#[test]
+fn trademarks_leave_the_remainder() {
+    let s = load("KO");
+    assert_eq!(s.value(Line::Trademarks, s.last_annual()), Some(m(12_531)));
+    assert_eq!(s.value(Line::Trademarks, s.year_to_date().unwrap()), Some(m(12_459)));
+    assert_eq!(load("WMT").value(Line::Trademarks, load("WMT").last_annual()), Some(m(4_300)));
+    for t in ["AAPL", "GOOGL", "PFE", "JPM"] {
+        let s = load(t);
+        assert_eq!(s.value(Line::Trademarks, s.last_annual()), None, "{t} has them in its intangibles");
+    }
+}

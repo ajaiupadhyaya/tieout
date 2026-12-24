@@ -111,7 +111,14 @@ impl Export<'_> {
         let unit = self.m.model.cell(c).unit;
         let f = self.look(Look { unit, ink: Ink::Assumption, style: Style::Line, forecast: false, odd: false });
         self.table_cell(w, row, col, held(unit, self.m.model.get(&self.cases[i].state, c)), &f)?;
-        self.only_numbers(w, row, col, unit)
+        self.only_numbers(w, row, col, c)
+    }
+
+    /// Where a compared figure is, its columns for the cases, and the number of the case on show.
+    pub(super) fn compared_at(&self, c: CellId) -> (String, String, String) {
+        let row = COMPARED + 3 + self.m.compared().iter().position(|&x| x == c).expect("the value is compared") as u32;
+        let last = letters(1 + self.cases.len() as u16);
+        (format!("{CASES}!B{row}"), format!("{CASES}!C{row}:{last}{row}"), format!("{CASES}!B{}", LIVE + 1))
     }
 
     pub(super) fn choose(&mut self, w: &mut Worksheet) -> Result<(), ExportError> {

@@ -13,7 +13,7 @@ use ratatui::layout::{Position, Rect};
 use tieout_data::market::MarketInputs;
 use tieout_data::{Company, Statements};
 use tieout_engine::{CellId, Kind, Unit};
-use tieout_models::{Book, CompanyModel, Grid, Hindcast, Party, Sheet, SheetId, Style as RowStyle};
+use tieout_models::{Book, CompanyModel, Grid, Hindcast, Party, Sheet, SheetId, Style as RowStyle, limits};
 
 use crate::desk::Desk;
 use crate::theme::{Depth, Theme};
@@ -168,7 +168,7 @@ pub struct App {
     pub(crate) desk: Option<Desk>,
     pub(crate) known: Vec<(String, String)>,
     pub(crate) sheet: SheetId,
-    pub(crate) cursors: [Cursor; 12],
+    pub(crate) cursors: [Cursor; SHEETS.len()],
     pub(crate) mode: Mode,
     pub(crate) message: Option<Message>,
     loading: Option<Loading>,
@@ -189,9 +189,10 @@ pub struct App {
 
 pub(crate) const GLOW: Duration = Duration::from_millis(180);
 /// Every screen with the key that opens it.
-pub(crate) const SHEETS: [(SheetId, char); 12] = [
+pub(crate) const SHEETS: [(SheetId, char); 13] = [
     (SheetId::Filings, '1'),
     (SheetId::Forecast, '2'),
+    (SheetId::Stub, 'S'),
     (SheetId::Capital, '3'),
     (SheetId::Value, '4'),
     (SheetId::Peers, '5'),
@@ -528,9 +529,8 @@ impl App {
     /// The peer whose row the cursor is on.
     fn peer_here(&self) -> Option<String> {
         let row = self.current().filter(|s| s.id == SheetId::Peers)?.rows.get(self.cursor().row)?;
-        let c = row.cells.first().copied().flatten()?;
-        let cell = self.desk.as_ref()?.book().model.cell(c);
-        cell.key.starts_with("PeerCap.").then(|| cell.period.clone())?
+        let ticker = row.label.split(' ').next()?;
+        self.desk.as_ref()?.peers.iter().find(|p| p.ticker == ticker && row.style != RowStyle::Heading).map(|p| p.ticker.clone())
     }
 
     fn drop_peer(&mut self) {
@@ -642,7 +642,9 @@ impl App {
             return self.step_row(by);
         }
         let Some(s) = self.current() else { return };
-        let n = s.columns.len().max(1) as isize;
+        // On Peers each part has its own columns.
+        let here = s.rows.get(self.cursor().row).map_or(0, |r| r.cells.len());
+        let n = if s.id == SheetId::Peers && here > 1 { here } else { s.columns.len().max(1) } as isize;
         let c = &mut self.cursors[place(self.sheet)].col;
         *c = (*c as isize + by).clamp(0, n - 1) as usize;
     }
@@ -708,6 +710,8 @@ impl App {
         }
         let to = x + by * format::step(unit, x);
         let to = if unit == Unit::Switch { to.clamp(0.0, 1.0) } else { to };
+        let (lo, hi) = limits(d.book().model.cell(c));
+        let to = if (lo..=hi).contains(&x) { to.clamp(lo, hi) } else { to };
         // Keep steps free of floating-point crumbs.
         let to = if to.abs() < 1e6 { (to * 1e10).round() / 1e10 } else { to.round() };
         self.edit(vec![(c, to)]);
@@ -719,7 +723,16 @@ impl App {
             return;
         };
         let unit = self.desk.as_ref().unwrap().book().model.cell(c).unit;
+        let (lo, hi) = limits(self.desk.as_ref().unwrap().book().model.cell(c));
         match format::parse(unit, text) {
+            Ok(x) if !(lo..=hi).contains(&x) => {
+                let say = |x| format::alone(unit, x);
+                let words = match (lo <= -1e15, hi >= 1e15) {
+                    (false, true) => format!("This cannot be below {}", say(lo)),
+                    _ => format!("This goes from {} to {}", say(lo), say(hi)),
+                };
+                self.message = Some(Message::Error(words));
+            }
             Ok(x) => {
                 self.mode = Mode::Normal;
                 self.edit(vec![(c, x)]);
@@ -1174,11 +1187,13 @@ impl App {
 fn first_place(s: &Sheet, d: &Desk) -> Cursor {
     let col = match s.id {
         SheetId::Filings => s.columns.iter().position(|c| *c == d.book().last_actual).unwrap_or(0),
-        SheetId::Forecast => s.actual,
+        SheetId::Forecast | SheetId::Stub => s.actual,
         SheetId::Buyout => 1,
         _ => 0,
     };
     let is_input = |r: &tieout_models::Row| r.cells.get(if r.cells.len() == 1 { 0 } else { col }).copied().flatten().is_some_and(|c| d.is_input(c));
-    let row = s.rows.iter().position(is_input).or(s.rows.iter().position(|r| r.style != RowStyle::Heading)).unwrap_or(0);
+    // Peers is there to be read, and its first input is far down.
+    let typed = s.rows.iter().position(is_input).filter(|_| s.id != SheetId::Peers);
+    let row = typed.or(s.rows.iter().position(|r| r.style != RowStyle::Heading)).unwrap_or(0);
     Cursor { row, col, top: 0, left: 0 }
 }

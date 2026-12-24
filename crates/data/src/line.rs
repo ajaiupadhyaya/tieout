@@ -64,6 +64,7 @@ lines! {
     LongInvestments Assets "Long-term investments" line;
     Goodwill Assets "Goodwill" line;
     Intangibles Assets "Intangibles" line;
+    Trademarks Assets "Trademarks, never written off" line;
     OtherAssets Assets "Other assets" line;
     TotalAssets Assets "Total assets" total;
 
@@ -117,7 +118,7 @@ impl Line {
             InterestEarned | InterestPaid | NetInterestIncome | Fees | BankCosts | Provision | PreferredDividends | Securities | Loans | Deposits
             | PreferredEquity => bank,
             CostOfRevenue | Sga | ResearchDevelopment | OtherOperating | OperatingIncome | InterestExpense | OtherNonOperating | ShortInvestments
-            | Receivables | Inventory | OtherCurrentAssets | CurrentAssets | LeaseAssets | LongInvestments | Payables | OtherCurrentLiabilities
+            | Receivables | Inventory | OtherCurrentAssets | CurrentAssets | LeaseAssets | LongInvestments | Trademarks | Payables | OtherCurrentLiabilities
             | CurrentLiabilities | LeaseLiabilities | FinanceLeases | InterestIncome => !bank,
             _ => true,
         }

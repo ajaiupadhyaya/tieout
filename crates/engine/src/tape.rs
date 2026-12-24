@@ -16,6 +16,34 @@ pub(crate) enum Op {
     IfErr,
     /// Over the `b` registers from `a` on, at the quantile held in `c`.
     Quantile,
+    /// Over the `b` registers from `a` on. An error if `c` is one.
+    Irr,
+}
+
+/// One plus the yearly return on `flows`: the root of Σ flow × x^-t. In the logarithm of x the
+/// sum falls and is convex, so Newton's steps from the left of the root never overshoot it.
+fn growth_of(flows: &[f64]) -> f64 {
+    let Some((&first, back)) = flows.split_first() else { return f64::NAN };
+    let total: f64 = back.iter().sum();
+    if !(first < 0.0 && total > 0.0 && back.iter().all(|x| *x >= 0.0) && total.is_finite()) {
+        return f64::NAN;
+    }
+    let ratio = total / -first;
+    let mut x = ratio.min(ratio.powf(1.0 / back.len() as f64));
+    for _ in 0..200 {
+        let (mut worth, mut late) = (0.0, 0.0);
+        for (t, c) in (1..).zip(back) {
+            let now = c / x.powi(t);
+            worth += now;
+            late += f64::from(t) * now;
+        }
+        let step = (worth / -first).powf(worth / late);
+        x *= step;
+        if (step - 1.0).abs() < 1e-15 {
+            break;
+        }
+    }
+    x
 }
 
 /// Where a quantile falls among the figures that are not errors: the two registers
@@ -45,6 +73,11 @@ impl Ins {
         if self.op == Op::Quantile {
             let at = order_statistics(r, self.a as usize, self.b as usize, r[self.c as usize]);
             r[self.out as usize] = at.map_or(f64::NAN, |(lo, hi, w)| r[lo] + w * (r[hi] - r[lo]));
+            return;
+        }
+        if self.op == Op::Irr {
+            let from = self.a as usize;
+            r[self.out as usize] = if r[self.c as usize].is_nan() { f64::NAN } else { growth_of(&r[from..from + self.b as usize]) - 1.0 };
             return;
         }
         let a = r[self.a as usize];
@@ -82,7 +115,7 @@ impl Ins {
             Op::IfErr => {
                 if a.is_nan() { b } else { a }
             }
-            Op::Quantile => unreachable!("handled above"),
+            Op::Quantile | Op::Irr => unreachable!("handled above"),
         };
     }
 
@@ -97,6 +130,15 @@ impl Ins {
             if let Some((lo, hi, w)) = order_statistics(r, self.a as usize, self.b as usize, r[self.c as usize]) {
                 g[lo] += o * (1.0 - w);
                 g[hi] += o * w;
+            }
+            return;
+        }
+        if self.op == Op::Irr {
+            let (from, x) = (self.a as usize, 1.0 + r[self.out as usize]);
+            let flows = &r[from..from + self.b as usize];
+            let late: f64 = (0..).zip(flows).map(|(t, c)| f64::from(t) * c / x.powi(t + 1)).sum();
+            for (t, i) in (0..).zip(from..from + flows.len()) {
+                g[i] += o / x.powi(t) / late;
             }
             return;
         }
@@ -132,7 +174,7 @@ impl Ins {
             }
             Op::IfGt => g[if a > b { self.c } else { self.d } as usize] += o,
             Op::IfErr => g[if a.is_nan() { ib } else { ia }] += o,
-            Op::Quantile => unreachable!("handled above"),
+            Op::Quantile | Op::Irr => unreachable!("handled above"),
         }
     }
 }
@@ -226,18 +268,28 @@ impl Compiler {
                 return found;
             }
             Expr::Quantile(q, v) => {
-                // The instruction reads a run of neighbouring registers.
                 let q = self.slot(*q);
-                let from = self.regs.len() as u32;
-                self.regs.resize(self.regs.len() + v.len(), 0.0);
-                for (i, c) in v.iter().enumerate() {
-                    self.push(Op::Copy, [c.0; 4], from + i as u32);
-                }
+                let from = self.side_by_side(v);
                 (Op::Quantile, [from, v.len() as u32, q, q])
+            }
+            Expr::Irr(v, guess) => {
+                let guess = self.operand(guess);
+                let from = self.side_by_side(v);
+                (Op::Irr, [from, v.len() as u32, guess, guess])
             }
         };
         let out = self.slot(0.0);
         self.push(op, args, out);
         out
+    }
+
+    /// Copies cells to neighbouring registers, for an instruction that reads a run of them.
+    fn side_by_side(&mut self, cells: &[CellId]) -> u32 {
+        let from = self.regs.len() as u32;
+        self.regs.resize(self.regs.len() + cells.len(), 0.0);
+        for (i, c) in (from..).zip(cells) {
+            self.push(Op::Copy, [c.0; 4], i);
+        }
+        from
     }
 }

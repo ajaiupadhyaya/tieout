@@ -58,9 +58,13 @@ impl CompanyModel {
             if level != before {
                 let shock = of("GrowthShock", y);
                 let now = self.model.get(s, shock);
-                let grows = 1.0 + self.model.get(s, of("GrowthRate", y)) + self.model.get(s, self.keys.growth_shift) + now;
+                let rate = self.model.get(s, of("GrowthRate", y));
+                let changes = self.model.get(s, self.keys.growth_shift) + now;
+                let grows = 1.0 + rate + changes;
                 out.push((shock, now + grows * (level / before - 1.0)));
-                before = level;
+                // The part of a first year that is reported stays, so the year falls by less, and
+                // the next one starts from there.
+                before = if i == 0 { 1.0 - self.still_open(s, y, rate, changes) * (1.0 - level) } else { level };
             }
             if hit(i) > 0.0 {
                 let shock = of("MarginShock", y);
@@ -68,6 +72,19 @@ impl CompanyModel {
             }
         }
         out
+    }
+
+    /// How far a year falls for each part its growth is cut by: all the way, unless some of it is reported.
+    fn still_open(&self, s: &State, y: &str, rate: f64, changes: f64) -> f64 {
+        let get = |key: &str| self.model.find(key).map(|c| self.model.get(s, c));
+        let grows = 1.0 + rate + changes;
+        match (&self.rest, get(&format!("StillOpen.{y}"))) {
+            // Assets grow from the latest report at a yearly rate for the part of the year left.
+            (Some(_), _) if self.is_bank() => get(&format!("YearPart.{y}")).map_or(1.0, |x| x * grows / (1.0 + x * (rate + changes))),
+            (Some(r), _) => get(&format!("Revenue.{}", r.left)).zip(get(&format!("Revenue.{y}"))).map_or(1.0, |(a, b)| a / b),
+            (None, Some(x)) => x * grows / (1.0 + rate + x * changes),
+            (None, None) => 1.0,
+        }
     }
 
     /// What cases are compared by: value, the last forecast year, earnings and leverage in the

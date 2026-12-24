@@ -103,7 +103,7 @@ pub fn hindcast(o: &Opened, as_json: bool) -> Result<(), String> {
     let m = model(o)?;
     let h = Hindcast::new(&o.company)?;
     if as_json {
-        let errors = |e: &Errors| json!({ "median_miss": number(e.typical), "median_miss_of_no_change": number(e.same), "median_lean": number(e.bias), "share_inside_band": number(e.inside) });
+        let errors = |e: &Errors| json!({ "median_miss": number(e.typical), "median_miss_of_no_change": number(e.same), "median_lean": number(e.bias), "share_inside_band": number(e.inside), "median_width_of_band": number(e.width) });
         let horizons: Vec<Value> = h.horizons.iter().map(|x| json!({ "years_ahead": x.ahead, "tests": x.count, "revenue": errors(&x.revenue), "margin": errors(&x.margin) })).collect();
         let trio = |t: &tieout_models::Trio| json!({ "forecast": number(t.forecast), "no_change": number(t.same), "actual": number(t.actual), "band": [number(t.band.0), number(t.band.1)] });
         let points: Vec<Value> = h
@@ -119,17 +119,17 @@ pub fn hindcast(o: &Opened, as_json: bool) -> Result<(), String> {
     }
     let mut out = format!("{}. {}\nDefault forecasts made from each past annual report, against what was later reported.\n", o.company.name, o.origin);
     for (name, share) in [("Revenue", true), (h.profit, false)] {
-        out += &format!("\n{:16}{:>12}{:>12}{:>12}{:>12}{:>8}\n", name.to_uppercase(), "Miss", "No change", "Lean", "In band", "Tests");
+        out += &format!("\n{:16}{:>12}{:>12}{:>12}{:>12}{:>12}{:>8}\n", name.to_uppercase(), "Miss", "No change", "Lean", "In band", "Width", "Tests");
         for x in &h.horizons {
             let e = if share { &x.revenue } else { &x.margin };
             let points = |v: f64| if share { percent(v) } else { format!("{:.1} pt", 100.0 * v) };
             let lean = if share { format::change(Unit::Percent, e.bias) } else { format::change(Unit::Percent, e.bias).replace('%', " pt") };
             let ahead = format!("  {} {}", x.ahead, if x.ahead == 1 { "year" } else { "years" });
-            out += &format!("{ahead:16}{:>12}{:>12}{lean:>12}{:>12}{:>8}\n", points(e.typical), points(e.same), format!("{:.0}%", 100.0 * e.inside), x.count);
+            out += &format!("{ahead:16}{:>12}{:>12}{lean:>12}{:>12}{:>12}{:>8}\n", points(e.typical), points(e.same), format!("{:.0}%", 100.0 * e.inside), points(e.width), x.count);
         }
     }
     out += "\nMiss: half the forecasts were further off than this. No change: the same for a guess that nothing changes.\n\
-            Lean: above zero, plans were mostly too high. In band: results between the simulated 5% and 95% marks; 90% would be right.\n\
+            Lean: above zero, plans were mostly too high. In band: results between the simulated 5% and 95% marks; 90% would be right. Width: from one mark to the other.\n\
             Forecasts made a year apart overlap, so these are fewer independent tests than they look.\n\
             This measures error. It is not a trading signal.\n";
     if h.skipped > 0 {

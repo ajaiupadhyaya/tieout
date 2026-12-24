@@ -1,9 +1,10 @@
 use tieout_data::Line;
-use tieout_engine::{CellId, Expr, Unit, max, min, sum};
+use tieout_engine::{CellId, Expr, Unit, max, mean, min, sum};
 
 use crate::capital::Capital;
 use crate::company::{Options, Work};
 use crate::history::{OPERATING_ASSETS, OPERATING_LIABILITIES};
+use crate::rest::Rest;
 use crate::timing::over_the_year;
 
 pub(crate) struct Plan {
@@ -15,6 +16,8 @@ pub(crate) struct Plan {
     pub terminal_growth: CellId,
     pub minority: CellId,
     pub terminal_tax: CellId,
+    /// The first year in its two parts, if some of it is reported.
+    pub rest: Option<Rest>,
 }
 
 const AVERAGE: &str = "default: average of the last three years";
@@ -48,9 +51,14 @@ impl Work<'_> {
         let label = |i: i32| format!("FY{:02}E", (first_year + i).rem_euclid(100));
         let labels: Vec<String> = (0..n as i32).map(label).collect();
 
+        let rest = self.rest_of(&labels[0]);
+        if let Some(r) = &rest {
+            self.rest_of_last_year(r);
+        }
+
         let terminal_growth = self.input("TerminalGrowth", None, "Terminal growth", Percent, "default: 2.5%, or the risk-free rate if lower", long_run);
-        let growth_shift = self.input("GrowthShift", None, "Growth, every year", Percent, "added to growth in every forecast year", 0.0);
-        let margin_shift = self.input("MarginShift", None, "Margin, every year", Percent, "added to operating margin in every forecast year", 0.0);
+        let growth_shift = self.input("GrowthShift", None, "Growth, every year", Percent, "added to growth in every forecast year; what is already reported does not move", 0.0);
+        let margin_shift = self.input("MarginShift", None, "Margin, every year", Percent, "added to operating margin in every forecast year; what is already reported does not move", 0.0);
 
         // Companies change how they split their costs, so every ratio has to come from the
         // same years on the same split, or a line would be counted twice or not at all.
@@ -76,9 +84,19 @@ impl Work<'_> {
             costs.push((named.len(), Line::OtherOperating));
         }
         let has_other = costs.len() > named.len();
+        // What the average takes in can hold costs that will not come back. No tag tells them apart, so a person has to.
+        let unusual: Vec<CellId> = splits
+            .iter()
+            .map(|(p, _)| {
+                let x = self.input("UnusualCosts", Some(p), "Unusual costs", Money, "default: none. Type what the year's report calls one-off; the reported figures stay, and the forecast leaves it out", 0.0);
+                let revenue = self.line(Line::Revenue, p).expect("the split has revenue");
+                self.formula("UnusualRate", Some(p), "Unusual costs ÷ revenue", Percent, "", x / revenue)
+            })
+            .collect();
         let share = |w: &Self, l: Line| w.mean_share(l, Line::Revenue);
-        // In the first year, the months already reported count as they are.
-        let ytd = self.s.year_to_date();
+        // Where the reported months are kept apart, the ratios are for the months left. If the
+        // quarterly report lacks too much for that, the first year's ratios take them in instead.
+        let ytd = self.s.year_to_date().filter(|_| rest.is_none());
         let known = ytd.map_or(0.0, |c| ((self.s.column(c).end - self.s.column(last_col).end).num_days() as f64 / 365.0).clamp(0.0, 1.0));
         let first_share = |w: &Self, l: Line| {
             let average = share(w, l)?;
@@ -166,6 +184,7 @@ impl Work<'_> {
         let average_interest = self.input("AverageInterest", None, "Interest on average balances", Switch, "1: on the average of the opening and closing balance; 0: on the opening balance alone", 1.0);
         let loss_limit = self.input("LossLimit", None, "Profit that old losses can shelter", Percent, "default: 80% of taxable profit, the federal limit", 0.80);
         self.timing(&labels);
+        let known_part = (self.s.column(self.balance).end - self.s.column(last_col).end).num_days() as f64 / 365.0;
         // What the first forecast year opens with, where no filing shows a line for it.
         for c in self.recent(3) {
             let p = self.label(c);
@@ -181,33 +200,72 @@ impl Work<'_> {
         for (i, p) in labels.iter().enumerate() {
             let here = Some(p.as_str());
             let i_f = i as f64;
+            // The first year may be partly reported. Then its flows are forecast for the months
+            // left, `q`, and its balances open from the latest report instead of the last year end.
+            let part = rest.as_ref().filter(|_| i == 0);
+            let q = part.map_or(p, |r| &r.left).clone();
+            let ahead = Some(q.as_str());
+            let start = part.map_or(&open, |r| &r.filed).clone();
+            let held = |w: &Self, l: Line| if part.is_some() { w.opening(l, &start) } else { w.line(l, &start) };
+            // Yearly amounts and rates count for the part of the year that is left.
+            let year_part = self.find("YearPart", p).expect("every forecast year has its timing");
+            let span = |e: Expr| if part.is_some() { e * year_part } else { e };
 
             // Income.
             let (g, note) = match pace {
-                Some(x) if i == 0 => (x.clamp(-0.5, 1.0), "default: this year's growth so far"),
+                Some(x) if i == 0 => (x.clamp(-0.5, 1.0), if part.is_some() { "default: this year's growth so far, for the months left" } else { "default: this year's growth so far" }),
                 _ => (average + (long_run - average) * i_f / (n - 1) as f64, "default: the three-year average, fading in a straight line to terminal growth"),
             };
             let g = self.input("GrowthRate", here, "Revenue growth", Percent, note, g);
             let r0 = self.line(Line::Revenue, &open).unwrap();
             let (growth_shock, margin_shock) = self.shocks(p);
-            let rev = self.formula(Line::Revenue.key(), here, Line::Revenue.label(), Money, "", r0 * (1.0 + g + growth_shift + growth_shock));
+            let mut changes = growth_shift + growth_shock;
+            let mut squeeze = margin_shift + margin_shock;
+            if !unusual.is_empty() {
+                squeeze = squeeze + self.formula("UnusualRate", here, "Unusual costs ÷ revenue", Percent, "the average of those years, taken off the costs", mean(unusual.iter().copied()));
+            }
+            if self.s.year_to_date().is_some() && rest.is_none() {
+                let open = self.given("StillOpen", here, "Share of the year not yet reported", Percent, "by days; changes to growth and margin count for this part only", if i == 0 { 1.0 - known } else { 1.0 });
+                (changes, squeeze) = ((changes) * open, (squeeze) * open);
+            }
+            let before = part.map_or(r0, |r| self.line(Line::Revenue, &r.then).unwrap());
+            let note = part.map_or(String::new(), |r| format!("{} with its growth", r.then));
+            let rev = self.formula(Line::Revenue.key(), ahead, Line::Revenue.label(), Money, &note, before * (1.0 + g + changes));
+            let sold = part.map(|r| self.line(Line::Revenue, &r.filed).unwrap());
+            let year_rev = match part {
+                Some(r) => self.whole_year(r, Line::Revenue, sold.unwrap(), rev),
+                None => rev,
+            };
             let mut spent = vec![];
+            let mut named_so_far = vec![];
             for &(n, l) in &costs {
                 let key = format!("{}Rate", l.key());
                 let r = self.input(&key, here, &format!("{} ÷ revenue", l.label()), Percent, if i == 0 && split_so_far.is_some() && !splits.is_empty() { rate_note(0) } else { &cost_note }, cost_rate(n, i));
-                let e = if l == Line::OtherOperating { rev * (r - margin_shift - margin_shock) } else { rev * r };
-                let c = self.formula(l.key(), here, l.label(), Money, "", e);
+                let e = if l == Line::OtherOperating { rev * (r - squeeze.clone()) } else { rev * r };
+                let c = self.formula(l.key(), ahead, l.label(), Money, "", e);
                 spent.push(c);
+                if let Some(x) = part {
+                    let sold = sold.unwrap();
+                    let done = if l == Line::OtherOperating {
+                        let oi = self.line(Line::OperatingIncome, &x.filed).unwrap();
+                        named_so_far.iter().fold(sold - oi, |e: Expr, &c: &CellId| e - c)
+                    } else {
+                        let c = self.so_far(x, l, Some((sold * r, "sales at the share forecast for the months left"))).unwrap();
+                        named_so_far.push(c);
+                        c.into()
+                    };
+                    self.whole_year(x, l, done, c);
+                }
             }
 
             // Depreciation follows the assets, so it is settled before profit.
-            let ppe0 = self.line(Line::Ppe, &open);
+            let ppe0 = held(self, Line::Ppe);
             let wear_rate = self.input("DepreciationRate", here, "Depreciation ÷ opening PP&E", Percent, AVERAGE, wear);
-            let depreciation = ppe0.map_or(Expr::Num(0.0), |x| wear_rate * x);
-            let amortization = match (self.line(Line::Intangibles, &open), self.past(Line::Amortization, last_col)) {
+            let depreciation = ppe0.map_or(Expr::Num(0.0), |x| span(wear_rate * x));
+            let amortization = match (held(self, Line::Intangibles), self.past(Line::Amortization, last_col)) {
                 (Some(x), Some(a)) => {
                     let yearly = self.input("AmortizationYearly", here, "Amortization of intangibles", Money, "default: last year's charge, until nothing is left to amortize", a.max(0.0));
-                    let a = self.formula(Line::Amortization.key(), here, "Amortization charged", Money, "", min(yearly, max(x, 0.0)));
+                    let a = self.formula(Line::Amortization.key(), ahead, "Amortization charged", Money, "", min(span(yearly.into()), max(x, 0.0)));
                     self.formula(Line::Intangibles.key(), here, Line::Intangibles.label(), Money, "", x - a);
                     Some(a)
                 }
@@ -217,25 +275,50 @@ impl Work<'_> {
                 }
                 _ => None,
             };
-            let da = self.formula(Line::Depreciation.key(), here, Line::Depreciation.label(), Money, "", amortization.map_or(depreciation.clone(), |a| depreciation.clone() + a));
+            let da = self.formula(Line::Depreciation.key(), ahead, Line::Depreciation.label(), Money, "", amortization.map_or(depreciation.clone(), |a| depreciation.clone() + a));
+
+            if let Some(r) = part {
+                let done = self.line(Line::Depreciation, &r.filed).unwrap();
+                self.whole_year(r, Line::Depreciation, done, da);
+            }
 
             let mut e = spent.iter().fold(Expr::from(rev), |e, &c| e - c);
             if has(self, Line::Depreciation) {
                 // The cost ratios carry depreciation at its past share of revenue. Anything
                 // beyond that is a cost too, or it would be added back without being charged.
                 let r = self.input("DepreciationInCosts", here, "Depreciation in the cost ratios", Percent, rate_note(i), rate_for(self, Line::Depreciation, i));
-                let extra = self.formula("ExtraDepreciation", here, "Depreciation beyond past share", Money, "forecast depreciation and amortization, less the share of revenue already in the cost ratios", da - rev * r);
+                let extra = self.formula("ExtraDepreciation", ahead, "Depreciation beyond past share", Money, "forecast depreciation and amortization, less the share of revenue already in the cost ratios", da - rev * r);
                 e = e - extra;
+                if let Some(r) = part {
+                    self.formula("ExtraDepreciation", here, "Depreciation beyond past share", Money, &format!("of {}; what is reported already holds its own", r.left), extra);
+                }
             }
             if !has_other {
-                e = e + rev * (margin_shift + margin_shock);
+                e = e + rev * squeeze;
             }
-            let oi = self.formula(Line::OperatingIncome.key(), here, Line::OperatingIncome.label(), Money, "", e);
+            let oi = self.formula(Line::OperatingIncome.key(), ahead, Line::OperatingIncome.label(), Money, "", e);
+            let goods = self.find(Line::CostOfRevenue.key(), &q).map_or(Expr::Num(0.0), Expr::from);
+            self.formula("OtherCosts", ahead, "Running costs", Money, "all of them, besides the cost of what is sold; no margin is so high that there are none", rev - oi - goods);
+            let earned_so_far = part.map(|r| self.line(Line::OperatingIncome, &r.filed).unwrap());
+            if let Some((r, done)) = part.zip(earned_so_far) {
+                self.whole_year(r, Line::OperatingIncome, done, oi);
+            }
 
-            let interest = self.tear(Line::InterestExpense.key(), here, Line::InterestExpense.label(), Money, "on debt over the year; solved together with cash");
-            let earned = self.tear("InterestIncome", here, "Interest income", Money, "on cash and investments over the year; solved together with cash");
-            let other = self.input(Line::OtherNonOperating.key(), here, "Other income", Money, affiliates_note, affiliates);
-            let pretax = self.formula(Line::PretaxIncome.key(), here, Line::PretaxIncome.label(), Money, "", oi - interest + earned + other);
+            let interest = self.tear(Line::InterestExpense.key(), ahead, Line::InterestExpense.label(), Money, "on debt over the year; solved together with cash");
+            let earned = self.tear("InterestIncome", ahead, "Interest income", Money, "on cash and investments over the year; solved together with cash");
+            let left_of_year = if part.is_some() { (1.0 - known_part).clamp(0.0, 1.0) } else { 1.0 };
+            let other = self.input(Line::OtherNonOperating.key(), ahead, "Other income", Money, affiliates_note, affiliates * left_of_year);
+            let pretax = self.formula(Line::PretaxIncome.key(), ahead, Line::PretaxIncome.label(), Money, "", oi - interest + earned + other);
+            let before_tax = part.map(|r| {
+                let (all, tax) = (self.line(Line::NetIncomeAll, &r.filed).unwrap(), self.line(Line::IncomeTax, &r.filed).unwrap());
+                self.so_far(r, Line::PretaxIncome, Some((all + tax, "net income and tax"))).unwrap()
+            });
+            // Tax is on the whole year: a loss in the months left takes off tax on profit already made.
+            let taxable = |profit: CellId, done: Option<CellId>| match done {
+                Some(d) => max(profit + d, 0.0) - max(d, 0.0),
+                None => max(profit, 0.0),
+            };
+            let gain = |profit, done: Option<CellId>| if done.is_some() { max(taxable(profit, done), 0.0) } else { taxable(profit, done) };
 
             // Losses carry forward and shelter part of later profit.
             let losses = if i == 0 {
@@ -251,18 +334,43 @@ impl Work<'_> {
                 _ => losses.into(),
             };
             let losses_op = self.formula("OperatingLosses", here, "Operating losses brought forward", Money, "losses before interest, for the tax in free cash flow", losses_op);
-            self.formula("OperatingLossesUsed", here, "Operating losses used", Money, "within the limit on operating income", min(losses_op, loss_limit * max(oi, 0.0)));
-            let used = self.formula("LossesUsed", here, "Losses used", Money, "within the limit on taxable profit", min(losses, loss_limit * max(pretax, 0.0)));
+            self.formula("OperatingLossesUsed", here, "Operating losses used", Money, "within the limit on operating income", min(losses_op, loss_limit * gain(oi, earned_so_far)));
+            let used = self.formula("LossesUsed", here, "Losses used", Money, "within the limit on taxable profit", min(losses, loss_limit * gain(pretax, before_tax)));
             let rate = self.input("TaxRate", here, "Tax rate", Percent, "default: tax over pre-tax profit in the profitable years of the last three, kept between 5% and 35%", tax);
-            let t = self.formula(Line::IncomeTax.key(), here, Line::IncomeTax.label(), Money, "no refund is booked for a loss", rate * (max(pretax, 0.0) - used));
-            let all = self.formula(Line::NetIncomeAll.key(), here, Line::NetIncomeAll.label(), Money, "", pretax - t);
-            let outside = self.formula(Line::MinorityIncome.key(), here, Line::MinorityIncome.label(), Money, "paid out in full", all * minority);
-            let ni = self.formula(Line::NetIncome.key(), here, Line::NetIncome.label(), Money, "", all - outside);
+            let (note, due) = match part {
+                Some(r) => ("on the profit of the whole year; a loss takes back no more tax than was booked so far", max(rate * (taxable(pretax, before_tax) - used), -max(self.line(Line::IncomeTax, &r.filed).unwrap(), 0.0))),
+                None => ("no refund is booked for a loss", rate * (taxable(pretax, before_tax) - used)),
+            };
+            let t = self.formula(Line::IncomeTax.key(), ahead, Line::IncomeTax.label(), Money, note, due);
+            let all = self.formula(Line::NetIncomeAll.key(), ahead, Line::NetIncomeAll.label(), Money, "", pretax - t);
+            let outside = self.formula(Line::MinorityIncome.key(), ahead, Line::MinorityIncome.label(), Money, "paid out in full", all * minority);
+            let ni = self.formula(Line::NetIncome.key(), ahead, Line::NetIncome.label(), Money, "", all - outside);
+            if let (Some(r), Some(before_tax)) = (part, before_tax) {
+                let filed = |w: &Self, l: Line| w.line(l, &r.filed);
+                let owed = self.debt(&r.filed).unwrap_or(cap.debt.into());
+                let rate = self.input("DebtRate", here, "Interest ÷ average debt", Percent, "default: average of the last three years, kept between 0.5% and 12%", debt_rate);
+                let paid = self.so_far(r, Line::InterestExpense, Some((rate * owed * (1.0 - Expr::from(year_part)), "interest on the debt in that report"))).unwrap();
+                let got = filed(self, Line::InterestIncome);
+                self.whole_year(r, Line::InterestExpense, paid, interest);
+                self.whole_year(r, Line::InterestIncome, got.map_or(Expr::Num(0.0), Expr::from), earned);
+                let rest = before_tax - earned_so_far.unwrap() + paid;
+                self.whole_year(r, Line::OtherNonOperating, got.map_or(rest.clone(), |g| rest - g), other);
+                self.whole_year(r, Line::PretaxIncome, before_tax, pretax);
+                let done = filed(self, Line::IncomeTax).unwrap();
+                self.whole_year(r, Line::IncomeTax, done, t);
+                let (whole, own) = (filed(self, Line::NetIncomeAll).unwrap(), filed(self, Line::NetIncome).unwrap());
+                if self.past(Line::OtherAfterTax, self.balance).is_some_and(|x| x != 0.0) {
+                    self.formula(Line::OtherAfterTax.key(), here, Line::OtherAfterTax.label(), Money, "as reported so far; none is forecast", filed(self, Line::OtherAfterTax).unwrap());
+                }
+                self.whole_year(r, Line::NetIncomeAll, whole, all);
+                self.whole_year(r, Line::MinorityIncome, whole - own, outside);
+                self.whole_year(r, Line::NetIncome, own, ni);
+            }
 
             // Operating balances.
-            let base = self.line(Line::CostOfRevenue, p).unwrap_or(rev);
+            let base = self.line(Line::CostOfRevenue, p).unwrap_or(year_rev);
             for (l, key, label, on, past_on) in [
-                (Line::Receivables, "ReceivableDays", "Receivable days", rev, Line::Revenue),
+                (Line::Receivables, "ReceivableDays", "Receivable days", year_rev, Line::Revenue),
                 (Line::Inventory, "InventoryDays", "Inventory days", base, Line::CostOfRevenue),
                 (Line::Payables, "PayableDays", "Payable days", base, Line::CostOfRevenue),
             ] {
@@ -276,7 +384,7 @@ impl Work<'_> {
             for l in OPERATING_ASSETS.into_iter().chain(OPERATING_LIABILITIES) {
                 if has(self, l) && self.line(l, p).is_none() {
                     let before = self.line(l, &open).unwrap();
-                    self.formula(l.key(), here, l.label(), Money, "grows with revenue", before * rev / r0);
+                    self.formula(l.key(), here, l.label(), Money, "grows with revenue", before * year_rev / r0);
                 }
             }
             self.net_operating_assets_only(p);
@@ -284,69 +392,132 @@ impl Work<'_> {
             // Fixed assets.
             let rate = self.input("CapexRate", here, "Capital expenditure ÷ revenue", Percent, rate_note(i), -rate_for(self, Line::Capex, i));
             let settle = self.input("CapexFade", here, "Shift to long-run spending", Percent, "how far capital expenditure has moved from its past share of revenue to what long-run growth needs; default: an equal step each year", i_f / n as f64);
-            let need = depreciation.clone() + terminal_growth * ppe0.map_or(Expr::Num(0.0), Expr::from);
+            let need = depreciation.clone() + span(terminal_growth * ppe0.map_or(Expr::Num(0.0), Expr::from));
             let spend = (1.0 - Expr::from(settle)) * (rev * rate) + settle * need;
-            let capex = self.formula(Line::Capex.key(), here, Line::Capex.label(), Money, "moves year by year from the historical share of revenue to what terminal growth needs", -spend);
+            let capex = self.formula(Line::Capex.key(), ahead, Line::Capex.label(), Money, "moves year by year from the historical share of revenue to what terminal growth needs", -spend);
             if let Some(x) = ppe0 {
                 self.formula(Line::Ppe.key(), here, Line::Ppe.label(), Money, "", x - capex - depreciation);
             }
-            for l in [Line::Goodwill, Line::ShortInvestments, Line::LongInvestments, Line::TemporaryEquity, Line::MinorityEquity] {
-                if let Some(x) = self.line(l, &open) {
+            for l in [Line::Goodwill, Line::Trademarks, Line::ShortInvestments, Line::LongInvestments, Line::TemporaryEquity, Line::MinorityEquity] {
+                if let Some(x) = held(self, l) {
                     self.formula(l.key(), here, l.label(), Money, "held flat", x);
                 }
             }
 
-            // Cash flow.
-            self.formula(Line::CfNetIncome.key(), here, Line::CfNetIncome.label(), Money, "", all);
-            let stock = has(self, Line::StockComp).then(|| {
-                let r = self.input("StockCompRate", here, "Stock compensation ÷ revenue", Percent, rate_note(i), rate_for(self, Line::StockComp, i));
-                self.formula(Line::StockComp.key(), here, Line::StockComp.label(), Money, "", rev * r)
-            });
-            let change = match (self.find("NetOperating", p), self.find("NetOperating", &open)) {
-                (Some(a), Some(b)) => b - a,
-                _ => Expr::Num(0.0),
+            // Cash flow. Working capital runs from one year end to the next; what the months left
+            // have to make up for depends on where it stands in the latest report.
+            self.formula(Line::CfNetIncome.key(), ahead, Line::CfNetIncome.label(), Money, "", all);
+            let stock_rate = has(self, Line::StockComp).then(|| self.input("StockCompRate", here, "Stock compensation ÷ revenue", Percent, rate_note(i), rate_for(self, Line::StockComp, i)));
+            let stock = stock_rate.map(|r| self.formula(Line::StockComp.key(), ahead, Line::StockComp.label(), Money, "", rev * r));
+            let ends = self.find("NetOperating", p);
+            let change = |from: Option<CellId>| ends.zip(from).map_or(Expr::Num(0.0), |(a, b)| b - a);
+            let planned = change(self.find("NetOperating", &open));
+            self.formula("WorkingChange", here, "Working capital & other", Money, "fall in net operating assets from one year end to the next", planned);
+            let from = match part {
+                Some(r) => ends.map(|_| self.net_operating_in(r)),
+                None => self.find("NetOperating", &open),
             };
-            let working = self.formula(Line::OtherOperatingCash.key(), here, Line::OtherOperatingCash.label(), Money, "fall in net operating assets", change);
-            let cfo = self.formula(Line::OperatingCash.key(), here, Line::OperatingCash.label(), Money, "", sum([all.into(), da.into(), stock.map_or(Expr::Num(0.0), Expr::from), working.into()]));
-            let cfi = self.formula(Line::InvestingCash.key(), here, Line::InvestingCash.label(), Money, "no acquisitions are assumed", capex);
+            let working = self.formula(Line::OtherOperatingCash.key(), ahead, Line::OtherOperatingCash.label(), Money, "fall in net operating assets", change(from));
+            let cfo = self.formula(Line::OperatingCash.key(), ahead, Line::OperatingCash.label(), Money, "", sum([all.into(), da.into(), stock.map_or(Expr::Num(0.0), Expr::from), working.into()]));
+            let cfi = self.formula(Line::InvestingCash.key(), ahead, Line::InvestingCash.label(), Money, "no acquisitions are assumed", capex);
 
-            let r = self.input("PayoutRate", here, "Dividends ÷ net income", Percent, AVERAGE, payout);
-            let dividends = self.formula(Line::Dividends.key(), here, Line::Dividends.label(), Money, "none in a loss year", -(r * max(ni, 0.0)));
-            let debt0: Vec<(Line, CellId)> = [Line::ShortDebt, Line::LongDebt].iter().filter_map(|&l| Some((l, self.line(l, &open)?))).collect();
+            let payout = self.input("PayoutRate", here, "Dividends ÷ net income", Percent, AVERAGE, payout);
+            let dividends = self.formula(Line::Dividends.key(), ahead, Line::Dividends.label(), Money, "none in a loss year", -(payout * max(ni, 0.0)));
+            let debt0: Vec<(Line, CellId)> = [Line::ShortDebt, Line::LongDebt].iter().filter_map(|&l| Some((l, held(self, l)?))).collect();
             let mut borrowed = Expr::Num(0.0);
             for &(l, d) in &debt0 {
-                let now = self.formula(l.key(), here, l.label(), Money, "refinanced as it matures, and grows with revenue", d * rev / r0);
-                borrowed = borrowed + (now - d);
+                if part.is_some() {
+                    self.formula(l.key(), here, l.label(), Money, "as last reported, refinanced as it matures", d);
+                } else {
+                    let now = self.formula(l.key(), here, l.label(), Money, "refinanced as it matures, and grows with revenue", d * year_rev / r0);
+                    borrowed = borrowed + (now - d);
+                }
             }
-            let cash0 = self.line(Line::Cash, &open).map_or(Expr::Num(0.0), Expr::from);
-            let revolver0 = self.find("Revolver", &open).map_or(Expr::Num(0.0), Expr::from);
-            let available = self.formula("CashAvailable", here, "Cash before buybacks", Money, "after dividends, borrowing and minority payouts", cash0.clone() + cfo + cfi + dividends - outside + borrowed.clone());
+            let cash0 = held(self, Line::Cash).map_or(Expr::Num(0.0), Expr::from);
+            let revolver0 = self.find("Revolver", &open).filter(|_| part.is_none()).map_or(Expr::Num(0.0), Expr::from);
+            let available = self.formula("CashAvailable", ahead, "Cash before buybacks", Money, "after dividends, borrowing and minority payouts", cash0.clone() + cfo + cfi + dividends - outside + borrowed.clone());
             let r = self.input("BuybackRate", here, "Buybacks ÷ net income", Percent, "default: average of the last three years, but only as far as cash allows", repurchase);
-            let buyback = self.formula(Line::Buybacks.key(), here, Line::Buybacks.label(), Money, "limited to cash above the minimum, after repaying the revolver", -min(r * max(ni, 0.0), max(available - min_cash - revolver0.clone(), 0.0)));
+            let buyback = self.formula(Line::Buybacks.key(), ahead, Line::Buybacks.label(), Money, "limited to cash above the minimum, after repaying the revolver", -min(r * max(ni, 0.0), max(available - min_cash - revolver0.clone(), 0.0)));
             let revolver = self.formula("Revolver", here, "Revolver", Money, "drawn when cash would fall below the minimum, repaid as soon as it can be", max(revolver0.clone() + min_cash - (available + buyback), 0.0));
-            let financing = self.formula(Line::OtherFinancingCash.key(), here, Line::OtherFinancingCash.label(), Money, "change in debt and revolver, less minority payouts", borrowed + revolver - revolver0.clone() - outside);
-            let cff = self.formula(Line::FinancingCash.key(), here, Line::FinancingCash.label(), Money, "", dividends + buyback + financing);
-            let net = self.formula(Line::NetCashChange.key(), here, Line::NetCashChange.label(), Money, "", cfo + cfi + cff);
+            let financing = self.formula(Line::OtherFinancingCash.key(), ahead, Line::OtherFinancingCash.label(), Money, "change in debt and revolver, less minority payouts", borrowed + revolver - revolver0.clone() - outside);
+            let cff = self.formula(Line::FinancingCash.key(), ahead, Line::FinancingCash.label(), Money, "", dividends + buyback + financing);
+            let net = self.formula(Line::NetCashChange.key(), ahead, Line::NetCashChange.label(), Money, "", cfo + cfi + cff);
             let cash = self.formula(Line::Cash.key(), here, Line::Cash.label(), Money, "", cash0.clone() + net);
+            if let Some(r) = part {
+                let filed = |w: &Self, l: Line| w.line(l, &r.filed);
+                let total = |w: &Self, l: Line| Expr::from(filed(w, l).expect("the report was checked for it"));
+                let sold = sold.unwrap();
+                let profit = filed(self, Line::CfNetIncome).or(filed(self, Line::NetIncomeAll)).unwrap();
+                self.whole_year(r, Line::CfNetIncome, profit, all);
+                let paid = stock_rate.map(|x| self.so_far(r, Line::StockComp, Some((sold * x, "sales at the share forecast for the months left"))).unwrap());
+                if let Some((done, left)) = paid.zip(stock) {
+                    self.whole_year(r, Line::StockComp, done, left);
+                }
+                let known = Expr::from(profit) + total(self, Line::Depreciation) + paid.map_or(Expr::Num(0.0), Expr::from);
+                self.whole_year(r, Line::OtherOperatingCash, total(self, Line::OperatingCash) - known, working);
+                self.whole_year(r, Line::OperatingCash, total(self, Line::OperatingCash), cfo);
+                let spent = self.so_far(r, Line::Capex, Some((-(sold * rate), "sales at the share forecast for the months left"))).unwrap();
+                self.whole_year(r, Line::Capex, spent, capex);
+                let mut others = total(self, Line::InvestingCash) - spent;
+                if let Some(bought) = filed(self, Line::Acquisitions) {
+                    self.formula(Line::Acquisitions.key(), here, Line::Acquisitions.label(), Money, "as reported so far; none are forecast", bought);
+                    others = others - bought;
+                }
+                self.formula(Line::OtherInvestingCash.key(), here, Line::OtherInvestingCash.label(), Money, "as reported so far; none is forecast", others);
+                self.whole_year(r, Line::InvestingCash, total(self, Line::InvestingCash), cfi);
+                let own = filed(self, Line::NetIncome).unwrap();
+                let shared = has(self, Line::Dividends).then(|| self.so_far(r, Line::Dividends, Some((-(payout * max(own, 0.0)), "net income at the share forecast for the months left"))).unwrap());
+                let returned = filed(self, Line::Buybacks);
+                let or_none = |c: Option<CellId>| c.map_or(Expr::Num(0.0), Expr::from);
+                self.whole_year(r, Line::Dividends, or_none(shared), dividends);
+                self.whole_year(r, Line::Buybacks, or_none(returned), buyback);
+                self.whole_year(r, Line::OtherFinancingCash, total(self, Line::FinancingCash) - or_none(shared) - or_none(returned), financing);
+                self.whole_year(r, Line::FinancingCash, total(self, Line::FinancingCash), cff);
+                if let Some(fx) = filed(self, Line::CurrencyEffect) {
+                    self.formula(Line::CurrencyEffect.key(), here, Line::CurrencyEffect.label(), Money, "as reported so far; none is forecast", fx);
+                }
+                self.whole_year(r, Line::NetCashChange, total(self, Line::NetCashChange), net);
+                self.formula("WorkingSwing", here, "Working capital swing left out", Money, "what the months left would bring if working capital went back to its usual level at the year end, beyond the plan's own pace; not counted in value, because it may not", working - self.find("WorkingChange", p).unwrap() * year_part);
+            }
 
             // Interest on average balances closes the loop.
-            let idle = |w: &Self, q: &str| w.or_zero(Line::ShortInvestments, q);
+            let idle = |w: &Self, now: bool| if now { w.or_zero(Line::ShortInvestments, p) } else { held(w, Line::ShortInvestments).map_or(Expr::Num(0.0), Expr::from) };
             let r = self.input("CashYield", here, "Yield on cash", Percent, yield_note, yield_now);
-            let held = over_the_year(cash0 + idle(self, &open), cash + idle(self, p), average_interest);
-            self.b.define(earned, r * max(held, 0.0));
-            let owed = |w: &Self, q: &str| w.debt(q).unwrap_or(Expr::Num(0.0));
-            let r = self.input("DebtRate", here, "Interest ÷ average debt", Percent, "default: average of the last three years, kept between 0.5% and 12%", debt_rate);
-            self.b.define(interest, r * over_the_year(owed(self, &open) + revolver0, owed(self, p) + revolver, average_interest));
+            let mean = over_the_year(cash0 + idle(self, false), cash + idle(self, true), average_interest);
+            self.b.define(earned, span(r * max(mean, 0.0)));
+            let owed = sum(debt0.iter().map(|x| Expr::from(x.1)));
+            let r = match self.find("DebtRate", p) {
+                Some(c) => c,
+                None => self.input("DebtRate", here, "Interest ÷ average debt", Percent, "default: average of the last three years, kept between 0.5% and 12%", debt_rate),
+            };
+            self.b.define(interest, span(r * over_the_year(owed + revolver0, self.debt(p).unwrap_or(Expr::Num(0.0)) + revolver, average_interest)));
 
             // Equity and totals.
-            let e0 = self.line(Line::ParentEquity, &open).map_or(Expr::Num(0.0), Expr::from);
+            let e0 = held(self, Line::ParentEquity).map_or(Expr::Num(0.0), Expr::from);
             self.formula(Line::ParentEquity.key(), here, Line::ParentEquity.label(), Money, "opening equity, plus profit and stock compensation, less dividends and buybacks", e0 + ni + dividends + buyback + stock.map_or(Expr::Num(0.0), Expr::from));
             self.balance_totals(p);
-            self.profit_measures(p);
+            self.profit_measures(&q);
+            if part.is_some() {
+                self.profit_measures(p);
+            }
             self.ratios(p, Some(&open.clone()));
+            if let Some(r) = part {
+                self.part_ratios(r, Line::OperatingIncome);
+            }
             open = p.clone();
         }
-        Plan { labels, next_label: label(n as i32), growth_shift, margin_shift, terminal_growth, minority, terminal_tax }
+        Plan { labels, next_label: label(n as i32), growth_shift, margin_shift, terminal_growth, minority, terminal_tax, rest }
+    }
+
+    /// Working capital and other operating items in the latest report: whatever its other lines
+    /// leave, so that a line the report does not name on its own is not lost.
+    fn net_operating_in(&mut self, r: &Rest) -> CellId {
+        let on = |w: &Self, l: Line| w.opening(l, &r.filed).map(Expr::from);
+        let raised = [Line::ShortDebt, Line::LongDebt, Line::TemporaryEquity, Line::ParentEquity, Line::MinorityEquity];
+        let owned = [Line::Cash, Line::ShortInvestments, Line::LongInvestments, Line::Ppe, Line::Goodwill, Line::Intangibles, Line::Trademarks];
+        let from = sum(raised.into_iter().filter_map(|l| on(self, l)));
+        let e = from - sum(owned.into_iter().filter_map(|l| on(self, l)));
+        self.formula("OpeningOperating", None, "Net working capital & other, latest report", Unit::Money, &format!("{}: debt and equity, less cash, investments, fixed assets and goodwill", r.filed), e)
     }
 
     fn net_operating_assets_only(&mut self, p: &str) {
@@ -365,14 +536,14 @@ impl Work<'_> {
             w.formula(l.key(), Some(p), l.label(), Unit::Money, note, sum(e))
         };
         total(self, CurrentAssets, &[Cash, ShortInvestments, Receivables, Inventory, OtherCurrentAssets], None, "");
-        total(self, TotalAssets, &[CurrentAssets, Ppe, LeaseAssets, LongInvestments, Goodwill, Intangibles, OtherAssets], None, "");
+        total(self, TotalAssets, &[CurrentAssets, Ppe, LeaseAssets, LongInvestments, Goodwill, Intangibles, Trademarks, OtherAssets], None, "");
         let revolver = self.find("Revolver", p);
         total(self, CurrentLiabilities, &[Payables, ShortDebt, OtherCurrentLiabilities], revolver, "includes the revolver");
         total(self, TotalLiabilities, &[CurrentLiabilities, LongDebt, LeaseLiabilities, OtherLiabilities], None, "");
         total(self, TotalLiabilitiesEquity, &[TotalLiabilities, TemporaryEquity, ParentEquity, MinorityEquity], None, "");
         let (a, l) = (self.line(TotalAssets, p).unwrap(), self.line(TotalLiabilitiesEquity, p).unwrap());
         self.formula("BalanceCheck", Some(p), "Assets less liabilities & equity", Unit::Money, "zero, or the rounding in the last filed balance sheet", a - l);
-        let fixed: Vec<Expr> = [Ppe, Goodwill, Intangibles].iter().filter_map(|&l| self.line(l, p).map(Expr::from)).collect();
+        let fixed: Vec<Expr> = [Ppe, Goodwill, Intangibles, Trademarks].iter().filter_map(|&l| self.line(l, p).map(Expr::from)).collect();
         if let Some(n) = self.find("NetOperating", p) {
             self.formula("InvestedCapital", Some(p), "Invested capital", Unit::Money, "", sum(fixed.into_iter().chain([n.into()])));
         }

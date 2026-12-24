@@ -24,6 +24,8 @@ fn every_deal_and_valuation_has_its_tables() {
     let years = &m.sheets.iter().find(|s| s.id == SheetId::Merger).unwrap().columns;
     let (a, b) = (&years[0], years.last().unwrap());
     assert_eq!(titles(&m, SheetId::Merger), [
+        "What NUE costs: each figure × premium".to_string(),
+        "What KO's holders give: each figure × premium".to_string(),
         format!("Change in earnings per share, {a}: premium × paid in stock"),
         format!("Change in earnings per share, {b}: premium × paid in stock"),
         format!("Change in earnings per share, {a}: premium × yearly savings"),
@@ -49,7 +51,7 @@ fn the_middle_of_a_table_is_the_model_as_it_stands_and_every_other_cell_a_full_r
                                 edits.push((a.lever, m.model.get(s, a.lever) + a.steps[i]));
                                 g.result
                             }
-                            Down::Years(y) => y[i].1,
+                            Down::Years(y) | Down::Lines(y) => y[i].1,
                         };
                         let mut t = s.clone();
                         m.model.set(&mut t, &edits);
@@ -58,7 +60,7 @@ fn the_middle_of_a_table_is_the_model_as_it_stands_and_every_other_cell_a_full_r
                     }
                 }
                 let live = m.model.get(s, g.result);
-                let middle = if let Down::Years(_) = g.down { table[4][2] } else { table[2][2] };
+                let middle = if let Down::Lever(_) = g.down { table[2][2] } else { table[4][2] };
                 assert!(middle == live || middle.is_nan() && live.is_nan(), "{} {}: {middle} for {live}", m.ticker, g.title);
             }
         }

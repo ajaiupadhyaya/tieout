@@ -39,25 +39,27 @@ fn a_case_keeps_only_what_it_changes_and_says_where_that_comes_from() {
 
 #[test]
 fn stress_is_the_downside_with_the_worst_year_of_the_past_ten_on_top() {
-    for t in ["KO", "DAL", "JPM"] {
+    for t in ["KO", "DAL", "JPM", "MSFT", "COST"] {
         let m = build(t, 90.0);
         let cases = m.cases(&m.start);
         let (down, hard) = (&cases[2], &cases[3]);
         let sales = if t == "JPM" { "TotalAssets" } else { "Revenue" };
         let part: Vec<f64> = m.forecast_labels.iter().map(|y| of(&m, hard, &format!("{sales}.{y}")) / of(&m, down, &format!("{sales}.{y}"))).collect();
         let first = part.iter().position(|x| (x - 1.0).abs() > 1e-9).unwrap();
-        let fall = 1.0 - part[first];
+        // Three months into a year only the rest of it can still fall.
+        let open = m.rest.as_ref().filter(|_| first == 0).map_or(1.0, |r| of(&m, down, &format!("Revenue.{}", r.left)) / of(&m, down, &format!("Revenue.{}", r.year)));
+        let fall = (1.0 - part[first]) / open;
         assert!((0.0999..0.3001).contains(&fall), "{t}: {fall}");
         // It comes back in a straight line over three years.
         for (i, x) in part.iter().enumerate().skip(first) {
             let left = (1.0 - (i - first) as f64 / 3.0).max(0.0);
-            assert!(close(*x, 1.0 - fall * left, 1e-9), "{t}: {part:?}");
+            assert!(close(*x, 1.0 - fall * left * if i == first { open } else { 1.0 }, 1e-9), "{t}: {part:?}");
         }
         if t != "JPM" {
             // The same downturn the credit screen puts the company through.
             assert!(close(fall, of(&m, hard, "DownsideRevenue"), 1e-9));
             let squeeze = of(&m, down, &format!("OperatingMargin.{}", m.forecast_labels[first])) - of(&m, hard, &format!("OperatingMargin.{}", m.forecast_labels[first]));
-            assert!(squeeze > 0.8 * of(&m, hard, "DownsideMargin"), "{t}: {squeeze}");
+            assert!(squeeze > 0.8 * open * of(&m, hard, "DownsideMargin"), "{t}: {squeeze}");
         }
     }
 }

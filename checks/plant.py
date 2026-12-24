@@ -38,6 +38,12 @@ def single(book, tab, label):
     return next(row[1] for row in book[tab].iter_rows() if row[0].value == label)
 
 
+def first_peer(book, tab, part, col):
+    """A figure of the first peer in one part of a tab: the row after this company's own."""
+    rows = list(book[tab].iter_rows())
+    return rows[next(i for i, r in enumerate(rows) if r[0].value == part) + 2][col]
+
+
 def mark(cell):
     cell.border = Border(left=Side(style="dotted"))
 
@@ -211,6 +217,8 @@ SAID = {
     "a cell that depends on itself": ("Interest", "Net income", "FY28E", lambda c: re.sub(r"<f>[^<]*", lambda m: m[0] + "+0*" + re.search(r'r="(\w+)"', c)[1], c)),
     "a check that passes and should not": ("Summary", "The value per share is a number", None, value("LOOK")),
     "a verdict that is not the sum of the checks": ("Summary", "Together, as every tab shows it", None, value("look at the Summary")),
+    "a question that is not counted": ("Summary", "Questions, as every tab counts them", None, value(3)),
+    "a year that is not the first": ("Summary", "The buyout keeps to its leverage covenant", 3, value("FY28E")),
     "a heading that says otherwise than the Summary": ("Credit", None, None, value("Base case. Checks: look at the Summary")),
     "a heading that names another case": ("Forecast", None, None, value("Upside case. Checks: all pass")),
     "a case that is not the one chosen": ("Cases", "Its name", None, value("Upside")),
@@ -225,6 +233,14 @@ SAID = {
     "a DCF table that was not worked out again": ("Value", "table", None, nudged),
     "a buyout table that was not worked out again": ("LBO", "table", None, nudged),
     "a merger table that was not worked out again": ("Merger", "table", None, nudged),
+    "last year's months added instead of taken away": ("Peers", ("Twelve months: sales, EBITDA", 4), None, formula("-", "+")),
+    "a market value on the shares before awards and options": ("Peers", ("Peers", 1), None, formula("*G", "*C")),
+    "an enterprise value that adds the cash": ("Peers", ("Peers", 2), None, formula("-L", "+L")),
+    "a beta freed of the wrong debt": ("Capital", ("Risk", 3), None, row_below),
+    "depreciation added to EBITDA": ("Value", "Less depreciation & amortization", "FY28E", formula("-", "0+")),
+    "a discount factor out by one part in ten million": ("Value", "Worth today of one dollar", "FY28E", nudged),
+    "a yearly return that leaves out the purchase": ("LBO", "Yearly return if sold", "FY30E", lambda c: re.sub(r"IRR\((\w)(\d+)", lambda m: f"IRR({m[1]}{int(m[2]) + 1}", c)),
+    "a merger whose sources are not its uses": ("Merger", "Total sources", None, nudged),
     "a comparison that was not worked out again": ("Cases", "table", None, nudged),
 }
 
@@ -250,7 +266,7 @@ def said(job):
                 left, top, right, _ = verify.range_boundaries(ref)
                 at = {"table": last, "corner": ref.split(":")[0], "middle": book[tab].cell(top - 1, (left + right) // 2).coordinate}[label]
             else:
-                at = "A3" if label is None else (spot(book, tab, label, year) if year else single(book, tab, label)).coordinate
+                at = "A3" if label is None else first_peer(book, tab, *label).coordinate if isinstance(label, tuple) else (single(book, tab, label).offset(column=year) if isinstance(year, int) else spot(book, tab, label, year) if year else single(book, tab, label)).coordinate
             with zipfile.ZipFile(path) as old, zipfile.ZipFile(copy, "w", zipfile.ZIP_DEFLATED) as new:
                 inside = part_of(old, tab)
                 for n in old.namelist():

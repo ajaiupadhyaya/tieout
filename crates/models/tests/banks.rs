@@ -123,8 +123,13 @@ fn a_banks_forecast_statements_hold_together() {
             let old = |k: &str| at(&m, &s, &format!("{k}.{before}"));
             assert!(close(y("TotalAssets"), y("TotalLiabilities") + y("ParentEquity") + if has(&m, &format!("MinorityEquity.{p}")) { y("MinorityEquity") } else { 0.0 }, 1e-9), "{t} {p}");
             assert!(close(y("Revenue"), y("NetInterestIncome") + y("Fees"), 1e-12), "{t} {p}");
-            assert!(close(y("NetInterestIncome") / ((y("TotalAssets") + old("TotalAssets")) / 2.0), y("NetInterestRate"), 1e-9), "{t} {p}");
             assert!(close(y("PretaxIncome"), y("Revenue") - y("BankCosts") - y("Provision"), 1e-9), "{t} {p}");
+            // In the first year the rate is a yearly one on the months left, from the latest balance sheet.
+            let (q, from, part) = match &m.rest {
+                Some(r) if i == 0 => (r.left.as_str(), at(&m, &s, &format!("TotalAssets.{}", r.filed)), y("YearPart")),
+                _ => (p.as_str(), old("TotalAssets"), 1.0),
+            };
+            assert!(close(at(&m, &s, &format!("NetInterestIncome.{q}")) / ((y("TotalAssets") + from) / 2.0) / part, y("NetInterestRate"), 1e-9), "{t} {p}");
             let from = if i == 0 { at(&m, &s, "OpeningCommon") } else { old("CommonEquity") };
             let earned = if i == 0 { y("IncomeAhead") } else { y("CommonIncome") };
             assert!(close(from + earned - y("Distributions"), y("CommonEquity"), 1e-9), "{t} {p}");
@@ -179,9 +184,9 @@ fn preferred_stock_that_is_not_filed_has_to_be_typed() {
 fn a_bank_shows_only_the_screens_that_suit_it() {
     let (m, _) = ready("BAC");
     let ids: Vec<SheetId> = m.sheets.iter().map(|s| s.id).collect();
-    assert_eq!(ids[..4], [SheetId::Filings, SheetId::Forecast, SheetId::Capital, SheetId::Value]);
+    assert_eq!(ids[..5], [SheetId::Filings, SheetId::Forecast, SheetId::Stub, SheetId::Capital, SheetId::Value]);
     assert!(!ids.iter().any(|i| matches!(i, SheetId::Peers | SheetId::Buyout | SheetId::Merger | SheetId::Range | SheetId::Credit)));
-    for s in &m.sheets[..4] {
+    for s in &m.sheets[..5] {
         assert!(s.rows.len() > 10, "{:?}", s.id);
     }
     let c = company("O");
@@ -196,7 +201,7 @@ fn a_bank_can_be_simulated_and_solved_for_its_price() {
     assert!(r.failed < 100 && r.sd > 0.0 && r.at(0.05) < r.at(0.95), "{} failed", r.failed);
     let base = at(&m, &s, "ValuePerShare");
     let up = with(&m, &[("Price", 1.1 * base)]);
-    let margin = m.implied(&up).margin.unwrap();
+    let margin = m.implied(&up).margin.possible().unwrap();
     let mut t = up.clone();
     m.model.set(&mut t, &[(m.keys.margin_shift, margin)]);
     assert!(close(at(&m, &t, "ValuePerShare"), 1.1 * base, 1e-6));

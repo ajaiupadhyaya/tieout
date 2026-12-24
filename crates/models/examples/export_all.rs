@@ -1,6 +1,7 @@
 //! Writes workbooks for `checks/verify.py`: every test company, at its defaults and
 //! under a stress that brings losses, a drawn revolver and loss carry-forwards. A few come a
-//! third time, with interest on opening balances and other conventions changed. Each has
+//! third time, with interest on opening balances and other conventions changed, or with every
+//! feature of a buyout that is off to begin with. Each has
 //! three other test companies as peers and one as a target, kept beside it as JSON. So are
 //! its options and simulation, which have no cells. Banks have neither peers nor options.
 //! Some come once more with another case than Base on show, cases changed by hand and one added.
@@ -8,7 +9,7 @@
 mod common;
 
 use tieout_engine::State;
-use tieout_models::{Case, Choice, CompanyModel, Options, Party};
+use tieout_models::{Case, Choice, CompanyModel, Options, Party, SheetId};
 
 /// The workbook, and beside it what the model works out outside its cells.
 fn save(dir: &std::path::Path, name: &str, m: &CompanyModel, s: &State) {
@@ -130,6 +131,25 @@ fn main() {
                     let single = [("OfferPremium", 0.35), ("TermTurns", 0.6), ("StockShare", 0.8), ("DealPremium", 0.2), ("WaccShift", -0.01), ("Synergies", 5e8)];
                     another(dir, t, &m, &base, &single, &[("PayoutRate", 0.5), ("CapexRate", 0.07), ("DebtRate", 0.05)]);
                 }
+                if i % 3 == 1 {
+                    // Everything a deal leaves out to begin with.
+                    let held = &m.sheets.iter().find(|s| s.id == SheetId::Buyout).unwrap().columns;
+                    let mut deal = base.clone();
+                    m.model.set(&mut deal, &[
+                        (find("RolloverShare"), 0.15),
+                        (find("OptionPool"), 0.1),
+                        (find("TermDiscount"), 0.02),
+                        (find("NoteDiscount"), 0.03),
+                        (find("PikDiscount"), 0.05),
+                        (find("TermInKind"), 0.25),
+                        (find("NoteInKind"), 0.5),
+                        (find("PikInKind"), 0.6),
+                        (find("FeeYears"), 3.5),
+                        (find(&format!("RecapTurns.{}", held[2])), 0.5),
+                        (find(&format!("RecapTurns.{}", held[4])), 1.0),
+                    ]);
+                    save(dir, &format!("{t}.deal"), &m, &deal);
+                }
                 let mut hard = base.clone();
                 let year = |k: &str, i: usize| find(&format!("{k}.{}", m.forecast_labels[i]));
                 let revenue = m.model.get(&base, find(&format!("Revenue.{}", m.last_actual)));
@@ -138,7 +158,7 @@ fn main() {
                     (m.keys.margin_shift, -0.02),
                     (m.keys.wacc_shift, 0.015),
                     (m.keys.terminal_growth, 0.02),
-                    (year("OtherNonOperating", 0), -0.4 * revenue),
+                    (find(&format!("OtherNonOperating.{}", m.rest.as_ref().map_or(&m.forecast_labels[0], |r| &r.left))), -0.4 * revenue),
                     (year("TaxRate", 2), 0.3),
                     (year("PayoutRate", 1), 0.9),
                     (find("BetaWeight"), 0.4),
@@ -167,6 +187,8 @@ fn main() {
                     (find("RiskKeep"), 0.7),
                     (find("TargetShift"), if i % 3 == 0 { -1.5 } else { -0.2 }),
                 ]);
+                let unusual = m.model.find(&format!("UnusualCosts.{}", m.last_actual)).expect("the last year is behind the average");
+                m.model.set(&mut hard, &[(unusual, 0.02 * revenue)]);
                 save(dir, &format!("{t}.stress"), &m, &hard);
                 if i % 4 == 0 {
                     m.model.set(&mut hard, &[

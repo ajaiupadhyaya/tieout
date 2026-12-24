@@ -24,24 +24,20 @@ impl Work<'_> {
         let when = t.balance_date.format("%-d %b %Y").to_string();
 
         // Price.
-        self.market_value(t);
+        let (cap, ev) = self.market_value(t);
+        let claims = ev - cap;
         let seen = self.find("OtherPrice", &target).unwrap();
-        let basic = self.find("OtherShares", &target).unwrap();
-        let claims = self.find("OtherClaims", &target).unwrap();
         let premium = self.input("DealPremium", None, "Premium over today's price", Percent, "default: 30%, a round figure for a change of control", 0.30);
         let offer = self.formula("DealPrice", None, &format!("Price per {target} share"), PerShare, "", seen * (1.0 + Expr::from(premium)));
-        let mut count = vec![Expr::from(basic)];
-        if let Some(n) = t.unvested {
-            count.push(self.about(t, "Unvested", None, "Unvested awards", Shares, "from the last annual report", Some(n)).into());
-        }
-        if let Some((n, strike)) = t.options {
-            let n = self.about(t, "Options", None, "Options outstanding", Shares, "from the last annual report", Some(n));
-            let strike = self.about(t, "Strike", None, "Average strike of options", PerShare, "from the last annual report", Some(strike));
-            count.push(n * max(1.0 - strike / offer, 0.0));
-        }
-        let count = self.formula("DealShares", None, &format!("{target} shares bought"), Shares, "outstanding, unvested awards and in-the-money options, at the price offered", sum(count));
+        let count = self.shares_of(t, offer);
+        let count = self.formula("DealShares", None, &format!("{target} shares bought"), Shares, "outstanding, unvested awards and in-the-money options, at the price offered", count);
         let equity = self.formula("DealEquity", None, "Price of all shares", Money, "", offer * count);
         let whole = self.formula("DealEnterprise", None, "with its net debt", Money, "enterprise value paid", equity + claims);
+        for (key, label, over, under, v) in [("DealMultiple", "Price ÷ EBITDA", whole, "Ebitda", (|f| f.ebitda) as fn(&Figures) -> Option<f64>), ("DealPe", "Price ÷ earnings", equity, "NetIncome", |f| f.net_income)] {
+            let of = self.twelve_months(t, under, v);
+            let note = if key == "DealPe" { "of all shares, last twelve months" } else { "with net debt, last twelve months" };
+            self.formula(key, None, label, Multiple, note, if_gt(of, 0.0, over / of, f64::NAN));
+        }
 
         // What it is paid with.
         let stock = self.input("StockShare", None, "Paid in stock", Percent, "the rest in cash. default: half", 0.5);
@@ -51,7 +47,10 @@ impl Work<'_> {
         let fees = self.formula("DealFees", None, "Fees paid", Money, "", fee * equity);
         let issued = self.formula("StockPaid", None, "New stock", Money, "no answer below none or above all of the price", if_gt(0.0, stock * (Expr::Num(1.0) - stock), f64::NAN, stock * equity));
         let need = equity - issued + fees;
-        let cash = self.formula("CashPaid", None, "Own cash", Money, &format!("never more than is needed, or than {buyer} has in cash and investments"), min(min(offered, need.clone()), max(self.cells["BridgeAssets"], 0.0)));
+        // Stakes in other companies take a sale, tax and time, and their profit would go with them.
+        let ready = ["BridgeCash", "BridgeShort"].iter().filter_map(|k| self.cells.get(*k).map(|&c| Expr::from(c)));
+        let ready = self.formula("CashReady", None, "Cash it can spend", Money, &format!("{buyer}'s cash and short-term investments in the latest report, above the minimum it keeps; its long-term investments stay"), max(sum(ready) - self.cells["MinimumCash"], 0.0));
+        let cash = self.formula("CashPaid", None, "Own cash", Money, &format!("never more than is needed, or than {buyer} can spend"), min(min(offered, need.clone()), ready));
         let debt = self.formula("MergerDebt", None, "New debt", Money, "not repaid within the years shown", max(need - cash, 0.0));
         let rate = self.formula("MergerRate", None, "Interest on new debt", Percent, "", self.cells["CostOfDebt"] + Expr::from(spread));
         let new_shares = self.formula("NewShares", None, &format!("New {buyer} shares"), Shares, "issued at today's price", issued / price);
@@ -60,9 +59,16 @@ impl Work<'_> {
         let own = self.formula("BuyerShares", None, &format!("{buyer} shares before"), Shares, "outstanding, unvested awards and in-the-money options at today's price; held flat, so that buybacks do not mix with the effect of the deal", own);
         let all = self.formula("PfShares", None, "Shares after", Shares, "", own + new_shares);
         self.formula("HoldersShare", None, &format!("Owned by {buyer}'s holders"), Percent, "", own / all);
+        self.formula("TargetHolders", None, &format!("Owned by {target}'s holders"), Percent, "", new_shares / all);
+
+        // Everything the deal has to pay for, and what pays for it. The target's own debt stays where it is.
+        let taken = self.debt_of(t);
+        let taken = self.formula("DebtTaken", None, &format!("{target}'s debt, staying in place"), Money, "taken over with the company, so it is both a use and a source", taken);
+        self.formula("DealSources", None, "Total sources", Money, "", sum([issued, cash, debt, taken].map(Expr::from)));
+        self.formula("DealUses", None, "Total uses", Money, "", sum([equity, fees, taken].map(Expr::from)));
 
         // Purchase price allocation.
-        let book = self.about(t, "Book", None, "Shareholders' equity", Money, &format!("at {when}"), t.book_equity);
+        let book = self.book_of(t);
         let old_goodwill = self.about(t, "Goodwill", None, "Goodwill", Money, &if t.goodwill.is_some() { format!("at {when}") } else { "none reported".into() }, t.goodwill.or(Some(0.0)));
         let excess = self.formula("Excess", None, "Paid beyond net assets", Money, &format!("price less {target}'s book equity without its old goodwill"), equity - (book - old_goodwill));
         let share = self.input("WriteUp", None, "Share given to intangibles", Percent, "customer lists, brands and technology, beyond those already on the books; the rest is goodwill. default: 25%", 0.25);
@@ -108,24 +114,42 @@ impl Work<'_> {
             self.formula("DealReturn", here, "Return on the price paid", Percent, &format!("{target}'s operating income and the savings, after tax, over enterprise value and fees; compare with the cost of capital"), (profit + saved) * keep / (whole + fees));
         }
 
-        // Who brings what, in the first year.
+        let spread_out = years.iter().map(|p| Expr::from(self.find("IntegrationTiming", p).unwrap()));
+        self.formula("IntegrationTotal", None, "of which in the years shown", Percent, "the yearly shares of the cost of integrating added up; anything but 100% leaves some out or counts it twice", sum(spread_out));
+
+        // Who brings what, in the first year, beside who owns what.
         let first = years[0].clone();
+        let (their_cap, their_ev) = (self.find("PeerCap", &target).unwrap(), self.find("PeerEv", &target).unwrap());
+        let (our_cap, our_ev) = (self.cells["MarketCap"], self.cells["MarketEnterprise"]);
+        // A part of nothing, or of a loss, is no part.
+        let between = |x: CellId| if_gt(x * (1.0 - Expr::from(x)), 0.0, x, f64::NAN);
+        let ratio = |w: &mut Self, key: &str, name: &str, part: CellId| {
+            let part = between(part);
+            w.formula(&format!("Ratio{key}"), None, &format!("{buyer} shares for that part of {name}"), Number, &format!("for each {target} share, were the deal paid in stock alone; more than is offered means {target} brings more than it is paid for"), (1.0 / part - 1.0) * own / count);
+        };
         for (key, name, of) in [("Revenue", "revenue", (|f| f.revenue) as fn(&Figures) -> Option<f64>), ("Ebitda", "EBITDA", |f| f.ebitda), ("NetIncome", "net income", |f| f.net_income)] {
             let ours = self.find(key, &first).unwrap();
             let theirs = of_target(self, key, of, 0);
             let whole = ours + theirs;
-            self.formula(&format!("Contribution{key}"), None, &format!("{buyer}'s part of {name}"), Percent, &format!("{first}, before savings"), if_gt(whole.clone(), 0.0, ours / whole, f64::NAN));
+            let part = self.formula(&format!("Contribution{key}"), None, &format!("{buyer}'s part of {name}"), Percent, &format!("{first}, before savings"), if_gt(whole.clone(), 0.0, ours / whole, f64::NAN));
+            // Revenue and EBITDA belong to lenders first, so each side's debt comes off its part of what both are worth.
+            let part = if key == "NetIncome" { part } else {
+                let note = "its part of what the market pays for both with their debt, less its own debt, over the market value of both";
+                self.formula(&format!("Held{key}"), None, &format!("{buyer}'s part of {name}, after debt"), Percent, note, (part * (our_ev + their_ev) - (our_ev - our_cap)) / (our_cap + their_cap))
+            };
+            ratio(self, key, name, part);
         }
-        let their_cap = self.find("PeerCap", &target).unwrap();
-        let our_cap = self.cells["MarketCap"];
-        self.formula("ContributionCap", None, &format!("{buyer}'s part of market value"), Percent, "", our_cap / (our_cap + their_cap));
+        let part = self.formula("ContributionCap", None, &format!("{buyer}'s part of market value"), Percent, "", our_cap / (our_cap + their_cap));
+        ratio(self, "Cap", "market value", part);
+        self.formula("RatioOffered", None, &format!("{buyer} shares for the price offered"), Number, &format!("for each {target} share, were the deal paid in stock alone"), offer / price);
+        self.formula("HoldersInStock", None, "Owned if all is paid in stock", Percent, &format!("what {buyer}'s holders keep at this price without any cash; compare with the parts they bring"), own / (own + equity / price));
 
         // Combined balance sheet, from each company's latest.
         let bs = self.label(self.balance);
         let ours = |w: &Self, l: Line| w.opening(l, &bs).map_or(Expr::Num(0.0), Expr::from);
         let (assets, held, own_goodwill, own_equity, owed) = (ours(self, Line::TotalAssets), Expr::from(self.cells["BridgeAssets"]), ours(self, Line::Goodwill), ours(self, Line::ParentEquity), Expr::from(self.cells["Debt"]));
         let their = |w: &mut Self, key: &str, label: &str, v| w.about(t, key, None, label, Money, &format!("at {when}"), v);
-        let (a, c, d) = (their(self, "Assets", "Total assets", t.assets), their(self, "Cash", "Cash & investments", t.cash), their(self, "Debt", "Debt", t.debt));
+        let (a, c, d) = (their(self, "Assets", "Total assets", t.assets), their(self, "Cash", "Cash & investments", t.cash), self.debt_of(t));
         let mut line = |key: &str, label: &str, note: &str, e: Expr| -> CellId { self.formula(key, None, label, Money, note, e) };
         let up = [
             line("PfCash", "Cash & investments", "", held.clone() + c - cash),
@@ -143,7 +167,7 @@ impl Work<'_> {
         ];
         line("PfCheck", "Assets less claims", "zero when the balance sheet balances", total - sum(down.map(Expr::from)));
         let ours = self.find("Ebitda", "LTM");
-        let theirs = self.about(t, "Ebitda", Some("LTM"), "EBITDA", Money, "last twelve months, as filed with SEC", t.ltm.ebitda);
+        let theirs = self.twelve_months(t, "Ebitda", |f| f.ebitda);
         if let Some(ours) = ours {
             let both = ours + theirs;
             self.formula("DealLeverage", None, "Debt ÷ EBITDA after", Multiple, "last twelve months, before savings", if_gt(both.clone(), 0.0, borrowed / both, f64::NAN));

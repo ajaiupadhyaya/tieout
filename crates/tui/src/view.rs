@@ -6,7 +6,7 @@ use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
 use tieout_data::{TieKind, TieStatus};
 use tieout_engine::{CellId, Kind, Unit};
-use tieout_models::{Down, Grid, Row, Sheet, SheetId, Style as RowStyle};
+use tieout_models::{Answer, Down, Grid, Row, Sheet, SheetId, Style as RowStyle};
 
 use crate::app::{App, Cursor, Hit, Message, Mode, SHEETS, place};
 use crate::desk::{Desk, GRID_GROWTH, GRID_RATES};
@@ -108,7 +108,7 @@ pub fn draw(app: &mut App, f: &mut Frame) {
         let hits = match app.sheet {
             SheetId::Value => value(app, &mut p, body),
             SheetId::Capital => capital(app, &mut p, body),
-            SheetId::Filings | SheetId::Forecast => table(app, &mut p, body),
+            SheetId::Filings | SheetId::Forecast | SheetId::Stub => table(app, &mut p, body),
             SheetId::Peers => deals::peers(app, &mut p, body),
             SheetId::Buyout => deals::buyout(app, &mut p, body),
             SheetId::Merger => deals::merger(app, &mut p, body),
@@ -200,7 +200,7 @@ fn footer(app: &mut App, p: &mut Pen, r: Rect) {
     // Least needed first: these are dropped until the rest fit.
     let mut keys = match app.sheet {
         SheetId::Filings => vec!["↑↓←→ move", "i notes", "⏎ trace", "/ go", "? help"],
-        SheetId::Forecast => vec!["u undo", "c case", "f fill", "- + nudge", "e type", "⏎ trace", "/ go", "? help"],
+        SheetId::Forecast | SheetId::Stub => vec!["u undo", "c case", "f fill", "- + nudge", "e type", "⏎ trace", "/ go", "? help"],
         SheetId::Peers => vec!["←→ move", "/ go", "⏎ trace", "d drop", "a add", "? help"],
         SheetId::Merger => vec!["- + nudge", "g tables", "/ go", "⏎ trace", "e type", "a target", "? help"],
         SheetId::Buyout => vec!["c case", "- + nudge", "g tables", "/ go", "⏎ trace", "e type", "? help"],
@@ -376,14 +376,35 @@ fn value(app: &mut App, p: &mut Pen, r: Rect) -> Vec<(Rect, Hit)> {
 
     if y + 2 < r.bottom() && v.is_finite() {
         p.heading(r.x + 1, y, left - 2, "Today's price asks for");
-        let say = |x: Option<f64>, what: &str| match x {
-            Some(x) if x.abs() < 0.0005 => format!("no change in {what}"),
-            Some(x) => format!("{} points of {what}, every year", format::change(Unit::Percent, x).replace('%', "")),
-            None => format!("no {what} in a sensible range gets there"),
+        let points = |x: f64| format::change(Unit::Percent, x).replace('%', "");
+        let say = |x: Answer, what: &str| match x {
+            Answer::At(x) if x.abs() < 0.0005 => format!("no change in {what}"),
+            Answer::At(x) => format!("{} points of {what}, every year", points(x)),
+            Answer::Outside(x) => format!("{} points of {what}: no business can", points(x)),
+            Answer::None => format!("no {what} in a sensible range gets there"),
         };
         p.put(r.x + 1, y + 1, left - 2, &say(implied.growth, "growth"), t.text());
         p.put(r.x + 1, y + 2, left - 2, &format!("or {}", say(implied.margin, "margin")), t.text());
         y += 3 + gap;
+    }
+    let asked = m.questions(d.state());
+    if !asked.is_empty() && y + 1 < r.bottom() {
+        p.heading(r.x + 1, y, left - 2, "Worth a look");
+        for (check, found) in asked.iter().take(3) {
+            y += 1;
+            let words = m.said(check, found);
+            let words = if words == "no" { check.label.clone() } else { format!("{}: {words}", check.label) };
+            for line in words::fold(&words, left as usize - 3).iter().take(2) {
+                p.put(r.x + 1, y, left - 2, line, t.accent());
+                y += 1;
+            }
+            y -= 1;
+        }
+        if asked.len() > 3 {
+            y += 1;
+            p.put(r.x + 1, y, left - 2, &format!("and {} more, listed in the workbook", asked.len() - 3), t.quiet());
+        }
+        y += 1 + gap;
     }
     if y + 1 < r.bottom() {
         p.heading(r.x + 1, y, left - 2, "Cases");
@@ -694,7 +715,12 @@ pub(crate) fn body(app: &App, p: &mut Pen, r: Rect, rows: &[Row], range: std::op
         let (row, y) = (&rows[i], r.y + n as u16);
         if row.style == RowStyle::Heading {
             p.heading(r.x + 1, y, label - 2, &row.label);
-            if row.label.chars().count() + 14 < label as usize && (n == 0 || i == 0 || row.label == "Income statement") {
+            for &(j, x, w) in cols {
+                if let Some(name) = row.names.get(j) {
+                    p.right(x, y, w, &format!("{} ", name.0), t.quiet());
+                }
+            }
+            if row.names.is_empty() && row.label.chars().count() + 14 < label as usize && (n == 0 || i == 0 || row.label == "Income statement") {
                 p.put(r.x + label - 13, y, 12, "US$ millions", t.quiet());
             }
             continue;
@@ -719,6 +745,10 @@ pub(crate) fn body(app: &App, p: &mut Pen, r: Rect, rows: &[Row], range: std::op
             }
             hits.push((Rect { x, y, width: w, height: 1 }, Hit::Cell(i, j)));
             let here = on && (j == cur.col || single);
+            // This part of the screen has fewer columns than the widest.
+            if j >= row.cells.len() && !single && !here {
+                continue;
+            }
             let Some(c) = (if single { row.cells[0] } else { row.cells.get(j).copied().flatten() }) else {
                 p.right(x, y, w, if here { " · " } else { "· " }, if here { t.cursor() } else if on { t.raised(t.rule()) } else { t.rule() });
                 continue;
@@ -1031,17 +1061,16 @@ fn grids(app: &App, p: &mut Pen, area: Rect, all: &[(Grid, Vec<Vec<f64>>)], at: 
         for (j, by) in (0..).zip(g.over.steps) {
             p.right(x + LEFT + j * cell, y + 2, cell, &level(g.over.lever, by), t.quiet());
         }
-        let last = figures.len() - 1;
         for (i, line) in figures.iter().enumerate() {
             let y = y + 3 + i as u16;
-            let (name, middle) = match &g.down {
-                Down::Lever(a) => (level(a.lever, a.steps[i]), i == 2),
-                Down::Years(years) => (years[i].0.clone(), i == last),
+            let name = match &g.down {
+                Down::Lever(a) => level(a.lever, a.steps[i]),
+                Down::Years(rows) | Down::Lines(rows) => rows[i].0.clone(),
             };
             p.right(x, y, LEFT - 1, &name, t.quiet());
             for (j, x_) in (0..).zip(line) {
-                let style = if middle && j == 2 { t.accent().add_modifier(Modifier::BOLD) } else { t.text() };
-                p.right(x + LEFT + j * cell, y, cell, &short(m.cell(g.result).unit, *x_), style);
+                let style = if g.stands(i, j as usize) { t.accent().add_modifier(Modifier::BOLD) } else { t.text() };
+                p.right(x + LEFT + j * cell, y, cell, &short(m.cell(g.shows(i)).unit, *x_), style);
             }
         }
     }

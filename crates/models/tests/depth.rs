@@ -78,10 +78,10 @@ fn draws_have_the_spread_persistence_and_correlation_asked_for() {
     let near = |a: f64, b: f64, tol: f64, what: &str| assert!((a - b).abs() < tol, "{what}: {a} against {b}");
     near(mean(0), 0.0, 1e-3, "growth is centred");
     near(sd(1), 0.04, 5e-4, "growth");
-    near(sd(0), 0.04 * 0.25, 2e-4, "growth in the quarter still open");
+    near(sd(0), 0.04, 5e-4, "growth in the quarter still open");
     near(link(0, 1), 0.0, 0.02, "growth in one year says nothing of the next");
     // The margin's spread is the long-run one, so the first year's is narrower.
-    near(sd(2), 0.02 * 0.8 * 0.25, 1e-4, "margin, first year");
+    near(sd(2), 0.02 * 0.8, 4e-4, "margin, first year");
     near(sd(4), 0.02 * (1.0 - 0.6f64.powi(10)).sqrt(), 3e-4, "margin, fifth year");
     near(link(2, 3), 0.8 * 0.6 / (0.64f64 + 0.36 * 0.64).sqrt(), 0.02, "margin persists");
     near(link(0, 2), 0.5, 0.02, "growth and margin move together");
@@ -127,19 +127,18 @@ fn the_drivers_shares_make_up_the_whole_spread() {
 
 #[test]
 fn months_already_filed_are_not_shocked() {
+    // A shock of ten points is ten points of the quarter left, or of the whole year where nothing is reported.
+    let moved = |m: &CompanyModel| {
+        let p = &m.forecast_labels[0];
+        let s = with(m, &[(&format!("GrowthShock.{p}"), 0.10)]);
+        v(m, &s, &format!("Revenue.{p}")) - at(m, &format!("Revenue.{p}"))
+    };
     let m = build("KO", 60.0);
-    assert_eq!(at(&m, "RiskLeft"), 0.25, "nine months of FY26 are filed");
-    let whole = with(&m, &[("RiskLeft", 1.0)]);
-    for t in 0..50 {
-        for ((c, a), (_, b)) in m.scenario(&m.start, 1, t).into_iter().zip(m.scenario(&whole, 1, t)) {
-            let first = m.model.cell(c).key.ends_with("Shock.FY26E");
-            assert!((a - if first { 0.25 * b } else { b }).abs() < 1e-15, "{}", m.model.cell(c).key);
-        }
-    }
-    // A company that has filed nothing since its annual report has the whole year ahead.
+    assert!(close(moved(&m), 0.10 * at(&m, "Revenue.Q4 FY25"), 1e-9));
     let c = company("KO").as_of("2026-03-01".parse().unwrap());
     let s = tieout_data::Statements::from_company(&c, 10).unwrap();
-    assert_eq!(at(&CompanyModel::build(&c, &s, &market(60.0), &Default::default()).unwrap(), "RiskLeft"), 1.0);
+    let m = CompanyModel::build(&c, &s, &market(60.0), &Default::default()).unwrap();
+    assert!(m.rest.is_none() && close(moved(&m), 0.10 * at(&m, "Revenue.FY25"), 1e-9));
 }
 
 #[test]
@@ -173,13 +172,28 @@ fn trials_without_a_value_are_counted_not_hidden() {
 }
 
 #[test]
+fn a_missing_year_does_not_pair_growth_with_another_years_margin() {
+    // Margins move with growth in every year that gives both. The third year gives no profit.
+    let growth = [0.10, -0.10, 0.30, 0.10, -0.10, 0.10, -0.10, 0.10];
+    let margin = [0.06, 0.04, f64::NAN, 0.06, 0.04, 0.06, 0.04, 0.06];
+    let years: Vec<_> = growth.iter().zip(&margin).map(|(&g, &m)| (Some(g), Some(m).filter(|m| !m.is_nan()))).collect();
+    let r = spread_of(&years).unwrap();
+    assert!(r.link > 0.89, "{}", r.link);
+    // A year without growth, such as the first, says nothing about the link either.
+    let mut later = years.clone();
+    later[0].0 = None;
+    assert!(spread_of(&later).unwrap().link > 0.89);
+}
+
+#[test]
 fn spreads_come_from_the_companys_own_history() {
     // Worked by hand: deviations -1, 1, -1, 1 from a mean of 5.
-    let r = spread_of(&[0.10, 0.20, 0.10, 0.20, 0.10], &[0.04, 0.06, 0.04, 0.06, 0.04]).unwrap();
+    let years = |growth: &[f64], margin: &[f64]| -> Vec<(Option<f64>, Option<f64>)> { growth.iter().zip(margin).map(|(&g, &m)| (Some(g), Some(m))).collect() };
+    let r = spread_of(&years(&[0.10, 0.20, 0.10, 0.20, 0.10], &[0.04, 0.06, 0.04, 0.06, 0.04])).unwrap();
     assert!((r.margin - 0.010954451150103323).abs() < 1e-15 && r.keep == 0.0);
     assert!((r.growth - 0.05477225575051661).abs() < 1e-15);
     assert!(r.link > 0.89, "growth and margin rise together: {}", r.link);
-    assert!(spread_of(&[0.1, 0.2], &[0.1, 0.2]).is_none(), "two years say nothing");
+    assert!(spread_of(&years(&[0.1, 0.2], &[0.1, 0.2])).is_none(), "two years say nothing");
     for t in INDUSTRIAL {
         let m = build(t, 60.0);
         let (g, k, l) = (at(&m, "RiskGrowth"), at(&m, "RiskKeep"), at(&m, "RiskLink"));
@@ -236,7 +250,9 @@ fn a_downside_of_nothing_is_the_plan() {
         }
         // The default hurts, most in the first year not yet half reported, and is over after three.
         assert_eq!(begins == 0, m.model.find(&format!("StressLeft.{}", m.forecast_labels[0])).is_some(), "{t}");
-        let gap = |i: usize| 1.0 - at(&m, &format!("StressRevenue.{}", m.forecast_labels[i])) / at(&m, &format!("Revenue.{}", m.forecast_labels[i]));
+        // Of a year that has begun, only what is not reported yet can fall.
+        let open = |i: usize| m.rest.as_ref().filter(|_| i == 0).map_or(1.0, |r| at(&m, &format!("Revenue.{}", r.left)) / at(&m, &format!("Revenue.{}", r.year)));
+        let gap = |i: usize| (1.0 - at(&m, &format!("StressRevenue.{}", m.forecast_labels[i])) / at(&m, &format!("Revenue.{}", m.forecast_labels[i]))) / open(i);
         let b = begins;
         assert!(gap(b) >= 0.1 - 1e-12 && gap(b) <= 0.3 + 1e-12 && close(gap(b + 1), gap(b) * 2.0 / 3.0, 1e-9) && gap(b + 3).abs() < 1e-12, "{t}");
         let worst = at(&m, "WorstCoverage");
@@ -453,6 +469,10 @@ fn the_hindcast_tests_the_forecast_the_app_would_have_made() {
     // Fast growers get ten forecast years, which fade more slowly than five.
     let c = common::company("GOOGL");
     let h = Hindcast::new(&c).unwrap();
+    // A band can hold every result by being wide, so its width is told too.
+    for x in &h.horizons {
+        assert!(x.revenue.width > 0.0 && x.margin.width > 0.0 && x.margin.width < 2.0, "{x:?}");
+    }
     let v = h.vintages.iter().find(|v| v.points.len() == 5).unwrap();
     let then = c.as_of(v.filed);
     let s = tieout_data::Statements::from_company(&then, 10).unwrap();

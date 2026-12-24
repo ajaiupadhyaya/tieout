@@ -138,3 +138,52 @@ fn unreadable_reply_is_never_kept() {
     let got = s.read("Test source", &url, std::time::Duration::ZERO, number).unwrap();
     assert!(got.value == 42 && got.stale);
 }
+
+/// Peers load side by side, and all of them want the same list of tickers.
+#[test]
+fn the_same_page_is_fetched_once_for_all_who_ask_together() {
+    let (url, hits) = serve("200 OK", "hello");
+    let dir = temp("together");
+    let day = std::time::Duration::from_secs(86400);
+    std::thread::scope(|s| {
+        for _ in 0..12 {
+            s.spawn(|| assert_eq!(Store::new(&dir, false, None).get("Test source", &url, day).unwrap().bytes, b"hello"));
+        }
+    });
+    assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
+/// A copy and what is written beside it always belong together, however many write at once.
+#[test]
+fn writers_never_leave_half_a_copy() {
+    let dir = temp("writers");
+    let url = "https://example.org/a";
+    let body = |i: usize| format!("{i}:").repeat(20_000).into_bytes();
+    let whole = |b: &[u8]| {
+        let s = std::str::from_utf8(b).map_err(|e| e.to_string())?;
+        let first = s.split(':').next().unwrap_or("");
+        (b == body(first.parse().map_err(|_| "no number".to_string())?)).then_some(()).ok_or("mixed".to_string())
+    };
+    let s = Store::new(&dir, true, None);
+    s.put("Test source", url, &body(0)).unwrap();
+    std::thread::scope(|t| {
+        for w in 0..8 {
+            let dir = &dir;
+            t.spawn(move || {
+                let s = Store::new(dir, true, None);
+                for i in 0..40 {
+                    s.put("Test source", url, &body(w * 100 + i)).unwrap();
+                }
+            });
+        }
+        for _ in 0..4 {
+            t.spawn(|| (0..200).for_each(|_| s.read("Test source", url, std::time::Duration::from_secs(60), whole).map(|_| ()).unwrap()));
+        }
+    });
+    let left: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|f| f.unwrap().file_name().into_string().unwrap()).collect();
+    assert_eq!(left.len(), 2, "{left:?}");
+    // Half a copy, as when the power goes between two files, is not believed.
+    let data = left.iter().find(|n| n.ends_with(".data")).unwrap();
+    std::fs::write(dir.join(data), "5:5:").unwrap();
+    assert!(s.get("Test source", url, std::time::Duration::from_secs(60)).is_err());
+}

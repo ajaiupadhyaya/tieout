@@ -13,7 +13,7 @@ use load::Library;
 use serde_json::{Value, json};
 use tieout_data::{How, Line, TieStatus};
 use tieout_engine::{Kind, Unit};
-use tieout_models::{CompanyModel, Options, SheetId, Style};
+use tieout_models::{Answer, Area, CompanyModel, Options, Outcome, SheetId, Style};
 use tieout_tui::{App, Failure, Opened, Settings, Source, Subject, Theme, format};
 
 const HELP: &str = "\
@@ -240,8 +240,9 @@ fn dcf(o: &Opened, as_json: bool) -> Result<(), String> {
             "company": m.name, "ticker": m.ticker, "data": o.origin, "price_date": m.price_date,
             "value_per_share": number(get(k.value)), "price": number(get(k.price)), "value_over_price": number(get(k.upside)),
             "value_per_share_exit_multiple": number(get(k.exit_value)), "cost_of_capital": number(get(k.wacc)), "enterprise_value": number(get(k.enterprise)),
-            "price_implies": { "extra_growth_every_year": implied.growth, "extra_margin_every_year": implied.margin },
-            "missing": missing, "notes": m.warnings,
+            "price_implies": { "extra_growth_every_year": implied.growth.possible(), "extra_margin_every_year": implied.margin.possible(),
+                "outside_operating_bounds": matches!(implied.growth, Answer::Outside(_)) || matches!(implied.margin, Answer::Outside(_)) },
+            "missing": missing, "checks": checks(m), "notes": m.warnings,
             "assumptions": cells(|k| k == Kind::Input), "calculated": cells(|k| k == Kind::Formula),
         });
         return say(&(serde_json::to_string_pretty(&v).unwrap() + "\n"));
@@ -256,6 +257,7 @@ fn dcf(o: &Opened, as_json: bool) -> Result<(), String> {
             }
         }
     }
+    out += &questions(m);
     if !missing.is_empty() {
         out += &format!("\nNo source gave: {}. Open the app to type it in.\n", missing.join(", "));
     }
@@ -263,6 +265,34 @@ fn dcf(o: &Opened, as_json: bool) -> Result<(), String> {
         out += &format!("\nNote: {w}\n");
     }
     say(&out)
+}
+
+/// Whether the model adds up, what the filings prove and whether it could happen, for programs.
+fn checks(m: &CompanyModel) -> Vec<Value> {
+    let all = m.checks();
+    all.iter()
+        .map(|c| {
+            let f = m.look_at(&m.start, c);
+            let area = match c.area {
+                Area::Arithmetic => "arithmetic",
+                Area::Filings => "filings",
+                Area::Plausible => "plausible",
+            };
+            let result = match f.outcome {
+                Outcome::Pass => "pass",
+                Outcome::Look => "look",
+                Outcome::Untested => "untested",
+            };
+            json!({ "area": area, "check": c.label, "result": result, "first": f.first, "worst": number(f.worst), "words": f.words })
+        })
+        .collect()
+}
+
+/// What deserves a look, for a reader.
+fn questions(m: &CompanyModel) -> String {
+    let all = m.questions(&m.start);
+    let lines = all.iter().map(|(c, f)| format!("  {}: {}\n", c.label, m.said(c, f)));
+    if all.is_empty() { String::new() } else { format!("\nWORTH A LOOK\n{}", lines.collect::<String>()) }
 }
 
 /// The peers the app would start with.
@@ -329,7 +359,7 @@ fn deal(library: &Library, o: Opened, id: SheetId, others: &[&str], as_json: boo
         let mut v = json!({
             "company": m.name, "ticker": m.ticker, "data": o.origin, "price_date": m.price_date,
             "target": options.target.as_ref().map(|t| &t.ticker), "peers": options.peers.iter().map(|p| &p.ticker).collect::<Vec<_>>(),
-            "columns": sheet.columns, "rows": rows, "not_read": failed, "notes": m.warnings,
+            "columns": sheet.columns, "rows": rows, "checks": checks(&m), "not_read": failed, "notes": m.warnings,
         });
         if id == SheetId::Credit {
             v["rating"] = json!(m.rating(m.model.find("InterestCoverage").map_or(f64::NAN, get)));
@@ -354,7 +384,12 @@ fn deal(library: &Library, o: Opened, id: SheetId, others: &[&str], as_json: boo
         let mut titled = false;
         for (i, r) in sheet.rows.iter().enumerate() {
             if r.style == Style::Heading {
-                out += &format!("\n{}\n", r.label.to_uppercase());
+                if r.names.is_empty() {
+                    out += &format!("\n{}\n", r.label.to_uppercase());
+                } else {
+                    let names: String = r.names.iter().map(|n| format!("{:>11}", n.0)).collect();
+                    out += &format!("\n{:42}{names}\n", r.label.to_uppercase());
+                }
                 continue;
             }
             if i >= sheet.terms && r.cells.len() > 1 && !titled {
@@ -391,6 +426,7 @@ fn deal(library: &Library, o: Opened, id: SheetId, others: &[&str], as_json: boo
     if let Some(c) = &choices {
         out += &depth::choices_text(c);
     }
+    out += &questions(&m);
     for w in failed.iter().chain(&m.warnings) {
         out += &format!("\nNote: {w}\n");
     }

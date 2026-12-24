@@ -17,7 +17,7 @@ from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 
 import openpyxl
-from openpyxl.utils import column_index_from_string, get_column_letter
+from openpyxl.utils import column_index_from_string, get_column_letter, range_boundaries
 from openpyxl.worksheet.formula import DataTableFormula
 
 LONGEST = 150
@@ -32,6 +32,8 @@ CELL = r"(?:([A-Za-z]+)!)?(\$?)([A-Z]{1,3})(\$?)(\d+)"
 YEAR = re.compile(r"FY\d\dE?")
 # Tabs with a history of their own, older than the forecast tabs show.
 OWN_YEARS = {"Filings"}
+# A tab that shows parts of a year side by side, which no row of years can.
+PARTS = {"Stub"}
 
 
 def bare(formula):
@@ -115,16 +117,24 @@ def out_of_step(cells, years):
     """Cells whose formula is not that of their neighbours, though nothing says so.
 
     Under a year, the formula has to be the one to the left. In any other table it has to
-    be that of some neighbour: the company above or below, or the figure beside it. A row
+    be that of some neighbour: the company above or below, or the figure beside it. What is
+    left open for someone to type, a missing figure on an input's colour, is passed over. A row
     with one formula belongs to a list of single figures, which have nothing in common."""
     in_row = Counter(row for row, _ in cells)
+    open_ones = {at for at, (cell, *_) in cells.items() if is_input(cell) and cell.value == "=NA()"}
+
+    def beyond(row, col, by):
+        row += by
+        while (row, col) in open_ones:
+            row += by
+        return row, col
     for (row, col), (cell, same, link) in cells.items():
-        if marked(cell) or in_row[row] == 1 or turned(cells, row, col):
+        if marked(cell) or in_row[row] == 1 or (row, col) in open_ones or turned(cells, row, col):
             continue
         if years.get((row, col)):
             near = [cells[k][1] for k in [(row, col - 1)] if k in cells]
         else:
-            near = [] if link else [cells[k][1] for k in [(row, col - 1), (row, col + 1), (row - 1, col), (row + 1, col)] if k in cells]
+            near = [] if link else [cells[k][1] for k in [(row, col - 1), (row, col + 1), beyond(row, col, -1), beyond(row, col, 1)] if k in cells]
         if near and same not in near:
             yield cell
 
@@ -177,14 +187,17 @@ def audit(path):
         out += [("hidden", f"{tab.title}!{c}", "column") for c, d in tab.column_dimensions.items() if d.hidden]
         cells, years, over, timed = {}, {}, {}, {}
         varied = {c for row in tab.iter_rows() for v in row if isinstance(v.value, DataTableFormula) for line in tab[v.value.ref] for c in line}
+        # The figures a table with one lever follows stand beside it, each a link to its own place.
+        followed = {(r, left - 1) for row in tab.iter_rows() for v in row if isinstance(v.value, DataTableFormula) and not v.value.r2
+                    for left, top, _, bottom in [range_boundaries(v.value.ref)] for r in range(top, bottom + 1)}
         for row in tab.iter_rows():
             heads = {c.column: c.value for c in row[1:] if isinstance(c.value, str) and c.font.bold and c.data_type == "s"}
             over = heads or over
             for cell in row:
                 v, at = cell.value, f"{tab.title}!{cell.coordinate}"
-                if isinstance(v, str) and YEAR.fullmatch(v) and tab.title not in OWN_YEARS and cell.font.bold:
+                if isinstance(v, str) and YEAR.fullmatch(v) and tab.title not in OWN_YEARS | PARTS and cell.font.bold:
                     places.setdefault(v, {}).setdefault(cell.column, at)
-                in_time = any(YEAR.fullmatch(h) for h in over.values())
+                in_time = tab.title not in PARTS and any(YEAR.fullmatch(h) for h in over.values())
                 if is_number(cell) and cell not in varied and cell.font.color.rgb not in (TYPED, COPIED):
                     out.append(("typed over", at, f"{v} looks like a formula"))
                 if in_time and cell.column > 1 and (is_number(cell) or cell.data_type == "f"):
@@ -203,7 +216,7 @@ def audit(path):
                 for x in re.findall(r"(?<![A-Z$\d.])\d+(?:\.\d+)?(?:E[+-]?\d+)?", numbers):
                     if float(x) not in PLAIN:
                         out.append(("constant", at, f"{x} in {v[:90]}"))
-                cells[cell.row, cell.column] = (cell, relative(v, cell.row, cell.column), is_link(v))
+                cells[cell.row, cell.column] = (cell, relative(v, cell.row, cell.column), is_link(v) or (cell.row, cell.column) in followed and re.fullmatch("=" + CELL, v))
                 years[cell.row, cell.column] = in_time
         out += [("row", f"{tab.title}!{c.coordinate}", c.value[:120]) for c in out_of_step(cells, years)]
         if tab.title not in OWN_YEARS:
