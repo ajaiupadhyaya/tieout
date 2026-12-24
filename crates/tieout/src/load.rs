@@ -8,10 +8,12 @@ use std::time::Duration;
 use serde::Deserialize;
 use tieout_data::market::{Beta, Curve, IndustryBeta, MarketInputs, Observed, Quote, Split, SpreadTable};
 use tieout_data::{Company, Facts, Statements, Store, StoreError};
-use tieout_models::{Book, CompanyModel, ModelError, Options};
+use tieout_models::{Book, CompanyModel, ModelError, Options, Party};
 use tieout_tui::{Failure, Opened, Source, Subject};
 
-/// Companies that open without any lookup. The first six also ship with their data.
+use crate::index;
+
+/// Companies to start with. The first six also ship with their data.
 const KNOWN: [(&str, u64, &str); 18] = [
     ("KO", 21344, "Coca-Cola"),
     ("AAPL", 320193, "Apple"),
@@ -41,6 +43,8 @@ macro_rules! saved {
 type Saved = (&'static str, &'static [u8], &'static [u8]);
 static SAVED: &[Saved] = saved!["KO", "AAPL", "MSFT", "HD", "NUE", "DAL"];
 static SAVED_MARKET: &str = include_str!("../snapshots/market.json");
+/// The peers of those six, in brief, for use without a connection.
+static SAVED_PARTIES: &str = include_str!("../snapshots/parties.json");
 
 #[derive(Deserialize)]
 struct SavedMarket {
@@ -48,12 +52,15 @@ struct SavedMarket {
     treasury: Vec<(f64, f64)>,
     equity_premium: f64,
     equity_premium_date: chrono::NaiveDate,
+    /// The ratings that buyout debt is priced from.
+    debt_spreads: Vec<(String, f64)>,
     companies: std::collections::HashMap<String, SavedCompany>,
     splits: std::collections::HashMap<String, Vec<(chrono::NaiveDate, f64)>>,
 }
 #[derive(Deserialize)]
 struct SavedCompany {
     price: f64,
+    year: (f64, f64),
     industry: String,
     firms: f64,
     unlevered_beta: f64,
@@ -72,11 +79,14 @@ fn saved_market(ticker: &str) -> Option<MarketInputs> {
         Some(Observed { value, source: format!("{source}, saved with the app"), as_of: Some(as_of), stale: false })
     }
     let date = m.date;
+    // Only the company's own rating can be looked up by coverage; the others by name.
+    let mut spreads = vec![(f64::MIN, c.rating, c.spread)];
+    spreads.extend(m.debt_spreads.into_iter().map(|(name, x)| (f64::INFINITY, name, x)));
     Some(MarketInputs {
-        quote: kept(Quote { price: c.price, date, currency: "USD".into(), history: vec![] }, "Yahoo Finance", date),
+        quote: kept(Quote { price: c.price, date, currency: "USD".into(), history: vec![], range: Some(c.year) }, "Yahoo Finance", date),
         curve: kept(Curve { date, points: m.treasury }, "US Treasury daily par yields", date),
         equity_premium: kept(m.equity_premium, "Damodaran implied equity premium", m.equity_premium_date),
-        spreads: kept(SpreadTable { updated: None, rows: vec![(f64::MIN, c.rating, c.spread)] }, "Damodaran ratings and spreads", date),
+        spreads: kept(SpreadTable { updated: None, rows: spreads }, "Damodaran ratings and spreads", date),
         industry: kept(IndustryBeta { name: c.industry, firms: c.firms, unlevered_beta: c.unlevered_beta }, "Damodaran industry averages", date),
         beta: kept(
             Beta { raw: c.beta, adjusted: c.beta * 2.0 / 3.0 + 1.0 / 3.0, error: c.beta_error, r2: f64::NAN, weeks: c.weeks },
@@ -163,6 +173,9 @@ impl Library {
         if let Some(k) = KNOWN.iter().find(|k| k.0 == q) {
             return Ok((k.1, Some(q)));
         }
+        if let Some(f) = index::find(&q) {
+            return Ok((f.cik, Some(q)));
+        }
         let digits = q.strip_prefix("CIK").unwrap_or(&q).trim();
         if !digits.is_empty() && digits.len() <= 10 && digits.chars().all(|c| c.is_ascii_digit()) {
             return Ok((digits.parse().unwrap(), None));
@@ -175,6 +188,58 @@ impl Library {
             Err(_) if !self.has_contact() && !self.offline => Err(Failure::NeedsContact),
             Err(e) => Err(Failure::Other(e.to_string())),
         }
+    }
+
+    fn brief(&self, ticker: &str) -> Result<Party, Failure> {
+        let why = match self.load(ticker) {
+            Ok(o) => match o.subject {
+                Subject::Valued(m) => {
+                    let mut p = Party::from_model(&m);
+                    p.saved = o.origin.contains("saved with the app");
+                    // A comparison needs a price. A saved copy has one.
+                    if p.price.is_some() {
+                        return Ok(p);
+                    }
+                    Failure::Other(format!("{ticker} has no market price"))
+                }
+                Subject::Filings(_, why) => return Err(Failure::Other(format!("{ticker}: {why}"))),
+            },
+            Err(e) => e,
+        };
+        let saved: Vec<Party> = serde_json::from_str(SAVED_PARTIES).expect("the saved peers are valid");
+        saved.into_iter().find(|p| p.ticker == ticker).map(|p| Party { saved: true, ..p }).ok_or(why)
+    }
+
+    /// Reads several companies in brief, a few at a time, in the order given, and says in
+    /// words which could not be read.
+    pub fn parties(&self, tickers: &[String]) -> (Vec<Party>, Vec<String>) {
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let mut all: Vec<(usize, Result<Party, String>)> = std::thread::scope(|s| {
+            let jobs: Vec<_> = (0..tickers.len().min(3))
+                .map(|_| {
+                    s.spawn(|| {
+                        let mut mine = vec![];
+                        while let Some((i, t)) = Some(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)).and_then(|i| Some((i, tickers.get(i)?))) {
+                            mine.push((i, self.party(t).map_err(|e| match e {
+                                Failure::Other(e) => e,
+                                Failure::NeedsContact => format!("{t} is not in the list that ships with the app, and looking it up needs a contact: see tieout --help"),
+                            })));
+                        }
+                        mine
+                    })
+                })
+                .collect();
+            jobs.into_iter().flat_map(|j| j.join().expect("reading a company does not panic")).collect()
+        });
+        all.sort_by_key(|x| x.0);
+        let (mut found, mut failed) = (vec![], vec![]);
+        for (_, r) in all {
+            match r {
+                Ok(p) => found.push(p),
+                Err(e) => failed.push(e),
+            }
+        }
+        (found, failed)
     }
 
     pub fn load(&self, query: &str) -> Result<Opened, Failure> {
@@ -225,7 +290,7 @@ impl Library {
             let splits = company.tickers.first().and_then(|t| tieout_data::market::splits(&store, t).ok());
             let restated = statements.clone().restated(splits.as_ref().map_or(&[], |x| &x.value));
             let book = Book::filings(&company, &restated).map_err(refuse)?;
-            return Ok(Opened { subject: Subject::Filings(book, why.to_string()), company, statements, origin });
+            return Ok(Opened { subject: Subject::Filings(book, why.to_string()), company, statements, market: MarketInputs::default(), origin });
         }
         let mut market = match company.tickers.first() {
             // Offline with nothing cached, the saved figures stand alone and need no list of failures.
@@ -243,7 +308,7 @@ impl Library {
             Ok(m) => Subject::Valued(m),
             Err(e) => Subject::Filings(Book::filings(&company, &statements.clone().restated(market.splits.as_ref().map_or(&[], |x| &x.value))).map_err(refuse)?, e.to_string()),
         };
-        Ok(Opened { subject, company, statements, origin })
+        Ok(Opened { subject, company, statements, market, origin })
     }
 }
 
@@ -252,12 +317,29 @@ impl Source for Library {
         self.load(query)
     }
 
+    fn suggest(&self, company: &Company, revenue: f64) -> Vec<String> {
+        // Peers are measured by the list's own year where possible, so that they stay the
+        // same from one quarter to the next.
+        let listed = index::firms().iter().find(|f| f.cik == company.cik).map(|f| f.revenue);
+        index::peers(company.cik, company.sic, listed.unwrap_or(revenue / 1e6))
+    }
+
+    fn party(&self, ticker: &str) -> Result<Party, Failure> {
+        // Several are read at once, so every failure names its company.
+        self.brief(ticker).map_err(|e| match e {
+            Failure::Other(e) if !e.contains(ticker) => Failure::Other(format!("{ticker}: {e}")),
+            e => e,
+        })
+    }
+
     fn known(&self) -> Vec<(String, String)> {
         let mut v: Vec<(String, String)> = KNOWN.iter().map(|k| (k.0.to_string(), k.2.to_string())).collect();
+        v.extend(index::firms().iter().filter(|f| !KNOWN.iter().any(|k| k.0 == f.ticker)).map(|f| (f.ticker.to_string(), f.name.to_string())));
+        let have: std::collections::HashSet<String> = v.iter().map(|x| x.0.clone()).collect();
         // The full list, if it has been fetched before.
         let cache = Store::new(self.home.join("cache"), true, None);
         for (t, _, name) in self.tickers(&cache).unwrap_or_default() {
-            if !KNOWN.iter().any(|k| k.0 == t) {
+            if !have.contains(&t) {
                 v.push((t, name));
             }
         }
@@ -319,6 +401,25 @@ mod tests {
             }
         }
         assert!(!l.home().exists(), "opening saved companies writes nothing");
+    }
+
+    #[test]
+    fn saved_companies_have_saved_peers() {
+        let l = library("peers", true);
+        for (t, ..) in SAVED {
+            let o = l.load(t).unwrap_or_else(|_| panic!("{t} did not open"));
+            let m = o.subject.valued().unwrap();
+            let revenue = m.model.get(&m.start, m.model.find("Revenue.LTM").unwrap());
+            let found: Vec<Party> = l.suggest(&o.company, revenue).iter().filter_map(|p| l.party(p).ok()).collect();
+            assert!(found.len() == 6, "{t} has {:?}", found.iter().map(|p| &p.ticker).collect::<Vec<_>>());
+            assert!(found.iter().all(|p| p.saved && p.price.is_some()));
+            assert!(found.iter().filter(|p| p.claims.is_some()).count() >= 3, "{t}");
+            let spread = m.model.get(&m.start, m.model.find("TermSpread").unwrap());
+            assert!(spread > 0.01 && spread < 0.1, "{t} {spread}");
+        }
+        let e = l.party("ZZZZ");
+        assert!(matches!(e, Err(Failure::Other(e)) if e.contains("offline")));
+        assert!(matches!(l.party("JPM"), Err(Failure::Other(_))));
     }
 
     #[test]

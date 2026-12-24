@@ -203,3 +203,26 @@ fn duplicate_keys_and_missing_definitions_are_rejected() {
     b.forward(Meta::new("x", "x", Unit::Number));
     assert!(matches!(b.build(), Err(BuildError::Undefined(k)) if k == "x"));
 }
+
+/// Statistics over figures of which some may be missing.
+#[test]
+fn quantiles_skip_errors_and_match_the_spreadsheet_definition() {
+    let mut b = Builder::new();
+    let xs: Vec<CellId> = [4.0, f64::NAN, 1.0, 3.0, 2.0].iter().enumerate().map(|(i, &x)| b.input(Meta::new(format!("x{i}"), "", Unit::Number), x)).collect();
+    let q: Vec<CellId> = [0.0, 0.25, 0.5, 1.0].iter().map(|&q| b.formula(Meta::new(format!("q{q}"), "", Unit::Number), quantile(q, xs.clone()))).collect();
+    let alt = b.formula(Meta::new("alt", "", Unit::Number), if_err(xs[1], 7.0) + if_err(xs[0], 7.0));
+    let m = b.build().unwrap();
+    let mut s = m.state();
+    let get = |s: &State| q.iter().map(|&c| m.get(s, c)).collect::<Vec<_>>();
+    assert_eq!(get(&s), [1.0, 1.75, 2.5, 4.0]);
+    assert_eq!(m.get(&s, alt), 11.0);
+    // The slope reaches exactly the figures that decide the answer.
+    let g = m.gradient(&s, q[1]);
+    assert_eq!(xs.iter().map(|c| g[c.index()]).collect::<Vec<_>>(), [0.0, 0.0, 0.25, 0.0, 0.75]);
+    let g = m.gradient(&s, alt);
+    assert_eq!((g[xs[0].index()], g[xs[1].index()]), (1.0, 0.0));
+    m.set(&mut s, &[(xs[1], 10.0)]);
+    assert_eq!(get(&s), [1.0, 2.0, 3.0, 10.0]);
+    m.set(&mut s, &xs.iter().map(|&c| (c, f64::NAN)).collect::<Vec<_>>());
+    assert!(get(&s).iter().all(|x| x.is_nan()));
+}

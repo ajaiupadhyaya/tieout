@@ -537,3 +537,41 @@ fn every_assumption_is_on_a_screen() {
         assert!(hidden.is_empty(), "{t}: {hidden:?}");
     }
 }
+
+/// Companies change how they split their costs. The forecast must carry all of them,
+/// whichever lines the latest report happens to show.
+#[test]
+fn costs_that_the_latest_report_splits_differently_stay_in_the_forecast() {
+    let margin = |c: &tieout_data::Company| {
+        let s = tieout_data::Statements::from_company(c, 10).unwrap();
+        let m = CompanyModel::build(c, &s, &common::market(100.0), &Options::default()).unwrap();
+        let get = |k: &str| m.model.get(&m.start, m.model.find(k).unwrap_or_else(|| panic!("no {k}")));
+        let year = &m.forecast_labels[1];
+        get(&format!("OperatingIncome.{year}")) / get(&format!("Revenue.{year}"))
+    };
+    let whole = margin(&common::company("KO"));
+    assert!(whole > 0.2 && whole < 0.4, "{whole}");
+    // The latest year no longer gives the cost of revenue.
+    let c = common::company_without("KO", &["CostOfGoodsAndServicesSold", "CostOfRevenue", "CostOfGoodsSold", "GrossProfit"], "2025-12-31");
+    let x = margin(&c);
+    assert!((x - whole).abs() < 0.02, "{x} against {whole}");
+    // The latest year no longer gives operating income.
+    let c = common::company_without("KO", &["OperatingIncomeLoss"], "2025-12-31");
+    let x = margin(&c);
+    assert!((x - whole).abs() < 0.04, "{x} against {whole}");
+}
+
+#[test]
+fn a_company_that_never_gives_its_operating_costs_has_no_value_until_they_are_typed() {
+    let pretax = "IncomeLossFromContinuingOperationsBeforeIncomeTaxes";
+    let tags = ["ExtraordinaryItemsNoncontrollingInterest", "MinorityInterestAndIncomeLossFromEquityMethodInvestments", "DomesticAndForeign"].map(|x| format!("{pretax}{x}"));
+    let mut tags: Vec<&str> = tags.iter().map(String::as_str).collect();
+    // Without the tax either, profit before it cannot be worked out.
+    tags.extend(["OperatingIncomeLoss", "IncomeTaxExpenseBenefit", "CostsAndExpenses", "SellingGeneralAndAdministrativeExpense", "GeneralAndAdministrativeExpense"]);
+    let c = common::company_without("KO", &tags, "*");
+    let s = tieout_data::Statements::from_company(&c, 10).unwrap();
+    let m = CompanyModel::build(&c, &s, &common::market(100.0), &Options::default()).unwrap();
+    assert!(m.model.get(&m.start, m.keys.value).is_nan(), "costs nobody gave must not count as profit");
+    let names: Vec<_> = m.missing(&m.start).iter().map(|&c| m.model.cell(c).key.clone()).collect();
+    assert!(names.iter().any(|k| k.starts_with("OtherOperatingRate")), "{names:?}");
+}

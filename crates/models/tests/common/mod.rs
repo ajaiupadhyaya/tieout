@@ -8,15 +8,25 @@ pub const INDUSTRIAL: [&str; 16] = [
     "AAPL", "CAT", "COST", "DAL", "F", "GOOGL", "HCA", "HD", "KO", "MSFT", "NFLX", "NUE", "PFE", "UNP", "WMT", "XOM",
 ];
 
-/// The company as if its filings had left some lines out at one date.
+/// The company as if its filings had left some lines out at one date, or always with `*`.
 pub fn company_without(t: &str, tags: &[&str], end: &str) -> Company {
     let (facts, index) = files(t);
     let mut v: serde_json::Value = serde_json::from_slice(&facts).unwrap();
     for tag in tags {
-        for list in v["facts"]["us-gaap"][*tag]["units"].as_object_mut().into_iter().flat_map(|u| u.values_mut()) {
-            list.as_array_mut().unwrap().retain(|f| f["end"] != end);
+        let Some(found) = v["facts"]["us-gaap"].get_mut(*tag) else { continue };
+        for list in found["units"].as_object_mut().into_iter().flat_map(|u| u.values_mut()) {
+            list.as_array_mut().unwrap().retain(|f| end != "*" && f["end"] != end);
         }
     }
+    Company::parse(&serde_json::to_vec(&v).unwrap(), &index).unwrap()
+}
+
+/// The company as if it filed its share count for each class only, which leaves it out.
+pub fn company_without_count(t: &str) -> Company {
+    let (facts, index) = files(t);
+    let mut v: serde_json::Value = serde_json::from_slice(&facts).unwrap();
+    v["facts"]["dei"].as_object_mut().unwrap().remove("EntityCommonStockSharesOutstanding");
+    v["facts"]["us-gaap"].as_object_mut().unwrap().remove("CommonStockSharesOutstanding");
     Company::parse(&serde_json::to_vec(&v).unwrap(), &index).unwrap()
 }
 
@@ -47,7 +57,7 @@ pub fn market(price: f64) -> MarketInputs {
         (2.25, "Ba1/BB+", 0.0138), (2.5, "Baa2/BBB", 0.0111), (3.0, "A3/A-", 0.0089), (4.25, "A2/A", 0.0078),
         (5.5, "A1/A+", 0.007), (6.5, "Aa2/AA", 0.0055), (8.5, "Aaa/AAA", 0.004)];
     MarketInputs {
-        quote: seen(Quote { price, date, currency: "USD".into(), history: vec![] }),
+        quote: seen(Quote { price, date, currency: "USD".into(), history: vec![], range: Some((0.8 * price, 1.2 * price)) }),
         curve: seen(Curve { date, points: vec![(0.25, 0.0446), (10.0, 0.0503), (30.0, 0.0542)] }),
         equity_premium: seen(0.0397),
         spreads: seen(SpreadTable { updated: None, rows: rows.map(|(a, b, c)| (a, b.to_string(), c)).to_vec() }),
@@ -58,9 +68,12 @@ pub fn market(price: f64) -> MarketInputs {
 }
 
 pub fn build(t: &str, price: f64) -> CompanyModel {
+    build_with(t, price, &Options::default())
+}
+pub fn build_with(t: &str, price: f64, o: &Options) -> CompanyModel {
     let c = company(t);
     let s = Statements::from_company(&c, 10).unwrap();
-    CompanyModel::build(&c, &s, &market(price), &Options::default()).unwrap()
+    CompanyModel::build(&c, &s, &market(price), o).unwrap()
 }
 
 pub fn close(a: f64, b: f64, tol: f64) -> bool {

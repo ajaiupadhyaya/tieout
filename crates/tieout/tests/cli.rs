@@ -67,3 +67,30 @@ fn a_closed_pipe_is_not_an_error() {
     let o = c.wait_with_output().unwrap();
     assert!(o.status.success() && o.stderr.is_empty(), "{}", text(&o.stderr));
 }
+
+#[test]
+fn deals_print_and_agree_in_both_forms() {
+    for (args, want) in [
+        (&["comps", "KO"][..], &["PEP", "Median", "EV ÷ EBITDA AGAINST GROWTH"][..]),
+        (&["lbo", "HD"], &["Sponsor's yearly return", "Term loan", "Highest price"]),
+        (&["merger", "KO", "MNST"], &["Buys", "MNST", "Change in earnings per share"]),
+        (&["range", "NUE"], &["Discounted cash flow", "Buyout, highest price", "Past year", "Today's price"]),
+    ] {
+        let o = run("deals", args);
+        let s = text(&o.stdout);
+        assert!(o.status.success(), "{args:?}: {}", text(&o.stderr));
+        for w in want {
+            assert!(s.contains(w), "no {w:?} in {args:?}:\n{s}");
+        }
+        let o = run("deals-json", &[args, &["--json"]].concat());
+        let v: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+        assert!(v["rows"].as_array().unwrap().len() >= 7, "{args:?}");
+    }
+    // A company named twice counts once.
+    let o = run("twice", &["comps", "KO", "PEP", "pep", "KDP"]);
+    assert!(o.status.success(), "{}", text(&o.stderr));
+    let o = run("self", &["merger", "KO", "KO"]);
+    assert!(text(&o.stderr).contains("itself"));
+    let o = run("bank", &["merger", "KO", "JPM"]);
+    assert!(!o.status.success() && !text(&o.stderr).contains("panicked"), "{}", text(&o.stderr));
+}

@@ -221,19 +221,16 @@ impl Statements {
             Some((f.end, self.on_todays_basis(x, false)))
         };
         let average = self.columns().rev().find_map(|c| self.get(Line::DilutedShares, c).cloned());
-        let (end, best) = [latest("EntityCommonStockSharesOutstanding"), latest("CommonStockSharesOutstanding")]
-            .into_iter()
-            .flatten()
-            .max_by_key(|x| x.0)?;
+        let count = [latest("EntityCommonStockSharesOutstanding"), latest("CommonStockSharesOutstanding")].into_iter().flatten().max_by_key(|x| x.0);
         // A count for one share class, or in the wrong scale, is far from the average.
-        let plausible = average.as_ref().is_none_or(|a| {
-            best.value > Decimal::ZERO && best.value < a.value * Decimal::TWO && best.value * Decimal::TWO > a.value
-        });
-        let recent = (self.column(self.latest_balance()).end - end).num_days() < 200;
-        if plausible && recent {
-            Some(best)
-        } else {
-            average.map(|a| Sourced { how: How::Derived("diluted average; no usable count of all shares".into()), ..a })
+        let plausible = |best: &Sourced| {
+            average.as_ref().is_none_or(|a| best.value > Decimal::ZERO && best.value < a.value * Decimal::TWO && best.value * Decimal::TWO > a.value)
+        };
+        let newest = self.column(self.latest_balance()).end;
+        match count {
+            Some((end, best)) if plausible(&best) && (newest - end).num_days() < 200 => Some(best),
+            // Companies with several share classes file a count for each, which this data leaves out.
+            _ => average.map(|a| Sourced { how: How::Derived("diluted average; no usable count of all shares".into()), ..a }),
         }
     }
 

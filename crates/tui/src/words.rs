@@ -62,6 +62,16 @@ fn piece(m: &Model, e: &Expr, home: Option<&str>) -> Piece {
             let which = if *op == BinOp::Max { "higher" } else { "lower" };
             Piece(format!("the {which} of {} and {}", wrap(go(a), 1), wrap(go(b), 1)), 0)
         }
+        Expr::IfErr(a, b) => Piece(format!("{}, or {} if that is an error", wrap(go(a), 1), wrap(go(b), 1)), 0),
+        Expr::Quantile(q, v) => {
+            let which = match (q * 100.0).round() as u32 {
+                0 => "the lowest".to_string(),
+                50 => "the median".into(),
+                100 => "the highest".into(),
+                n => format!("the {n}th percentile"),
+            };
+            Piece(format!("{which} of {}, errors left out", v.iter().map(|&c| name(m, c, home)).collect::<Vec<_>>().join(", ")), 0)
+        }
         Expr::IfGt(v) => {
             let [a, b, yes, no] = &**v;
             Piece(format!("if {} > {}: {}; otherwise {}", go(a).0, go(b).0, go(yes).0, go(no).0), 0)

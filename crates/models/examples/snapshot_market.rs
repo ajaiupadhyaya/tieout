@@ -18,11 +18,20 @@ fn main() {
         let (c, e) = (m.curve.unwrap(), m.equity_premium.unwrap());
         if out.is_empty() {
             let pts: Vec<_> = c.value.points.iter().filter(|p| [0.25, 2.0, 5.0, 10.0, 30.0].contains(&p.0)).map(|p| format!("[{}, {}]", p.0, p.1)).collect();
-            println!("{{\n  \"date\": \"{}\",\n  \"treasury\": [{}],\n  \"equity_premium\": {:.4},\n  \"equity_premium_date\": \"{}\",\n  \"companies\": {{", c.value.date, pts.join(", "), e.value, e.as_of.unwrap());
+            let debt: Vec<_> = ["/B+", "/B-", "/CCC"].iter().map(|r| s.value.rows.iter().find(|x| x.1.ends_with(r)).unwrap()).map(|r| format!("[\"{}\", {}]", r.1, r.2)).collect();
+            println!(
+                "{{\n  \"date\": \"{}\",\n  \"treasury\": [{}],\n  \"equity_premium\": {:.4},\n  \"equity_premium_date\": \"{}\",\n  \"debt_spreads\": [{}],\n  \"companies\": {{",
+                c.value.date,
+                pts.join(", "),
+                e.value,
+                e.as_of.unwrap(),
+                debt.join(", ")
+            );
         }
         let (rating, spread) = s.value.lookup(x[2].parse().unwrap());
+        let (low, high) = q.value.range.unwrap();
         out.push(format!(
-            "    \"{}\": {{ \"price\": {:.2}, \"industry\": \"{}\", \"firms\": {}, \"unlevered_beta\": {:.2}, \"beta\": {:.2}, \"beta_error\": {:.2}, \"weeks\": {}, \"rating\": \"{rating}\", \"spread\": {spread} }}",
+            "    \"{}\": {{ \"price\": {:.2}, \"year\": [{low:.2}, {high:.2}], \"industry\": \"{}\", \"firms\": {}, \"unlevered_beta\": {:.2}, \"beta\": {:.2}, \"beta_error\": {:.2}, \"weeks\": {}, \"rating\": \"{rating}\", \"spread\": {spread} }}",
             x[0], q.value.price, i.value.name, i.value.firms, i.value.unlevered_beta, b.value.raw, b.value.error, b.value.weeks
         ));
     }

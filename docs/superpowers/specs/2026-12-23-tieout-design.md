@@ -101,7 +101,7 @@ tieout-data ──► tieout-models ──► tieout-tui ──► tieout (binar
 - Industry code decides the template. Banks, REITs and insurers show reported lines only, with no industrial template and no valuation, until bank models arrive in milestone 4.
 - Restated figures: latest filing by default; a point-in-time mode uses only what had been filed by a given date.
 - SEC asks automated clients to identify themselves. On first run the app asks for a contact string, stores it locally, and sends it only to SEC. Without it, lookup by SEC company number still works.
-- The repo ships dated SEC, Treasury and New York Fed snapshots for six companies, enough to reach a full valuation offline. Price, beta, equity premium and spread are stored for those six as single, dated, cited assumptions. Yahoo and Damodaran datasets are fetched by each user, not redistributed. **(call)**
+- The repo ships dated SEC, Treasury and New York Fed snapshots for six companies, enough to reach a full valuation offline. Price, beta, equity premium and spread are stored for those six as single, dated, cited assumptions. Yahoo and Damodaran datasets are fetched by each user, not redistributed. **(call)** Their 36 proposed peers ship in brief as well, each with one dated price and a few totals, so that deals work offline.
 
 ## 6. Models
 
@@ -154,7 +154,7 @@ Runs in any truecolor terminal, including Apple's Terminal, at 100×30 or larger
    Operating margin      ···    ···   │ Terminal growth     ▇▇▇│▇▇▇▇
    Capex / revenue       ···    ···   │ Margin                ▇│▇
 ─────────────────────────────────────────────────────────────────────────────────────
- 1 Filings 2 Forecast 3 DCF 4 Comps 5 LBO 6 Merger 7 Credit    ←→ nudge  ⏎ trace  / go
+ 1 Filings 2 Forecast 3 Capital 4 Value 5 Peers 6 LBO 7 Merger 8 Range    ←→ nudge  ⏎ trace  / go
 ```
 
 - **One loud thing.** Each screen has a single headline answer in large block digits. Everything around it is a quiet, strict grid.

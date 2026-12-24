@@ -7,11 +7,16 @@ use tieout_data::{Col, Company, FactRef, How, Line, Sourced, Statements, Templat
 use tieout_engine::{BuildError, Builder, CellId, Expr, Meta, Model, State, Unit};
 
 use crate::layout::{self, Sheet};
+use crate::party::Party;
 
 #[derive(Clone, Debug, Default)]
 pub struct Options {
     /// Forecast length. By default five years, or ten when growth starts above 10%.
     pub years: Option<usize>,
+    /// Companies to compare with.
+    pub peers: Vec<Party>,
+    /// A company to buy, for the merger model.
+    pub target: Option<Party>,
 }
 
 #[derive(Debug)]
@@ -75,13 +80,13 @@ impl Book {
     /// The filed figures alone.
     pub fn filings(c: &Company, s: &Statements) -> Result<Book, ModelError> {
         let market = MarketInputs::default();
-        let mut w = Work::new(s, &market);
+        let mut w = Work::new(c, s, &market);
         w.warn_about(c);
         w.history();
-        Book::finish(w, c, &[])
+        Book::finish(w, c, &[], &[], &[], &[], None)
     }
 
-    fn finish(w: Work, c: &Company, forecast: &[String]) -> Result<Book, ModelError> {
+    fn finish(w: Work, c: &Company, forecast: &[String], peers: &[Party], buyout: &[String], merger: &[String], target: Option<&str>) -> Result<Book, ModelError> {
         let s = w.s;
         let model = w.b.build().map_err(ModelError::Build)?;
         let actual: Vec<String> = s.annual().map(|c| s.column(c).label.clone()).collect();
@@ -90,10 +95,10 @@ impl Book {
         Ok(Book {
             start: model.state(),
             name: c.name.clone(),
-            ticker: c.tickers.first().cloned().unwrap_or_else(|| format!("CIK {}", c.cik)),
+            ticker: w.ticker.clone(),
             last_actual: actual.last().unwrap().clone(),
             sources: w.sources,
-            sheets: layout::sheets(&model, &actual, &interim, forecast),
+            sheets: layout::sheets(&model, &actual, &interim, forecast, &w.ticker, peers, buyout, merger, target),
             warnings: w.warnings,
             model,
         })
@@ -110,6 +115,8 @@ pub struct CompanyModel {
     pub year_end: NaiveDate,
     /// Standard deviation of yearly growth and of operating margin.
     pub(crate) volatility: (f64, f64),
+    /// Unvested awards, and options with their average strike, where usable.
+    pub(crate) awards: (Option<f64>, Option<(f64, f64)>),
 }
 
 impl std::ops::Deref for CompanyModel {
@@ -131,35 +138,62 @@ impl CompanyModel {
         if s.value(Line::Revenue, last).is_none_or(|v| v <= 0.into()) {
             return Err(ModelError::NoRevenue);
         }
-        let mut w = Work::new(s, market);
+        let mut w = Work::new(c, s, market);
         w.warn_about(c);
         w.history();
         w.carry_forward();
         let capital = w.capital();
         let plan = w.forecast(o, &capital);
         let keys = w.valuation(&capital, &plan);
+        w.comparables(&o.peers, &plan);
+        if let Some(q) = &market.quote
+            && let Some((low, high)) = q.value.range
+        {
+            for (key, label, x) in [("YearLow", "Lowest close of the past year", low), ("YearHigh", "Highest close of the past year", high)] {
+                let c = w.b.filed(Work::meta(key, None, label, Unit::PerShare, &format!("{}; adjusted for splits", dated(&q.source, q.as_of, q.stale))), x);
+                w.keep(c);
+            }
+        }
+        let buyout = w.buyout(&capital, &plan);
+        let merger = o.target.as_ref().map(|t| w.merger(t, &plan)).unwrap_or_default();
         let volatility = w.volatility();
+        let (unvested, options) = w.awards();
+        let past = |c: Option<CellId>| Some(c.and_then(|c| w.number(c))?);
+        let awards = (past(unvested), options.and_then(|(n, k)| past(Some(n)).zip(past(Some(k)))));
         let balance = (w.label(w.balance), s.column(w.balance).end);
         let price_date = w.price_date;
         Ok(CompanyModel {
-            book: Book::finish(w, c, &plan.labels)?,
+            book: Book::finish(w, c, &plan.labels, &o.peers, &buyout, &merger, o.target.as_ref().map(|t| t.ticker.as_str()))?,
             keys,
             forecast_labels: plan.labels,
             price_date,
             balance,
             year_end: s.column(last).end,
             volatility,
+            awards,
         })
     }
 
-    /// Inputs still without a value: figures no source gave.
+    /// Inputs still without a value that the valuation needs: figures no source gave.
     pub fn missing(&self, s: &State) -> Vec<CellId> {
-        use tieout_engine::Kind;
-        self.model
-            .ids()
-            .filter(|&c| self.model.cell(c).kind == Kind::Input && self.model.get(s, c).is_nan())
-            .collect()
+        self.missing_for(s, self.keys.value)
     }
+
+    /// Inputs without a value that a figure depends on, however indirectly.
+    pub fn missing_for(&self, s: &State, of: CellId) -> Vec<CellId> {
+        use tieout_engine::Kind;
+        let (mut seen, mut next) = (std::collections::BTreeSet::from([of]), vec![of]);
+        while let Some(c) = next.pop() {
+            next.extend(self.model.precedents(c).into_iter().filter(|&p| seen.insert(p)));
+        }
+        seen.into_iter().filter(|&c| self.model.cell(c).kind == Kind::Input && self.model.get(s, c).is_nan()).collect()
+    }
+}
+
+/// A source with its date, for a note.
+pub(crate) fn dated(source: &str, d: Option<NaiveDate>, stale: bool) -> String {
+    let when = d.map(|d| format!(", {}", d.format("%-d %b %Y"))).unwrap_or_default();
+    format!("{source}{when}{}", if stale { " (old copy; the source could not be reached)" } else { "" })
 }
 
 /// The model under construction.
@@ -171,12 +205,13 @@ pub(crate) struct Work<'a> {
     pub sources: HashMap<CellId, Source>,
     pub warnings: Vec<String>,
     pub price_date: NaiveDate,
+    pub ticker: String,
     /// The balance sheet the valuation starts from.
     pub balance: Col,
 }
 
 impl<'a> Work<'a> {
-    fn new(s: &'a Statements, market: &'a MarketInputs) -> Self {
+    fn new(c: &Company, s: &'a Statements, market: &'a MarketInputs) -> Self {
         let price_date =
             market.quote.as_ref().map_or_else(|| chrono::Local::now().date_naive(), |q| q.value.date);
         let mut warnings = vec![];
@@ -189,6 +224,7 @@ impl<'a> Work<'a> {
             sources: HashMap::new(),
             warnings,
             price_date,
+            ticker: c.tickers.first().cloned().unwrap_or_else(|| format!("CIK {}", c.cik)),
             balance,
         }
     }
@@ -270,6 +306,22 @@ impl<'a> Work<'a> {
     pub fn find(&self, key: &str, period: &str) -> Option<CellId> {
         self.cells.get(&format!("{key}.{period}")).copied()
     }
+    /// The value of a cell that holds a plain number.
+    pub fn number(&self, c: CellId) -> Option<f64> {
+        match self.b.cell(c).expr {
+            Expr::Num(x) if x.is_finite() => Some(x),
+            _ => None,
+        }
+    }
+    /// Unvested awards, and options with their average strike, from the last annual report.
+    /// Counts beyond a tenth of the shares are taken to be misread and left out.
+    pub fn awards(&self) -> (Option<CellId>, Option<(CellId, CellId)>) {
+        let year = self.s.last_annual();
+        let last = self.label(year);
+        let shares = self.past(Line::DilutedShares, year).unwrap_or(f64::INFINITY);
+        let usable = |l: Line| self.past(l, year).filter(|x| *x > 0.0 && *x < 0.1 * shares).and_then(|_| self.line(l, &last));
+        (usable(Line::UnvestedShares), usable(Line::OptionsOutstanding).zip(self.line(Line::OptionsStrike, &last)))
+    }
     /// The cell for a line in a period, if the company has that line.
     pub fn line(&self, l: Line, period: &str) -> Option<CellId> {
         self.find(l.key(), period)
@@ -313,6 +365,11 @@ impl<'a> Work<'a> {
         };
         let c = self.b.filed(Self::meta(key, period, label, unit, &how), x.value.to_f64().unwrap_or(f64::NAN));
         self.sources.insert(c, Source { how, facts: x.facts.clone() });
+        self.keep(c)
+    }
+    /// A figure taken as given from outside this company's own filings.
+    pub fn known(&mut self, key: &str, period: &str, label: &str, unit: Unit, note: &str, v: f64) -> CellId {
+        let c = self.b.filed(Self::meta(key, Some(period), label, unit, note), v);
         self.keep(c)
     }
     /// An assumption taken from a dated outside source.
