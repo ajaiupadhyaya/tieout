@@ -32,6 +32,8 @@ pub struct Quote {
     pub currency: String,
     /// Daily closes adjusted for splits and dividends, oldest first.
     pub history: Series,
+    /// Lowest and highest close of the past year, adjusted for splits but not dividends.
+    pub range: Option<(f64, f64)>,
 }
 
 #[derive(Clone, Debug)]
@@ -326,8 +328,16 @@ pub fn parse_quote(json: &[u8]) -> Result<Quote, String> {
         .zip(closes)
         .filter_map(|(t, c)| Some((day(t.as_i64()?)?, c.as_f64().filter(|c| *c > 0.0)?)))
         .collect();
+    let year: Vec<f64> = times
+        .iter()
+        .zip(r["indicators"]["quote"][0]["close"].as_array().map_or(&[][..], |v| v))
+        .filter(|(t, _)| t.as_i64().and_then(day).is_some_and(|d| (date - d).num_days() <= 365))
+        .filter_map(|(_, c)| c.as_f64().filter(|c| *c > 0.0))
+        .chain([price])
+        .collect();
+    let range = (year.len() > 1).then(|| (year.iter().copied().fold(f64::INFINITY, f64::min), year.iter().copied().fold(0.0, f64::max)));
     let currency = meta["currency"].as_str().unwrap_or("").to_string();
-    Ok(Quote { price, date, currency, history })
+    Ok(Quote { price, date, currency, history, range })
 }
 
 pub fn parse_treasury(csv: &[u8]) -> Result<Curve, String> {

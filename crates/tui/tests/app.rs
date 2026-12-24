@@ -8,7 +8,7 @@ use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use tieout_data::Statements;
-use tieout_models::{Book, CompanyModel, Options, SheetId};
+use tieout_models::{Book, CompanyModel, Options, Party, SheetId};
 use tieout_tui::{App, Failure, Opened, Settings, Source, Subject};
 
 struct Fixtures;
@@ -25,7 +25,19 @@ impl Source for Fixtures {
             Ok(m) => Subject::Valued(m),
             Err(e) => Subject::Filings(Book::filings(&c, &s).unwrap(), e.to_string()),
         };
-        Ok(Opened { subject, company: c, statements: s, origin: "test data".into() })
+        Ok(Opened { subject, company: c, statements: s, market: common::market(93.59), origin: "test data".into() })
+    }
+    fn suggest(&self, c: &tieout_data::Company, revenue: f64) -> Vec<String> {
+        assert!(revenue > 1e9);
+        if c.sic == 2080 { ["NUE", "BAD", "DAL", "HD", "UNP"].map(String::from).to_vec() } else { vec![] }
+    }
+    fn party(&self, t: &str) -> Result<Party, Failure> {
+        match t {
+            "BAD" => Err(Failure::Other("BAD could not be reached".into())),
+            "BOOM" => panic!("a reader failed"),
+            "GAP" => Ok(Party { ticker: "GAP".into(), basic: None, claims: None, ..Party::from_model(&common::build("DAL", 60.0)) }),
+            _ => Ok(Party::from_model(&common::build(t, 60.0))),
+        }
     }
     fn known(&self) -> Vec<(String, String)> {
         [("KO", "Coca-Cola"), ("HD", "Home Depot"), ("JPM", "JPMorgan Chase")].map(|(a, b)| (a.into(), b.into())).to_vec()
@@ -145,7 +157,7 @@ fn every_screen_draws_at_both_sizes_and_moves_without_trouble() {
     for (w, h) in [(100, 30), (140, 40), (220, 70)] {
         for t in ["KO", "JPM", "F"] {
             let mut r = Rig::new(w, h, Some(t));
-            for k in "1234".chars() {
+            for k in "12345678".chars() {
                 r.key(KeyCode::Char(k));
                 for m in [KeyCode::Down, KeyCode::PageDown, KeyCode::End, KeyCode::Right, KeyCode::Right, KeyCode::Up, KeyCode::Home, KeyCode::Tab, KeyCode::Left] {
                     r.key(m);
@@ -416,4 +428,211 @@ fn keys_do_nothing_unseen_in_a_window_that_is_too_small() {
 fn sensitivity_labels_are_whole_in_the_smallest_window() {
     let s = Rig::new(100, 30, Some("KO")).screen();
     assert!(!s.contains('…'), "{s}");
+}
+
+// --- Deals --------------------------------------------------------------------------------
+
+#[test]
+fn peers_load_on_the_first_visit_and_a_failure_is_named() {
+    let mut r = Rig::new(140, 40, Some("KO"));
+    assert!(r.app.figure("StatMedian.EvEbitda").is_none(), "nothing is read before it is needed");
+    let s = r.keys("5").screen();
+    for want in ["NUE", "DAL", "HD", "UNP", "Median", "BAD could not be reached", "against growth"] {
+        assert!(s.to_lowercase().contains(&want.to_lowercase()), "no {want:?} in\n{s}");
+    }
+    assert!(!s.contains("##"), "a figure does not fit:\n{s}");
+    assert!(r.app.figure("CompsMid.EvEbitdaAhead").unwrap().is_finite());
+    // The largest one smaller than the company is the first to be bought.
+    let s = r.keys("7").screen();
+    assert!(s.contains("KO buys HD"), "{s}");
+    // Those that could not be read do not hide the result, which says how many it rests on.
+    let s = r.keys("5").screen();
+    assert!(s.contains("At the median") && s.contains("of 4 peers") && s.contains("BAD could not be reached"), "{s}");
+}
+
+#[test]
+fn edits_in_every_case_survive_a_change_of_peers() {
+    let mut r = Rig::new(140, 40, Some("KO"));
+    r.app.select("TerminalGrowth");
+    r.keys("e3\n");
+    r.keys("c"); // Upside
+    r.app.select("GrowthShift");
+    r.keys("e4\n");
+    r.keys("cc"); // Base again
+    r.app.select("OfferPremium");
+    r.keys("e10\n");
+    let before = r.value();
+    let see = |r: &Rig| ["TerminalGrowth", "GrowthShift", "OfferPremium"].map(|k| r.app.figure(k).unwrap());
+    let base = see(&r);
+    r.keys("5");
+    r.app.select("PeerCap.DAL");
+    r.keys("d");
+    assert!(r.app.figure("PeerCap.DAL").is_none() && r.app.figure("PeerCap.NUE").is_some());
+    assert_eq!((see(&r), r.value()), (base, before));
+    r.keys("c");
+    assert_eq!(see(&r), [0.03, 0.04, 0.10]);
+    r.keys("cc");
+    // Adding it back, by typing.
+    r.keys("aNFLX\n");
+    assert!(r.app.figure("PeerCap.NFLX").is_some(), "{}", r.screen());
+    assert_eq!(see(&r), base);
+    // The history still reaches back before the peers came.
+    r.keys("uuu");
+    assert!((r.app.figure("OfferPremium").unwrap() - 0.30).abs() < 1e-12);
+    assert!(r.app.figure("TerminalGrowth").unwrap() < 0.03);
+}
+
+#[test]
+fn a_premium_moves_the_sponsors_return() {
+    let mut r = Rig::new(140, 40, Some("KO"));
+    r.keys("6");
+    let before = r.app.figure("SponsorIrr").unwrap();
+    assert!(r.app.select("OfferPremium"));
+    let s = r.key(KeyCode::Right).screen();
+    assert!(r.app.figure("SponsorIrr").unwrap() < before);
+    assert!(s.contains("yearly return to the sponsor") && s.contains("Term loan"), "{s}");
+    // Moving down leaves the list for the years, where the same keys move sideways.
+    let was = r.app.figure("OfferPremium");
+    r.key(KeyCode::End).key(KeyCode::Left);
+    assert_eq!(r.app.figure("OfferPremium"), was);
+    // Debt beyond the price is explained, not shown as a return.
+    r.app.select("TermTurns");
+    let s = r.keys("e60\n").screen();
+    assert!(s.contains("puts in nothing"), "{s}");
+}
+
+#[test]
+fn the_company_to_buy_can_be_changed() {
+    let mut r = Rig::new(100, 30, Some("HD"));
+    let s = r.keys("7").screen();
+    assert!(s.contains("Press a to choose"), "{s}");
+    let s = r.keys("aKO\n").screen();
+    assert!(s.contains("HD buys KO"), "{s}");
+    let s = r.keys("aHD\n").screen();
+    assert!(s.contains("is the company that is open"), "{s}");
+    let s = r.keys("aBAD\n").screen();
+    assert!(s.contains("BAD could not be reached") && r.app.figure("DealEquity").is_some(), "{s}");
+    // A reader that fails outright is a message, not a crash.
+    let s = r.keys("aBOOM\n").screen();
+    assert!(s.contains("BOOM could not be read"), "{s}");
+}
+
+#[test]
+fn the_range_shows_every_method_with_its_ends() {
+    for (w, h) in [(100, 30), (140, 40)] {
+        let mut r = Rig::new(w, h, Some("KO"));
+        let s = r.keys("8").screen();
+        for want in ["Discounted cash flow", "Buyout, highest price", "peers", "Past year", "today $93.59"] {
+            assert!(s.contains(want), "no {want:?} in\n{s}");
+        }
+        let s = r.key(KeyCode::Enter).screen();
+        assert!(s.contains("Where this comes from") || s.contains("WHERE THIS COMES FROM"), "{s}");
+    }
+}
+
+#[test]
+fn news_about_an_earlier_company_is_dropped() {
+    let mut r = Rig::new(140, 40, Some("KO"));
+    // Peers are asked for, and another company opened before any of them arrive.
+    r.app.on_key(KeyEvent::new(KeyCode::Char('5'), KeyModifiers::NONE));
+    r.app.open("HD");
+    while r.app.waiting() {
+        r.app.poll();
+    }
+    assert!(r.app.figure("PeerCap.NUE").is_none());
+    r.keys("5");
+    assert!(r.app.figure("PeerCap.NUE").is_none(), "HD has no suggestions here");
+}
+
+/// Answers about other companies only once it is let go.
+struct Late(std::sync::Mutex<std::sync::mpsc::Receiver<()>>, std::sync::atomic::AtomicUsize);
+impl Source for Late {
+    fn open(&self, t: &str) -> Result<Opened, Failure> {
+        Fixtures.open(t)
+    }
+    fn known(&self) -> Vec<(String, String)> {
+        vec![]
+    }
+    fn set_contact(&self, _: &str) -> Result<(), String> {
+        Ok(())
+    }
+    fn suggest(&self, _: &tieout_data::Company, _: f64) -> Vec<String> {
+        ["NUE", "DAL", "UNP"].map(String::from).to_vec()
+    }
+    fn party(&self, t: &str) -> Result<Party, Failure> {
+        let p = Fixtures.party(t);
+        let _ = self.0.lock().unwrap().recv();
+        self.1.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        p
+    }
+}
+fn press(app: &mut App, s: &str) {
+    for c in s.chars() {
+        app.on_key(KeyEvent::new(if c == '\n' { KeyCode::Enter } else { KeyCode::Char(c) }, KeyModifiers::NONE));
+    }
+}
+fn late() -> (App, std::sync::mpsc::Sender<()>, Arc<Late>) {
+    let (go, wait) = std::sync::mpsc::channel();
+    let source = Arc::new(Late(std::sync::Mutex::new(wait), Default::default()));
+    let mut app = App::new(source.clone(), Settings { motion: false, ..Settings::plain() });
+    app.open("KO");
+    app.finish_loading();
+    (app, go, source)
+}
+
+#[test]
+fn a_peer_that_arrives_after_another_company_is_opened_is_ignored() {
+    let (mut app, go, source) = late();
+    press(&mut app, "5"); // Three readers are now busy with KO's peers.
+    app.open("HD");
+    while app.waiting() {
+        app.poll();
+    }
+    drop(go);
+    while source.1.load(std::sync::atomic::Ordering::SeqCst) < 3 {
+        std::thread::yield_now();
+    }
+    for _ in 0..50 {
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        app.poll();
+    }
+    assert!(app.figure("PeerCap.NUE").is_none() && app.figure("PeerCap.DAL").is_none());
+}
+
+#[test]
+fn an_arriving_peer_leaves_the_cursor_where_it_is() {
+    let (mut app, go, _) = late();
+    press(&mut app, "56");
+    // Cash interest has no figure in the first column.
+    assert!(app.select("BuyoutInterest.FY27E"));
+    app.on_key(KeyEvent::new(KeyCode::Left, KeyModifiers::NONE));
+    drop(go);
+    app.finish_loading();
+    assert!(app.figure("PeerCap.NUE").is_some());
+    app.on_key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE));
+    assert_eq!(app.figure("OfferPremium"), Some(0.30), "a key meant for the table changed the premium");
+}
+
+#[test]
+fn a_company_chosen_to_buy_while_it_loads_as_a_peer_is_bought() {
+    let (mut app, go, _) = late();
+    press(&mut app, "7aUNP\n");
+    drop(go);
+    app.finish_loading();
+    assert!(app.figure("OtherPrice.UNP").is_some());
+    let label = |k: &str| app.figure(k).is_some();
+    assert!(label("DealPrice") && app.target() == Some("UNP"), "{:?}", app.target());
+}
+
+#[test]
+fn a_figure_missing_for_the_target_is_named_and_can_be_typed() {
+    let mut r = Rig::new(140, 40, Some("KO"));
+    let s = r.keys("7aGAP\n").screen();
+    assert!(s.contains("Shares outstanding") && !s.contains("makes a loss"), "{s}");
+    assert!(r.app.select("OtherShares.GAP") && r.app.sheet() == SheetId::Merger);
+    r.keys("e600000000\n");
+    r.app.select("OtherClaims.GAP");
+    r.keys("e1000000000\n");
+    assert!(r.app.figure("Accretion.FY27E").unwrap().is_finite(), "{}", r.screen());
+    assert_eq!(r.app.figure("DealPremium"), Some(0.30));
 }

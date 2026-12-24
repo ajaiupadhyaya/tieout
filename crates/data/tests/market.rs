@@ -73,6 +73,7 @@ fn quote_reads_price_date_in_exchange_time() {
     let q = parse_quote(j.as_bytes()).unwrap();
     assert_eq!((q.price, q.date), (93.59, d("2026-12-23")));
     assert_eq!(q.history, vec![(d("2026-12-21"), 92.78)]);
+    assert_eq!(q.range, Some((92.8, 93.59)), "today's price counts, dividends do not");
     let gone = r#"{"chart":{"result":null,"error":{"code":"Not Found","description":"No data found, symbol may be delisted"}}}"#;
     assert!(parse_quote(gone.as_bytes()).unwrap_err().contains("delisted"));
 }

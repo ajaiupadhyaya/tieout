@@ -1,16 +1,19 @@
 //! What is open, where the cursor is, and what each key does.
 
 use std::path::PathBuf;
-use std::sync::Arc;
-use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use ratatui::Frame;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::{Position, Rect};
+use tieout_data::market::MarketInputs;
 use tieout_data::{Company, Statements};
 use tieout_engine::{CellId, Kind};
-use tieout_models::{Book, CompanyModel, Sheet, SheetId, Style as RowStyle};
+use tieout_models::{Book, CompanyModel, Party, Sheet, SheetId, Style as RowStyle};
 
 use crate::desk::Desk;
 use crate::theme::{Depth, Theme};
@@ -22,6 +25,10 @@ pub trait Source: Send + Sync + 'static {
     fn open(&self, query: &str) -> Result<Opened, Failure>;
     /// Companies to suggest: ticker and name.
     fn known(&self) -> Vec<(String, String)>;
+    /// Tickers of companies to compare one with, given its revenue in dollars. Quick.
+    fn suggest(&self, company: &Company, revenue: f64) -> Vec<String>;
+    /// Another company in brief, for a comparison or a merger. As slow as opening it.
+    fn party(&self, ticker: &str) -> Result<Party, Failure>;
     /// Stores how to introduce ourselves to SEC.
     fn set_contact(&self, contact: &str) -> Result<(), String>;
 }
@@ -30,6 +37,8 @@ pub struct Opened {
     pub subject: Subject,
     pub company: Company,
     pub statements: Statements,
+    /// What the model was built with, to build it again with other companies in it.
+    pub market: MarketInputs,
     /// Where the data came from and how fresh it is, in words.
     pub origin: String,
 }
@@ -81,6 +90,8 @@ pub(crate) enum Mode {
     Edit(String),
     /// Text and the chosen suggestion.
     Command(String, usize),
+    /// Choosing another company: text and the chosen suggestion.
+    Pick(String, usize),
     /// The path walked so far, with the chosen input at each step.
     Trace(Vec<(CellId, usize)>),
     Help,
@@ -119,6 +130,31 @@ pub(crate) enum Hit {
     Cell(usize, usize),
 }
 
+/// Another company has been read, or could not be.
+struct News {
+    /// Which opened company asked for it.
+    round: u64,
+    ticker: String,
+    target: bool,
+    result: Result<Party, String>,
+}
+
+/// The other companies being read for the one that is open.
+#[derive(Default)]
+pub(crate) struct Search {
+    /// Peers have been looked for.
+    started: bool,
+    /// Tickers in the order proposed, which is the order they are listed in.
+    order: Vec<String>,
+    pub waiting: Vec<String>,
+    /// Chosen to be bought while it was still being read as a peer.
+    wanted: Option<String>,
+    pub failed: Vec<(String, String)>,
+}
+
+/// Companies read at the same time.
+const READERS: usize = 3;
+
 struct Loading {
     query: String,
     from: Receiver<Result<Opened, Failure>>,
@@ -130,10 +166,14 @@ pub struct App {
     pub(crate) desk: Option<Desk>,
     pub(crate) known: Vec<(String, String)>,
     pub(crate) sheet: SheetId,
-    pub(crate) cursors: [Cursor; 4],
+    pub(crate) cursors: [Cursor; 8],
     pub(crate) mode: Mode,
     pub(crate) message: Option<Message>,
     loading: Option<Loading>,
+    pub(crate) search: Search,
+    news: (Sender<News>, Receiver<News>),
+    /// Counts opened companies, so that news for an earlier one is dropped.
+    round: Arc<AtomicU64>,
     glow: Option<(Instant, std::collections::HashSet<CellId>)>,
     pub(crate) hits: Vec<(Rect, Hit)>,
     /// Rows a page key moves, set by the last drawing.
@@ -144,7 +184,8 @@ pub struct App {
 }
 
 pub(crate) const GLOW: Duration = Duration::from_millis(180);
-const SHEETS: [SheetId; 4] = [SheetId::Filings, SheetId::Forecast, SheetId::Capital, SheetId::Value];
+const SHEETS: [SheetId; 8] =
+    [SheetId::Filings, SheetId::Forecast, SheetId::Capital, SheetId::Value, SheetId::Peers, SheetId::Buyout, SheetId::Merger, SheetId::Range];
 
 pub(crate) fn place(id: SheetId) -> usize {
     SHEETS.iter().position(|s| *s == id).unwrap()
@@ -163,6 +204,9 @@ impl App {
             mode: Mode::Normal,
             message: None,
             loading: None,
+            search: Search::default(),
+            news: mpsc::channel(),
+            round: Arc::default(),
             glow: None,
             hits: vec![],
             page: 10,
@@ -202,8 +246,14 @@ impl App {
         self.cursors[place(self.sheet)]
     }
     pub(crate) fn selected(&self) -> Option<CellId> {
-        let c = self.cursor();
-        *self.current()?.rows.get(c.row)?.cells.get(c.col)?
+        let (c, s) = (self.cursor(), self.current()?);
+        let cells = &s.rows.get(c.row)?.cells;
+        match (s.id, cells.len()) {
+            (_, 1) => cells[0],
+            // One bar is one thing: its middle, or for past prices the low.
+            (SheetId::Range, 3) => cells[1].or(cells[0]),
+            _ => *cells.get(c.col)?,
+        }
     }
 
     /// How warm a changed figure still is, from 1 down to 0.
@@ -218,7 +268,7 @@ impl App {
         self.glow.as_ref().is_some_and(|(t, _)| t.elapsed() < GLOW)
     }
     pub fn waiting(&self) -> bool {
-        self.loading.is_some()
+        self.loading.is_some() || !self.search.waiting.is_empty()
     }
 
     // --- Opening companies -----------------------------------------------------
@@ -238,17 +288,28 @@ impl App {
 
     /// Picks up a finished lookup. Returns whether anything changed.
     pub fn poll(&mut self) -> bool {
-        let Some(l) = &self.loading else { return false };
+        let mut any = false;
+        while let Ok(n) = self.news.1.try_recv() {
+            self.hear(n);
+            any = true;
+        }
+        let Some(l) = &self.loading else { return any };
         match l.from.try_recv() {
             Ok(r) => self.arrive(r),
-            Err(TryRecvError::Empty) => return false,
+            Err(TryRecvError::Empty) => return any,
             Err(TryRecvError::Disconnected) => self.loading = None,
         }
         true
     }
 
-    /// Waits for a lookup in progress.
+    /// Waits for everything being read.
     pub fn finish_loading(&mut self) {
+        while !self.search.waiting.is_empty() {
+            match self.news.1.recv() {
+                Ok(n) => self.hear(n),
+                Err(_) => break,
+            }
+        }
         if let Some(l) = &self.loading {
             match l.from.recv() {
                 Ok(r) => self.arrive(r),
@@ -261,7 +322,9 @@ impl App {
         let query = self.loading.take().map(|l| l.query).unwrap_or_default();
         match r {
             Ok(o) => {
-                let d = Desk::new(o.subject, o.company, o.statements, o.origin);
+                let d = Desk::new(o);
+                self.round.fetch_add(1, Ordering::Relaxed);
+                self.search = Search::default();
                 self.message = match &d.subject {
                     Subject::Filings(_, why) => Some(Message::Info(why.clone())),
                     Subject::Valued(_) => None,
@@ -279,12 +342,207 @@ impl App {
         }
     }
 
+    // --- Other companies -------------------------------------------------------------
+
+    /// Finds peers the first time a screen needs them.
+    fn look_around(&mut self) {
+        if self.search.started || !matches!(self.sheet, SheetId::Peers | SheetId::Merger | SheetId::Range) {
+            return;
+        }
+        let Some(d) = self.desk.as_ref().filter(|d| d.subject.valued().is_some()) else { return };
+        self.search.started = true;
+        let m = &d.book().model;
+        let revenue = ["Revenue.LTM".to_string(), format!("Revenue.{}", d.book().last_actual)].iter().find_map(|k| m.find(k)).map_or(f64::NAN, |c| d.get(c));
+        let found = self.source.suggest(&d.company, revenue);
+        self.search.order = found.clone();
+        self.read(found.into_iter().map(|t| (t, false)).collect());
+    }
+
+    /// Reads other companies off the main thread, a few at a time.
+    fn read(&mut self, list: Vec<(String, bool)>) {
+        self.search.failed.retain(|f| !list.iter().any(|l| l.0 == f.0));
+        self.search.waiting.extend(list.iter().map(|l| l.0.clone()));
+        let round = self.round.load(Ordering::Relaxed);
+        let n = list.len().min(READERS);
+        let list = Arc::new(Mutex::new(VecDeque::from(list)));
+        for _ in 0..n {
+            let (list, source, to, now) = (list.clone(), self.source.clone(), self.news.0.clone(), self.round.clone());
+            std::thread::spawn(move || {
+                while now.load(Ordering::Relaxed) == round {
+                    let Some((ticker, target)) = list.lock().unwrap().pop_front() else { break };
+                    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| source.party(&ticker)));
+                    let result = match r {
+                        Ok(Ok(p)) => Ok(p),
+                        Ok(Err(Failure::Other(e))) => Err(e),
+                        Ok(Err(Failure::NeedsContact)) => Err(format!("{ticker} is not in the list that ships with the app. Open it with / once, and give the contact SEC asks for")),
+                        Err(_) => Err(format!("{ticker} could not be read: its data has an unexpected form")),
+                    };
+                    let _ = to.send(News { round, ticker, target, result });
+                }
+            });
+        }
+    }
+
+    fn hear(&mut self, n: News) {
+        if n.round != self.round.load(Ordering::Relaxed) {
+            return;
+        }
+        if let Some(i) = self.search.waiting.iter().position(|t| *t == n.ticker) {
+            self.search.waiting.remove(i);
+        }
+        let Some(d) = &self.desk else { return };
+        let (mut peers, mut target) = (d.peers.clone(), d.target.clone());
+        let wanted = self.search.wanted.as_ref() == Some(&n.ticker);
+        if wanted {
+            self.search.wanted = None;
+        }
+        match n.result {
+            Ok(p) if n.target => target = Some(p),
+            Ok(p) => {
+                if wanted {
+                    target = Some(p.clone());
+                }
+                peers.retain(|x| x.ticker != p.ticker);
+                peers.push(p);
+                let place = |t: &str| self.search.order.iter().position(|x| x == t).unwrap_or(usize::MAX);
+                peers.sort_by_key(|p| place(&p.ticker));
+            }
+            Err(e) => {
+                self.search.failed.push((n.ticker, e.clone()));
+                if n.target || wanted {
+                    self.message = Some(Message::Error(e));
+                }
+            }
+        }
+        // To start with, the merger buys the largest peer that is smaller than the company.
+        if target.is_none() && self.search.waiting.is_empty() {
+            let cap = |p: &Party| p.price.zip(p.basic).map(|(a, b)| a * b);
+            let own = d.book().model.find("MarketCap").map_or(f64::NAN, |c| d.get(c));
+            let smaller = peers.iter().filter(|p| cap(p).is_some_and(|c| c < own));
+            target = smaller.max_by(|a, b| cap(a).unwrap().total_cmp(&cap(b).unwrap())).cloned();
+        }
+        self.rebuild(peers, target);
+    }
+
+    /// Puts other companies in the model and keeps every cursor on the figure it was on.
+    fn rebuild(&mut self, peers: Vec<Party>, target: Option<Party>) {
+        let Some(d) = &mut self.desk else { return };
+        let key = |d: &Desk, c: CellId| d.book().model.cell(c).key.clone();
+        // The figure under each cursor or, on an empty cell, another one of its row.
+        let at: Vec<Option<(String, bool)>> = SHEETS
+            .iter()
+            .map(|id| {
+                let s = d.book().sheets.iter().find(|s| s.id == *id)?;
+                let c = self.cursors[place(*id)];
+                let cells = &s.rows.get(c.row)?.cells;
+                let here = cells.get(c.col).or(cells.first()).copied().flatten();
+                let any = || cells.iter().rev().copied().flatten().next();
+                Some((key(d, here.or_else(any)?), here.is_some()))
+            })
+            .collect();
+        let path: Option<Vec<(String, usize)>> = match &self.mode {
+            Mode::Trace(p) => Some(p.iter().map(|x| (key(d, x.0), x.1)).collect()),
+            _ => None,
+        };
+        if let Err(e) = d.rebuild(peers, target) {
+            self.message = Some(Message::Error(e));
+            return;
+        }
+        let m = &d.book().model;
+        if let Some(path) = path {
+            let same: Option<Vec<_>> = path.into_iter().map(|(k, i)| Some((m.find(&k)?, i))).collect();
+            self.mode = same.map_or(Mode::Normal, Mode::Trace);
+        }
+        for s in &d.book().sheets {
+            let cur = &mut self.cursors[place(s.id)];
+            let (cell, exact) = at[place(s.id)].as_ref().map_or((None, false), |(k, exact)| (m.find(k), *exact));
+            let found = cell.and_then(|c| s.rows.iter().enumerate().find_map(|(r, row)| Some((r, row.cells.iter().position(|x| *x == Some(c))?))));
+            match found {
+                Some((r, _)) if s.rows[r].cells.len() == 1 || !exact => cur.row = r,
+                Some((r, col)) => (cur.row, cur.col) = (r, col),
+                None => *cur = first_place(s, d),
+            }
+        }
+        self.glow = None;
+    }
+
+    /// The peer whose row the cursor is on.
+    fn peer_here(&self) -> Option<String> {
+        let row = self.current().filter(|s| s.id == SheetId::Peers)?.rows.get(self.cursor().row)?;
+        let c = row.cells.first().copied().flatten()?;
+        let cell = self.desk.as_ref()?.book().model.cell(c);
+        cell.key.starts_with("PeerCap.").then(|| cell.period.clone())?
+    }
+
+    fn drop_peer(&mut self) {
+        let Some(t) = self.peer_here() else {
+            self.message = Some(Message::Info("Put the cursor on a peer to drop it".into()));
+            return;
+        };
+        let d = self.desk.as_ref().unwrap();
+        let (peers, target) = (d.peers.iter().filter(|p| p.ticker != t).cloned().collect(), d.target.clone());
+        let row = self.cursor().row;
+        self.rebuild(peers, target);
+        // Stay in place, so that several can be dropped in a row.
+        self.cursors[place(SheetId::Peers)].row = row;
+        self.step_row(0);
+        self.message = Some(Message::Info(format!("{t} dropped. Press a to add it back")));
+    }
+
+    /// Adds a peer or, on the merger screen, chooses the company to buy.
+    fn choose(&mut self, ticker: &str) {
+        let target = self.sheet == SheetId::Merger;
+        let Some(d) = &self.desk else { return };
+        if target && self.search.waiting.iter().any(|t| t == ticker) {
+            self.search.wanted = Some(ticker.into());
+            self.message = Some(Message::Info(format!("Buying {ticker} as soon as it has been read")));
+            return;
+        }
+        let why = match () {
+            _ if d.book().ticker == ticker => Some(format!("{ticker} is the company that is open")),
+            _ if self.search.waiting.iter().any(|t| t == ticker) => Some(format!("{ticker} is already being read")),
+            _ if !target && d.peers.iter().any(|p| p.ticker == ticker) => Some(format!("{ticker} is already here")),
+            _ => None,
+        };
+        if let Some(why) = why {
+            self.message = Some(Message::Info(why));
+            return;
+        }
+        if target && let Some(p) = d.peers.iter().find(|p| p.ticker == ticker).cloned() {
+            let peers = d.peers.clone();
+            self.rebuild(peers, Some(p));
+            return;
+        }
+        if !target && !self.search.order.iter().any(|t| t == ticker) {
+            self.search.order.push(ticker.into());
+        }
+        self.read(vec![(ticker.into(), target)]);
+    }
+
+    /// Companies that match, best first.
+    pub(crate) fn companies(&self, text: &str) -> Vec<(String, String)> {
+        self.suggestions(text)
+            .into_iter()
+            .filter_map(|(s, a)| match a {
+                Action::Open(t) => Some((s, t)),
+                _ => None,
+            })
+            .collect()
+    }
+
     // --- Moving ------------------------------------------------------------------
+
+    /// The company bought on the merger screen.
+    pub fn target(&self) -> Option<&str> {
+        self.desk.as_ref()?.target.as_ref().map(|t| t.ticker.as_str())
+    }
 
     /// Puts the cursor on a cell by its key, changing screen if it has to.
     pub fn select(&mut self, key: &str) -> bool {
         let Some(c) = self.desk.as_ref().and_then(|d| d.book().model.find(key)) else { return false };
-        self.go(c)
+        let found = self.go(c);
+        self.look_around();
+        found
     }
 
     fn go(&mut self, c: CellId) -> bool {
@@ -338,7 +596,7 @@ impl App {
     }
 
     pub(crate) fn is_table(&self) -> bool {
-        matches!(self.sheet, SheetId::Filings | SheetId::Forecast)
+        self.current().is_some_and(|s| self.cursor().row >= s.terms)
     }
 
     // --- Editing -----------------------------------------------------------------
@@ -404,7 +662,8 @@ impl App {
         let (d, at) = (self.desk.as_ref().unwrap(), self.cursor());
         let x = d.get(c);
         let row = &self.current().unwrap().rows[at.row];
-        let edits: Vec<_> = row.cells[at.col + 1..].iter().flatten().filter(|&&c| d.is_input(c)).map(|&c| (c, x)).collect();
+        let later = if row.cells.len() == 1 { &[][..] } else { &row.cells[at.col + 1..] };
+        let edits: Vec<_> = later.iter().flatten().filter(|&&c| d.is_input(c)).map(|&c| (c, x)).collect();
         if edits.is_empty() {
             self.message = Some(Message::Info("There are no later years to fill".into()));
         } else {
@@ -536,6 +795,11 @@ impl App {
     // --- Keys ------------------------------------------------------------------------
 
     pub fn on_key(&mut self, k: KeyEvent) {
+        self.press(k);
+        self.look_around();
+    }
+
+    fn press(&mut self, k: KeyEvent) {
         if k.kind == KeyEventKind::Release {
             return;
         }
@@ -576,6 +840,7 @@ impl App {
                 });
             }
             Mode::Command(t, i) => self.on_command(k, t, i),
+            Mode::Pick(t, i) => self.on_pick(k, t, i),
             Mode::Trace(path) => self.on_trace(k, path),
             Mode::Help | Mode::Notes | Mode::Compare => {
                 // Any key closes these, and `c` still changes case while comparing.
@@ -616,7 +881,7 @@ impl App {
         }
         let clean = text.chars().filter(|c| !c.is_control()).take(200);
         match &mut self.mode {
-            Mode::Edit(t) | Mode::NameCase(t) | Mode::Contact(t, _) | Mode::Command(t, _) => t.extend(clean),
+            Mode::Edit(t) | Mode::NameCase(t) | Mode::Contact(t, _) | Mode::Command(t, _) | Mode::Pick(t, _) => t.extend(clean),
             _ => {}
         }
     }
@@ -631,6 +896,19 @@ impl App {
                     Some((_, action)) => a.act(action),
                     None if t.trim().is_empty() => {}
                     None => a.message = Some(Message::Error(format!("Nothing here is called “{}”", t.trim()))),
+                }
+            }),
+        }
+    }
+
+    fn on_pick(&mut self, k: KeyEvent, t: String, i: usize) {
+        let n = self.companies(&t).len().max(1);
+        match k.code {
+            KeyCode::Down | KeyCode::Tab => self.mode = Mode::Pick(t, (i + 1) % n),
+            KeyCode::Up | KeyCode::BackTab => self.mode = Mode::Pick(t, (i + n - 1) % n),
+            _ => self.on_text(k, t, |t| Mode::Pick(t, 0), |a, t| {
+                if let Some((_, ticker)) = a.companies(&t).into_iter().nth(i).filter(|_| !t.trim().is_empty()) {
+                    a.choose(&ticker);
                 }
             }),
         }
@@ -696,7 +974,7 @@ impl App {
                 }
             }
             Char('r') if ctrl => self.turn_back(true),
-            Char(c @ '1'..='4') => {
+            Char(c @ '1'..='8') => {
                 let id = SHEETS[c as usize - '1' as usize];
                 if self.desk.as_ref().unwrap().book().sheets.iter().any(|s| s.id == id) {
                     self.sheet = id;
@@ -740,6 +1018,11 @@ impl App {
             }
             Char('n') if self.desk.as_ref().unwrap().subject.valued().is_some() => self.mode = Mode::NameCase(String::new()),
             Char('v') if self.desk.as_ref().unwrap().subject.valued().is_some() => self.mode = Mode::Compare,
+            Char('a') => match self.sheet {
+                SheetId::Peers | SheetId::Merger => self.mode = Mode::Pick(String::new(), 0),
+                _ => self.message = Some(Message::Info("On Peers, a adds a company. On Merger, it chooses the one to buy".into())),
+            },
+            Char('d') if self.sheet == SheetId::Peers => self.drop_peer(),
             Char('i') => self.mode = Mode::Notes,
             Char('x') => self.export(),
             Enter => {
@@ -752,6 +1035,11 @@ impl App {
     }
 
     pub fn on_mouse(&mut self, e: MouseEvent) {
+        self.point(e);
+        self.look_around();
+    }
+
+    fn point(&mut self, e: MouseEvent) {
         if self.hidden || !matches!(self.mode, Mode::Normal) {
             return;
         }
@@ -790,9 +1078,10 @@ fn first_place(s: &Sheet, d: &Desk) -> Cursor {
     let col = match s.id {
         SheetId::Filings => s.columns.iter().position(|c| *c == d.book().last_actual).unwrap_or(0),
         SheetId::Forecast => s.actual,
+        SheetId::Buyout => 1,
         _ => 0,
     };
-    let is_input = |r: &tieout_models::Row| r.cells.get(col).copied().flatten().is_some_and(|c| d.is_input(c));
+    let is_input = |r: &tieout_models::Row| r.cells.get(if r.cells.len() == 1 { 0 } else { col }).copied().flatten().is_some_and(|c| d.is_input(c));
     let row = s.rows.iter().position(is_input).or(s.rows.iter().position(|r| r.style != RowStyle::Heading)).unwrap_or(0);
     Cursor { row, col, top: 0, left: 0 }
 }

@@ -142,11 +142,7 @@ impl Work<'_> {
         let equity_now = self.formula("EquityValue", None, "Equity value", Money, &note, to_date(equity.into()));
 
         // Dilution by the treasury stock method, at the value per share itself.
-        let year = self.s.last_annual();
-        let shares_past = self.past(Line::DilutedShares, year).unwrap_or(f64::INFINITY);
-        let small = |x: f64| x > 0.0 && x < 0.1 * shares_past;
-        let unvested = self.past(Line::UnvestedShares, year).filter(|x| small(*x)).and_then(|_| self.line(Line::UnvestedShares, &last));
-        let options = self.past(Line::OptionsOutstanding, year).filter(|x| small(*x)).and_then(|_| self.line(Line::OptionsOutstanding, &last).zip(self.line(Line::OptionsStrike, &last)));
+        let (unvested, options) = self.awards();
         let value = match options {
             None => {
                 let d = self.formula("DilutedCount", None, "Diluted shares", Shares, "shares outstanding plus unvested awards", unvested.map_or(Expr::from(cap.shares), |u| cap.shares + u));

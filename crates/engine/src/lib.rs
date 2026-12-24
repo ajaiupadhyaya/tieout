@@ -14,6 +14,6 @@ mod solve;
 mod tape;
 
 pub use build::{BuildError, Builder, Cell, Kind, Meta, Unit};
-pub use expr::{BinOp, CellId, Expr, exp, if_gt, max, min, pow, sum};
+pub use expr::{BinOp, CellId, Expr, exp, if_err, if_gt, max, min, pow, quantile, sum};
 pub use model::{Model, State};
 pub use solve::SolveError;

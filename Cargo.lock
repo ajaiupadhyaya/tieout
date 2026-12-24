@@ -1999,6 +1999,7 @@ dependencies = [
  "flate2",
  "rust_decimal",
  "rust_xlsxwriter",
+ "serde",
  "serde_json",
  "tieout-data",
  "tieout-engine",

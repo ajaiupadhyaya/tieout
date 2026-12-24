@@ -22,7 +22,8 @@ pub enum BinOp {
 }
 
 /// A formula. NaN is the error value: it always propagates and is never hidden
-/// by `min`, `max` or a comparison. Dividing by zero gives NaN.
+/// by `min`, `max` or a comparison. Dividing by zero gives NaN. Only `IfErr` and
+/// `Quantile` look past an error, for statistics over figures that may be missing.
 #[derive(Clone, Debug)]
 pub enum Expr {
     Num(f64),
@@ -33,6 +34,11 @@ pub enum Expr {
     Sum(Vec<Expr>),
     /// `if a > b then c else d`
     IfGt(Box<[Expr; 4]>),
+    /// The first, or the second when the first is an error.
+    IfErr(Box<Expr>, Box<Expr>),
+    /// The share of the way from the lowest to the highest of the cells that are not
+    /// errors, interpolated as spreadsheets do (PERCENTILE.INC).
+    Quantile(f64, Vec<CellId>),
 }
 
 impl Expr {
@@ -42,12 +48,13 @@ impl Expr {
             Expr::Num(_) => {}
             Expr::Cell(c) => f(*c),
             Expr::Neg(a) | Expr::Exp(a) => a.for_each_cell(f),
-            Expr::Bin(_, a, b) => {
+            Expr::Bin(_, a, b) | Expr::IfErr(a, b) => {
                 a.for_each_cell(f);
                 b.for_each_cell(f);
             }
             Expr::Sum(v) => v.iter().for_each(|e| e.for_each_cell(f)),
             Expr::IfGt(v) => v.iter().for_each(|e| e.for_each_cell(f)),
+            Expr::Quantile(_, v) => v.iter().for_each(|c| f(*c)),
         }
     }
 }
@@ -120,4 +127,12 @@ pub fn sum(items: impl IntoIterator<Item = Expr>) -> Expr {
 /// `if a > b then yes else no`
 pub fn if_gt(a: impl Into<Expr>, b: impl Into<Expr>, yes: impl Into<Expr>, no: impl Into<Expr>) -> Expr {
     Expr::IfGt(Box::new([a.into(), b.into(), yes.into(), no.into()]))
+}
+/// `a`, or `b` when `a` is an error.
+pub fn if_err(a: impl Into<Expr>, b: impl Into<Expr>) -> Expr {
+    Expr::IfErr(Box::new(a.into()), Box::new(b.into()))
+}
+/// The `q` quantile, from 0 to 1, of the cells that are not errors.
+pub fn quantile(q: f64, of: impl IntoIterator<Item = CellId>) -> Expr {
+    Expr::Quantile(q, of.into_iter().collect())
 }

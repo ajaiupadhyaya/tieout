@@ -10,6 +10,7 @@ tieout-engine = { workspace = true }
 tieout-data = { workspace = true }
 rust_decimal = { workspace = true }
 chrono = { workspace = true }
+serde = { workspace = true }
 rust_xlsxwriter = "0.99"
 zip = { version = "7", default-features = false, features = ["deflate"] }
 

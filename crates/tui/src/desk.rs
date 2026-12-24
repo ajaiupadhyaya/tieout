@@ -2,11 +2,12 @@
 
 use std::collections::HashMap;
 
+use tieout_data::market::MarketInputs;
 use tieout_data::{Company, Statements};
-use tieout_engine::{CellId, Kind, State};
-use tieout_models::{Bar, Book, Implied};
+use tieout_engine::{CellId, Kind, Model, State};
+use tieout_models::{Bar, Book, CompanyModel, Implied, Options, Party, Range};
 
-use crate::app::Subject;
+use crate::app::{Opened, Subject};
 
 pub struct Case {
     pub name: String,
@@ -34,27 +35,37 @@ pub struct Desk {
     pub subject: Subject,
     pub company: Company,
     pub statements: Statements,
+    market: MarketInputs,
     pub origin: String,
+    pub peers: Vec<Party>,
+    /// The company bought in the merger model.
+    pub target: Option<Party>,
     pub cases: Vec<Case>,
     pub active: usize,
     done: Vec<Step>,
     undone: Vec<Step>,
     derived: Option<Derived>,
+    ranges: Option<Vec<Range>>,
 }
 
 impl Desk {
-    pub fn new(subject: Subject, company: Company, statements: Statements, origin: String) -> Desk {
+    pub fn new(o: Opened) -> Desk {
+        let Opened { subject, company, statements, market, origin } = o;
         let base = subject.book().start.clone();
         let mut d = Desk {
             subject,
             company,
             statements,
+            market,
             origin,
+            peers: vec![],
+            target: None,
             cases: vec![Case { name: "Base".into(), state: base.clone(), own: HashMap::new() }],
             active: 0,
             done: vec![],
             undone: vec![],
             derived: None,
+            ranges: None,
         };
         if let Some(m) = d.subject.valued() {
             let (up, down) = m.default_cases(&base);
@@ -109,7 +120,7 @@ impl Desk {
                 changed = moved;
             }
         }
-        self.derived = None;
+        (self.derived, self.ranges) = (None, None);
         changed
     }
 
@@ -145,7 +156,7 @@ impl Desk {
 
     pub fn next_case(&mut self) {
         self.active = (self.active + 1) % self.cases.len();
-        self.derived = None;
+        (self.derived, self.ranges) = (None, None);
     }
 
     /// A copy of the active case under a new name, which becomes the active one.
@@ -154,7 +165,46 @@ impl Desk {
         let (state, own) = (c.state.clone(), c.own.clone());
         self.cases.push(Case { name: name.into(), state, own });
         self.active = self.cases.len() - 1;
-        self.derived = None;
+        (self.derived, self.ranges) = (None, None);
+    }
+
+    /// Builds the model again with other companies in it. Every edit in every case stays,
+    /// and so does the undo history, as long as the figure it is about still exists.
+    pub fn rebuild(&mut self, peers: Vec<Party>, target: Option<Party>) -> Result<(), String> {
+        let options = Options { peers, target, ..Default::default() };
+        let new = CompanyModel::build(&self.company, &self.statements, &self.market, &options).map_err(|e| e.to_string())?;
+        {
+            let (old, start) = (&self.subject.book().model, &self.subject.book().start);
+            let moved = |c: CellId| same_input(old, &new.model, c);
+            for case in &mut self.cases {
+                let mut state = new.start.clone();
+                let edits: Vec<_> = old
+                    .ids()
+                    .filter(|&c| old.cell(c).kind == Kind::Input && old.get(&case.state, c).to_bits() != old.get(start, c).to_bits())
+                    .filter_map(|c| Some((moved(c)?, old.get(&case.state, c))))
+                    .collect();
+                new.model.set(&mut state, &edits);
+                case.state = state;
+                case.own = case.own.iter().filter_map(|(&c, &v)| Some((moved(c)?, v))).collect();
+            }
+            for s in self.done.iter_mut().chain(&mut self.undone) {
+                s.cells = s.cells.iter().filter_map(|x| Some((moved(x.0)?, x.1, x.2, x.3))).collect();
+            }
+        }
+        self.done.retain(|s| !s.cells.is_empty());
+        self.undone.retain(|s| !s.cells.is_empty());
+        self.subject = Subject::Valued(new);
+        (self.peers, self.target) = (options.peers, options.target);
+        (self.derived, self.ranges) = (None, None);
+        Ok(())
+    }
+
+    pub fn ranges(&mut self) -> &[Range] {
+        if self.ranges.is_none() {
+            let s = &self.cases[self.active].state;
+            self.ranges = Some(self.subject.valued().map_or(vec![], |m| m.ranges(s)));
+        }
+        self.ranges.as_deref().unwrap()
     }
 
     pub fn derived(&mut self) -> Option<&Derived> {
@@ -165,4 +215,10 @@ impl Desk {
         }
         self.derived.as_ref()
     }
+}
+
+/// The assumption in `new` with the same key as `c` in `old`.
+fn same_input(old: &Model, new: &Model, c: CellId) -> Option<CellId> {
+    let key = &old.cell(c).key;
+    new.find(key).filter(|&n| new.cell(n).kind == Kind::Input)
 }

@@ -49,6 +49,15 @@ fn formula(e: &Expr) -> String {
         Expr::Sum(v) if v.is_empty() => "0".into(),
         Expr::Sum(v) => format!("({})", v.iter().map(formula).collect::<Vec<_>>().join("+")),
         Expr::IfGt(v) => format!("IF({}>{},{},{})", formula(&v[0]), formula(&v[1]), formula(&v[2]), formula(&v[3])),
+        Expr::IfErr(a, b) => format!("IFERROR({},{})", formula(a), formula(b)),
+        // Function 16 is PERCENTILE.INC; option 6 leaves errors out. It takes one range.
+        Expr::Quantile(q, v) => {
+            assert!(v.windows(2).all(|w| w[1].index() == w[0].index() + 1), "a quantile is taken over neighbouring rows");
+            match (v.first(), v.last()) {
+                (Some(a), Some(b)) => format!("_xlfn.AGGREGATE(16,6,{}:{},{q:?})", at(*a), at(*b)),
+                _ => "NA()".into(),
+            }
+        }
         Expr::Bin(op, a, b) => {
             let (a, b) = (formula(a), formula(b));
             match op {

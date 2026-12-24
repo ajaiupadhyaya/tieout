@@ -11,18 +11,18 @@ use tieout_models::{Row, Sheet, SheetId, Style as RowStyle};
 use crate::app::{App, Cursor, Hit, Message, Mode, place};
 use crate::desk::{Desk, GRID_GROWTH, GRID_RATES};
 use crate::theme::Theme;
-use crate::{digits, format, words};
+use crate::{deals, digits, format, words};
 
 pub const MIN: (u16, u16) = (100, 30);
 
-struct Pen<'a> {
-    buf: &'a mut Buffer,
-    t: Theme,
+pub(crate) struct Pen<'a> {
+    pub buf: &'a mut Buffer,
+    pub t: Theme,
 }
 
 impl Pen<'_> {
     /// Text from the left, cut with an ellipsis if it does not fit.
-    fn put(&mut self, x: u16, y: u16, w: u16, s: &str, style: Style) {
+    pub fn put(&mut self, x: u16, y: u16, w: u16, s: &str, style: Style) {
         let a = self.buf.area;
         if y < a.y || y >= a.bottom() || x < a.x || x >= a.right() || w == 0 {
             return;
@@ -37,7 +37,7 @@ impl Pen<'_> {
     }
     /// Text against the right edge of a column. Figures that do not fit become `#`,
     /// because a shortened figure would be a wrong one.
-    fn right(&mut self, x: u16, y: u16, w: u16, s: &str, style: Style) {
+    pub fn right(&mut self, x: u16, y: u16, w: u16, s: &str, style: Style) {
         let n = s.chars().count() as u16;
         if n > w {
             self.put(x, y, w, &"#".repeat(w as usize), style);
@@ -45,7 +45,7 @@ impl Pen<'_> {
             self.put(x + w - n, y, n, s, style);
         }
     }
-    fn fill(&mut self, r: Rect, style: Style) {
+    pub fn fill(&mut self, r: Rect, style: Style) {
         for y in r.top()..r.bottom() {
             for x in r.left()..r.right() {
                 if let Some(c) = self.buf.cell_mut((x, y)) {
@@ -55,11 +55,11 @@ impl Pen<'_> {
             }
         }
     }
-    fn rule(&mut self, x: u16, y: u16, w: u16) {
+    pub fn rule(&mut self, x: u16, y: u16, w: u16) {
         let s = self.t.rule();
         self.put(x, y, w, &"─".repeat(w as usize), s);
     }
-    fn heading(&mut self, x: u16, y: u16, w: u16, s: &str) {
+    pub fn heading(&mut self, x: u16, y: u16, w: u16, s: &str) {
         let style = self.t.accent().add_modifier(Modifier::BOLD);
         self.put(x, y, w, &s.to_uppercase(), style);
     }
@@ -109,6 +109,10 @@ pub fn draw(app: &mut App, f: &mut Frame) {
             SheetId::Value => value(app, &mut p, body),
             SheetId::Capital => capital(app, &mut p, body),
             SheetId::Filings | SheetId::Forecast => table(app, &mut p, body),
+            SheetId::Peers => deals::peers(app, &mut p, body),
+            SheetId::Buyout => deals::buyout(app, &mut p, body),
+            SheetId::Merger => deals::merger(app, &mut p, body),
+            SheetId::Range => deals::range(app, &mut p, body),
         };
         app.hits.extend(hits);
         status(app, &mut p, Rect { y: area.bottom() - 3, height: 1, ..body });
@@ -121,6 +125,7 @@ pub fn draw(app: &mut App, f: &mut Frame) {
         Mode::Notes => notes(app, &mut p, area),
         Mode::Compare => compare(app, &mut p, area),
         Mode::Command(t, i) => command(app, &mut p, area, t, *i),
+        Mode::Pick(t, i) => pick(app, &mut p, area, t, *i),
         Mode::Contact(t, q) => contact(app, &mut p, area, t, q),
         _ => {}
     }
@@ -179,6 +184,10 @@ fn footer(app: &mut App, p: &mut Pen, r: Rect) {
     let mut keys = match app.sheet {
         SheetId::Filings => vec!["↑↓←→ move", "i notes", "⏎ trace", "/ go", "? help"],
         SheetId::Forecast => vec!["u undo", "c case", "f fill", "- + nudge", "e type", "⏎ trace", "/ go", "? help"],
+        SheetId::Peers => vec!["←→ move", "/ go", "⏎ trace", "d drop", "a add", "? help"],
+        SheetId::Merger => vec!["- + nudge", "/ go", "⏎ trace", "e type", "a target", "? help"],
+        SheetId::Buyout => vec!["c case", "- + nudge", "/ go", "⏎ trace", "e type", "? help"],
+        SheetId::Range => vec!["↑↓ move", "c case", "⏎ trace", "/ go", "? help"],
         _ => vec!["u undo", "c case", "←→ nudge", "e type", "⏎ trace", "/ go", "? help"],
     };
     let room = r.right().saturating_sub(x) as usize;
@@ -260,11 +269,18 @@ fn figure_style(app: &App, d: &Desk, t: Theme, c: CellId, row: RowStyle) -> Styl
 }
 
 /// The first of several wordings that fits in block digits, or plain bold text.
-fn loud(p: &mut Pen, r: Rect, options: &[String], style: Style) {
+pub(crate) fn loud(p: &mut Pen, r: Rect, options: &[String], style: Style) {
     match options.iter().find(|s| digits::width(s).is_some_and(|w| w <= r.width)) {
         Some(s) => digits::draw(p.buf, r, s, style),
         None => p.put(r.x, r.y + 2, r.width, options.first().map_or("", |s| s), style.add_modifier(Modifier::BOLD)),
     }
+}
+
+/// The assumptions a figure lacks, if it lacks any.
+pub(crate) fn unknown(d: &Desk, of: CellId) -> Option<String> {
+    let m = d.subject.valued()?;
+    let missing: Vec<_> = m.missing_for(d.state(), of).iter().map(|&c| words::name(&m.model, c, None)).collect();
+    (!missing.is_empty()).then(|| format!("No source gave: {}. Type it in its row with e", missing.join(", ")))
 }
 
 /// Why there is no value, if there is none.
@@ -273,9 +289,8 @@ fn trouble(d: &Desk) -> Option<String> {
     if d.get(m.keys.value).is_finite() {
         return None;
     }
-    let missing: Vec<_> = m.missing(d.state()).iter().map(|&c| m.model.cell(c).label.clone()).collect();
-    if !missing.is_empty() {
-        return Some(format!("No source gave: {}. Type it with e", missing.join(", ")));
+    if let Some(s) = unknown(d, m.keys.value) {
+        return Some(s);
     }
     if d.get(m.keys.terminal_growth) >= d.get(m.keys.wacc) {
         return Some("Terminal growth must stay below the cost of capital".into());
@@ -400,7 +415,7 @@ fn value(app: &mut App, p: &mut Pen, r: Rect) -> Vec<(Rect, Hit)> {
 }
 
 /// Rows of single figures. Returns the row after the last one drawn.
-fn lines(app: &App, p: &mut Pen, r: Rect, rows: &[Row], range: std::ops::Range<usize>, cur: Cursor, hits: &mut Vec<(Rect, Hit)>) -> u16 {
+pub(crate) fn lines(app: &App, p: &mut Pen, r: Rect, rows: &[Row], range: std::ops::Range<usize>, cur: Cursor, hits: &mut Vec<(Rect, Hit)>) -> u16 {
     let (d, t) = (app.desk.as_ref().unwrap(), p.t);
     let mut y = r.y;
     for i in range {
@@ -549,7 +564,7 @@ fn capital(app: &App, p: &mut Pen, r: Rect) -> Vec<(Rect, Hit)> {
 }
 
 /// The first row to show so that `at` is visible and its heading if possible.
-fn scroll(at: usize, len: usize, room: usize) -> usize {
+pub(crate) fn scroll(at: usize, len: usize, room: usize) -> usize {
     if len <= room { 0 } else { (at + 3).saturating_sub(room).min(len - room) }
 }
 
@@ -599,7 +614,6 @@ fn table(app: &mut App, p: &mut Pen, r: Rect) -> Vec<(Rect, Hit)> {
     {
         let app = &*app;
         let d = app.desk.as_ref().unwrap();
-        let m = &d.book().model;
         let at = |i: usize| r.x + label + (i - cur.left) as u16 * cw;
         let cols = cur.left..columns.len().min(cur.left + shown);
 
@@ -638,51 +652,64 @@ fn table(app: &mut App, p: &mut Pen, r: Rect) -> Vec<(Rect, Hit)> {
             p.put(r.right() - 1, head + 1, 1, "›", t.accent());
         }
 
-        for (n, i) in (cur.top..rows.len()).take(room).enumerate() {
-            let (row, y) = (&rows[i], top + n as u16);
-            if row.style == RowStyle::Heading {
-                p.heading(r.x + 1, y, label - 2, &row.label);
-                if n == 0 || i == 0 || rows[i].label == "Income statement" {
-                    p.put(r.x + label - 13, y, 12, "US$ millions", t.quiet());
-                }
-                continue;
-            }
-            let on = i == cur.row;
-            let mut style = match row.style {
-                RowStyle::Total => t.strong(),
-                RowStyle::Ratio => t.quiet(),
-                _ => t.text(),
-            };
-            if on {
-                p.fill(Rect { x: r.x, y, width: r.width, height: 1 }, t.raised(t.text()));
-                p.put(r.x, y, 1, "›", t.raised(t.accent()));
-                style = t.raised(style);
-            }
-            p.put(r.x + 2, y, label - 3, &row.label, style);
-            hits.push((Rect { x: r.x, y, width: label, height: 1 }, Hit::Cell(i, cur.col)));
-            for j in cols.clone() {
-                hits.push((Rect { x: at(j), y, width: cw, height: 1 }, Hit::Cell(i, j)));
-                let here = on && j == cur.col;
-                let Some(c) = row.cells.get(j).copied().flatten() else {
-                    p.right(at(j), y, cw, if here { " · " } else { "· " }, if here { t.cursor() } else if on { t.raised(t.rule()) } else { t.rule() });
-                    continue;
-                };
-                let mut s = figure_style(app, d, t, c, row.style);
-                if on {
-                    s = t.raised(s);
-                }
-                if here {
-                    s = t.cursor();
-                }
-                let mark = if d.is_changed(c) { "•" } else { "" };
-                // Brackets hang into the margin so that digits line up.
-                let v = format::grid(m.cell(c).unit, d.get(c));
-                let tail = if v.ends_with(')') { "" } else { " " };
-                p.right(at(j), y, cw, &format!("{mark}{v}{tail}"), s);
-            }
-        }
+        let places: Vec<_> = cols.clone().map(|i| (i, at(i), cw)).collect();
+        body(app, p, Rect { y: top, height: room as u16, ..r }, rows, cur.top..rows.len(), label, &places, cur, &mut hits);
     }
     hits
+}
+
+/// Rows with a figure in each column. A row with a single figure shows it in the first.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn body(app: &App, p: &mut Pen, r: Rect, rows: &[Row], range: std::ops::Range<usize>, label: u16, cols: &[(usize, u16, u16)], cur: Cursor, hits: &mut Vec<(Rect, Hit)>) {
+    let (d, t) = (app.desk.as_ref().unwrap(), p.t);
+    let m = &d.book().model;
+    for (n, i) in range.take(r.height as usize).enumerate() {
+        let (row, y) = (&rows[i], r.y + n as u16);
+        if row.style == RowStyle::Heading {
+            p.heading(r.x + 1, y, label - 2, &row.label);
+            if row.label.chars().count() + 14 < label as usize && (n == 0 || i == 0 || row.label == "Income statement") {
+                p.put(r.x + label - 13, y, 12, "US$ millions", t.quiet());
+            }
+            continue;
+        }
+        let on = i == cur.row;
+        let mut style = match row.style {
+            RowStyle::Total => t.strong(),
+            RowStyle::Ratio => t.quiet(),
+            _ => t.text(),
+        };
+        if on {
+            p.fill(Rect { x: r.x, y, width: r.width, height: 1 }, t.raised(t.text()));
+            p.put(r.x, y, 1, "›", t.raised(t.accent()));
+            style = t.raised(style);
+        }
+        p.put(r.x + 2, y, label - 3, &row.label, style);
+        hits.push((Rect { x: r.x, y, width: label, height: 1 }, Hit::Cell(i, cur.col)));
+        for (n, &(j, x, w)) in cols.iter().enumerate() {
+            let single = row.cells.len() == 1;
+            if single && n > 0 {
+                break;
+            }
+            hits.push((Rect { x, y, width: w, height: 1 }, Hit::Cell(i, j)));
+            let here = on && (j == cur.col || single);
+            let Some(c) = (if single { row.cells[0] } else { row.cells.get(j).copied().flatten() }) else {
+                p.right(x, y, w, if here { " · " } else { "· " }, if here { t.cursor() } else if on { t.raised(t.rule()) } else { t.rule() });
+                continue;
+            };
+            let mut s = figure_style(app, d, t, c, row.style);
+            if on {
+                s = t.raised(s);
+            }
+            if here {
+                s = t.cursor();
+            }
+            let mark = if d.is_changed(c) { "•" } else { "" };
+            // Brackets hang into the margin so that digits line up.
+            let v = format::grid(m.cell(c).unit, d.get(c));
+            let tail = if v.ends_with(')') { "" } else { " " };
+            p.right(x, y, w, &format!("{mark}{v}{tail}"), s);
+        }
+    }
 }
 
 /// Whether the statements in one column agree with themselves.
@@ -858,6 +885,9 @@ fn help(app: &App, p: &mut Pen, area: Rect) {
             ("x", "export to Excel, formulas included"),
         ]);
     }
+    if valued {
+        keys.push(("a  d", "add a peer or choose a target; drop a peer"));
+    }
     keys.extend([
         ("i", "notes on this company and its data"),
         ("/", "go to a company, screen, line or case"),
@@ -951,6 +981,28 @@ fn command(app: &App, p: &mut Pen, area: Rect, text: &str, at: usize) {
     p.put(r.x, r.y, r.width, &format!("{text}▏"), t.strong());
     if text.is_empty() {
         p.put(r.x + 2, r.y, r.width - 2, "a ticker, a screen, a line or a case", t.quiet());
+    }
+    let skip = (at + 1).saturating_sub(room);
+    for (n, (s, _)) in found.iter().enumerate().skip(skip).take(room) {
+        let y = r.y + 1 + (n - skip) as u16;
+        let on = n == at;
+        if on {
+            p.put(r.x, y, 1, "›", t.accent());
+        }
+        p.put(r.x + 2, y, r.width - 2, s, if on { t.strong() } else { t.quiet() });
+    }
+}
+
+fn pick(app: &App, p: &mut Pen, area: Rect, text: &str, at: usize) {
+    let t = p.t;
+    let found = app.companies(text);
+    let room = 8usize;
+    let r = Rect { x: area.x + (area.width - 72) / 2, y: area.y + 5, width: 72, height: (found.len().min(room) as u16 + 5).max(6) };
+    let r = p.panel(r, if app.sheet == SheetId::Merger { "Company to buy" } else { "Add a peer" });
+    p.put(r.x, r.y, r.width, &format!("{text}▏"), t.strong());
+    if text.is_empty() {
+        p.put(r.x + 2, r.y, r.width - 2, "a ticker or a name", t.quiet());
+        return;
     }
     let skip = (at + 1).saturating_sub(room);
     for (n, (s, _)) in found.iter().enumerate().skip(skip).take(room) {

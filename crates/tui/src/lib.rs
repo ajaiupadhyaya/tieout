@@ -1,6 +1,7 @@
 //! The terminal app. Holds no finance: it edits, traces and draws a model.
 
 mod app;
+mod deals;
 mod desk;
 pub mod digits;
 pub mod format;

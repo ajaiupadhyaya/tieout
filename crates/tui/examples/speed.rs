@@ -10,7 +10,7 @@ use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use tieout_data::Statements;
-use tieout_models::{CompanyModel, Options};
+use tieout_models::{CompanyModel, Options, Party};
 use tieout_tui::{App, Failure, Opened, Settings, Source, Subject};
 
 struct Fixtures;
@@ -19,7 +19,13 @@ impl Source for Fixtures {
         let company = common::company(t);
         let statements = Statements::from_company(&company, 10).unwrap();
         let model = CompanyModel::build(&company, &statements, &common::market(93.59), &Options::default()).unwrap();
-        Ok(Opened { subject: Subject::Valued(model), company, statements, origin: String::new() })
+        Ok(Opened { subject: Subject::Valued(model), company, statements, market: common::market(93.59), origin: String::new() })
+    }
+    fn suggest(&self, _: &tieout_data::Company, _: f64) -> Vec<String> {
+        ["NUE", "DAL", "UNP", "HD", "NFLX", "CAT"].map(String::from).to_vec()
+    }
+    fn party(&self, t: &str) -> Result<Party, Failure> {
+        Ok(Party::from_model(&common::build(t, 60.0)))
     }
     fn known(&self) -> Vec<(String, String)> {
         vec![]
@@ -74,4 +80,38 @@ fn main() {
             .collect();
         report(&format!("key press to finished frame, {w} × {h}"), t);
     }
+
+    // The buyout, with six peers and a target in the same model.
+    let mut app = App::new(Arc::new(Fixtures), Settings { motion: true, ..Settings::plain() });
+    app.open("KO");
+    app.finish_loading();
+    let mut term = Terminal::new(TestBackend::new(140, 40)).unwrap();
+    for (key, what) in [('6', "buyout: key press to finished frame"), ('8', "range of values: case change to finished frame")] {
+        app.on_key(KeyEvent::new(KeyCode::Char('5'), KeyModifiers::NONE));
+        app.finish_loading();
+        app.on_key(KeyEvent::new(KeyCode::Char(key), KeyModifiers::NONE));
+        term.draw(|f| app.draw(f)).unwrap();
+        let t = (0..500)
+            .map(|i| {
+                let t = Instant::now();
+                let k = if key == '8' { KeyCode::Char('c') } else if i % 2 == 0 { KeyCode::Right } else { KeyCode::Left };
+                app.on_key(KeyEvent::new(k, KeyModifiers::NONE));
+                term.draw(|f| app.draw(f)).unwrap();
+                t.elapsed().as_secs_f64()
+            })
+            .collect();
+        report(what, t);
+    }
+    let parties: Vec<Party> = Fixtures.suggest(&common::company("KO"), 1.0).iter().map(|t| Party::from_model(&common::build(t, 60.0))).collect();
+    let (company, o) = (common::company("KO"), Options { target: parties.first().cloned(), peers: parties, ..Default::default() });
+    let statements = Statements::from_company(&company, 10).unwrap();
+    let mut cells = 0;
+    let t = (0..100)
+        .map(|_| {
+            let t = Instant::now();
+            cells = CompanyModel::build(&company, &statements, &common::market(93.59), &o).unwrap().model.ids().count();
+            t.elapsed().as_secs_f64()
+        })
+        .collect();
+    report(&format!("whole model rebuilt with six peers, {cells} cells"), t);
 }

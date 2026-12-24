@@ -7,6 +7,8 @@ use crate::history::{OPERATING_ASSETS, OPERATING_LIABILITIES};
 
 pub(crate) struct Plan {
     pub labels: Vec<String>,
+    /// Name of the year after the last one.
+    pub next_label: String,
     pub growth_shift: CellId,
     pub margin_shift: CellId,
     pub terminal_growth: CellId,
@@ -42,13 +44,37 @@ impl Work<'_> {
         let rf = self.market.curve.as_ref().map(|c| c.value.at(10.0));
         let long_run = rf.map_or(0.025, |r| r.min(0.025)).max(0.0);
         let n = o.years.unwrap_or(if average > 0.10 { 10 } else { 5 }).clamp(3, 15);
-        let labels: Vec<String> = (0..n as i32).map(|i| format!("FY{:02}E", (first_year + i).rem_euclid(100))).collect();
+        let label = |i: i32| format!("FY{:02}E", (first_year + i).rem_euclid(100));
+        let labels: Vec<String> = (0..n as i32).map(label).collect();
 
         let terminal_growth = self.input("TerminalGrowth", None, "Terminal growth", Percent, "default: 2.5%, or the risk-free rate if lower", long_run);
         let growth_shift = self.input("GrowthShift", None, "Growth, every year", Percent, "added to growth in every forecast year", 0.0);
         let margin_shift = self.input("MarginShift", None, "Margin, every year", Percent, "added to operating margin in every forecast year", 0.0);
 
-        let costs = [Line::CostOfRevenue, Line::Sga, Line::ResearchDevelopment, Line::OtherOperating];
+        // Companies change how they split their costs, so every ratio has to come from the
+        // same years on the same split, or a line would be counted twice or not at all.
+        let named: Vec<Line> = [Line::CostOfRevenue, Line::Sga, Line::ResearchDevelopment].into_iter().filter(|&l| self.line(l, &last).is_some()).collect();
+        let split = |w: &Self, c| -> Option<Vec<f64>> {
+            let revenue = w.past(Line::Revenue, c).filter(|r| *r > 0.0)?;
+            let mut v = named.iter().map(|&l| Some(w.past(l, c)? / revenue)).collect::<Option<Vec<f64>>>()?;
+            let rest = 1.0 - w.past(Line::OperatingIncome, c)? / revenue - v.iter().sum::<f64>();
+            v.push(rest);
+            Some(v)
+        };
+        let years = self.recent(3);
+        let asked = years.len();
+        let splits: Vec<(String, Vec<f64>)> = years.into_iter().filter_map(|c| Some((self.label(c), split(self, c)?))).collect();
+        let mean_split = |n: usize| if splits.is_empty() { f64::NAN } else { splits.iter().map(|s| s.1[n]).sum::<f64>() / splits.len() as f64 };
+        let cost_note = match splits.len() {
+            0 => "no source gives operating profit; type a value".to_string(),
+            n if n < asked => format!("default: average of {}, the recent years that give operating profit and the same lines", splits.iter().map(|s| s.0.as_str()).collect::<Vec<_>>().join(" and ")),
+            _ => AVERAGE.to_string(),
+        };
+        let mut costs: Vec<(usize, Line)> = named.iter().copied().enumerate().collect();
+        if self.line(Line::OtherOperating, &last).is_some() || splits.is_empty() || mean_split(named.len()).abs() > 1e-6 {
+            costs.push((named.len(), Line::OtherOperating));
+        }
+        let has_other = costs.len() > named.len();
         let share = |w: &Self, l: Line| w.mean_share(l, Line::Revenue);
         // In the first year, the months already reported count as they are.
         let ytd = self.s.year_to_date();
@@ -57,6 +83,11 @@ impl Work<'_> {
             let average = share(w, l)?;
             let so_far = ytd.and_then(|c| Some(w.past(l, c)? / w.past(Line::Revenue, c)?)).filter(|x| x.is_finite());
             Some(so_far.map_or(average, |x| x * known + average * (1.0 - known)))
+        };
+        let split_so_far = ytd.and_then(|c| split(self, c));
+        let cost_rate = |n: usize, i: usize| match &split_so_far {
+            Some(s) if i == 0 => s[n] * known + mean_split(n) * (1.0 - known),
+            _ => mean_split(n),
         };
         let rate_for = |w: &Self, l: Line, i: usize| if i == 0 { first_share(w, l) } else { share(w, l) }.unwrap_or(0.0);
         let rate_note = |i: usize| if i == 0 && ytd.is_some() { "default: the months already reported as they are, and the three-year average for the rest" } else { AVERAGE };
@@ -145,12 +176,9 @@ impl Work<'_> {
             let r0 = self.line(Line::Revenue, &open).unwrap();
             let rev = self.formula(Line::Revenue.key(), here, Line::Revenue.label(), Money, "", r0 * (1.0 + g + growth_shift));
             let mut spent = vec![];
-            for l in costs {
-                if !has(self, l) {
-                    continue;
-                }
+            for &(n, l) in &costs {
                 let key = format!("{}Rate", l.key());
-                let r = self.input(&key, here, &format!("{} ÷ revenue", l.label()), Percent, rate_note(i), rate_for(self, l, i));
+                let r = self.input(&key, here, &format!("{} ÷ revenue", l.label()), Percent, if i == 0 && split_so_far.is_some() && !splits.is_empty() { rate_note(0) } else { &cost_note }, cost_rate(n, i));
                 let e = if l == Line::OtherOperating { rev * (r - margin_shift) } else { rev * r };
                 let c = self.formula(l.key(), here, l.label(), Money, "", e);
                 spent.push(c);
@@ -183,7 +211,7 @@ impl Work<'_> {
                 let extra = self.formula("ExtraDepreciation", here, "Depreciation beyond past share", Money, "forecast depreciation and amortization, less the share of revenue already in the cost ratios", da - rev * r);
                 e = e - extra;
             }
-            if !has(self, Line::OtherOperating) {
+            if !has_other {
                 e = e + rev * margin_shift;
             }
             let oi = self.formula(Line::OperatingIncome.key(), here, Line::OperatingIncome.label(), Money, "", e);
@@ -304,7 +332,7 @@ impl Work<'_> {
             self.ratios(p, Some(&open.clone()));
             open = p.clone();
         }
-        Plan { labels, growth_shift, margin_shift, terminal_growth, minority, terminal_tax }
+        Plan { labels, next_label: label(n as i32), growth_shift, margin_shift, terminal_growth, minority, terminal_tax }
     }
 
     fn net_operating_assets_only(&mut self, p: &str) {

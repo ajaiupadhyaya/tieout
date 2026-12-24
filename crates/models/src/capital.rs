@@ -1,7 +1,7 @@
 use tieout_data::Line;
 use tieout_engine::{CellId, Expr, Unit, if_gt};
 
-use crate::company::Work;
+use crate::company::{Work, dated};
 
 pub(crate) struct Capital {
     pub price: CellId,
@@ -22,10 +22,6 @@ impl Work<'_> {
     pub fn capital(&mut self) -> Capital {
         use Unit::*;
         let m = self.market;
-        let dated = |source: &str, d: Option<chrono::NaiveDate>, stale: bool| {
-            let when = d.map(|d| format!(", {}", d.format("%-d %b %Y"))).unwrap_or_default();
-            format!("{source}{when}{}", if stale { " (old copy; the source could not be reached)" } else { "" })
-        };
         const GAP: &str = "no source available; type a value";
         let price = self.observed(
             "Price", "Share price", PerShare, m.quote.as_ref().map(|q| q.value.price),

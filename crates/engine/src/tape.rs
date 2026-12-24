@@ -13,6 +13,19 @@ pub(crate) enum Op {
     Max,
     Pow,
     IfGt,
+    IfErr,
+    /// Over the `b` registers from `a` on, at the quantile held in `c`.
+    Quantile,
+}
+
+/// Where a quantile falls among the figures that are not errors: the two registers
+/// it lies between, and how far along.
+fn order_statistics(r: &[f64], from: usize, n: usize, q: f64) -> Option<(usize, usize, f64)> {
+    let mut v: Vec<usize> = (from..from + n).filter(|&i| !r[i].is_nan()).collect();
+    v.sort_by(|&a, &b| r[a].total_cmp(&r[b]));
+    let at = q * v.len().checked_sub(1)? as f64;
+    let low = at.floor() as usize;
+    Some((v[low], v[(low + 1).min(v.len() - 1)], at - low as f64))
 }
 
 /// One instruction. Operands and result are register indices.
@@ -29,6 +42,11 @@ pub(crate) struct Ins {
 impl Ins {
     #[inline(always)]
     pub fn run(&self, r: &mut [f64]) {
+        if self.op == Op::Quantile {
+            let at = order_statistics(r, self.a as usize, self.b as usize, r[self.c as usize]);
+            r[self.out as usize] = at.map_or(f64::NAN, |(lo, hi, w)| r[lo] + w * (r[hi] - r[lo]));
+            return;
+        }
         let a = r[self.a as usize];
         let b = r[self.b as usize];
         r[self.out as usize] = match self.op {
@@ -61,6 +79,10 @@ impl Ins {
                     r[self.d as usize]
                 }
             }
+            Op::IfErr => {
+                if a.is_nan() { b } else { a }
+            }
+            Op::Quantile => unreachable!("handled above"),
         };
     }
 
@@ -69,6 +91,13 @@ impl Ins {
     pub fn pull(&self, r: &[f64], g: &mut [f64]) {
         let o = g[self.out as usize];
         if o == 0.0 {
+            return;
+        }
+        if self.op == Op::Quantile {
+            if let Some((lo, hi, w)) = order_statistics(r, self.a as usize, self.b as usize, r[self.c as usize]) {
+                g[lo] += o * (1.0 - w);
+                g[hi] += o * w;
+            }
             return;
         }
         let (ia, ib) = (self.a as usize, self.b as usize);
@@ -102,6 +131,8 @@ impl Ins {
                 }
             }
             Op::IfGt => g[if a > b { self.c } else { self.d } as usize] += o,
+            Op::IfErr => g[if a.is_nan() { ib } else { ia }] += o,
+            Op::Quantile => unreachable!("handled above"),
         }
     }
 }
@@ -173,6 +204,20 @@ impl Compiler {
             Expr::IfGt(v) => {
                 let r = [0, 1, 2, 3].map(|i| self.operand(&v[i]));
                 (Op::IfGt, r)
+            }
+            Expr::IfErr(a, b) => {
+                let (a, b) = (self.operand(a), self.operand(b));
+                (Op::IfErr, [a, b, a, a])
+            }
+            Expr::Quantile(q, v) => {
+                // The instruction reads a run of neighbouring registers.
+                let q = self.slot(*q);
+                let from = self.regs.len() as u32;
+                self.regs.resize(self.regs.len() + v.len(), 0.0);
+                for (i, c) in v.iter().enumerate() {
+                    self.push(Op::Copy, [c.0; 4], from + i as u32);
+                }
+                (Op::Quantile, [from, v.len() as u32, q, q])
             }
         };
         let out = self.slot(0.0);
