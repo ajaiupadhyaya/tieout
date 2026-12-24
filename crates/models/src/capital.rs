@@ -1,5 +1,5 @@
 use tieout_data::Line;
-use tieout_engine::{CellId, Expr, Unit, if_gt};
+use tieout_engine::{CellId, Expr, Unit, if_gt, max};
 
 use crate::company::{Work, dated};
 
@@ -120,6 +120,8 @@ impl Work<'_> {
         self.five_factors(risk_free);
 
         // Rating from interest coverage.
+        self.rating_scale();
+        let most = self.given("CoverCap", None, "Most that interest cover can count", Multiple, "beyond this, more cover says nothing more", 100.0);
         let ebit = self.line(Line::OperatingIncome, "LTM");
         let note = match interest {
             Some(_) if self.line(Line::InterestExpense, "LTM").is_some() => "last twelve months",
@@ -132,19 +134,19 @@ impl Work<'_> {
             Some(e) => {
                 let i = self.formula("CoverageInterest", None, "Interest for coverage", Money, note, interest);
                 known = Some((i, e));
-                self.formula("InterestCoverage", None, "Interest coverage", Multiple, "operating income over interest, last twelve months; capped at 100, and n/a on a loss with no interest to pay", crate::credit::cover(e, i))
+                self.formula("InterestCoverage", None, "Interest coverage", Multiple, "operating income over interest, last twelve months; capped at 100, and n/a on a loss with no interest to pay", crate::credit::cover(e, i, most))
             }
             None => self.input("InterestCoverage", None, "Interest coverage", Multiple, GAP, f64::NAN),
         };
         let spread = match &m.spreads {
             Some(t) => {
-                let rows = &t.value.rows;
+                let lowest = self.scale.as_ref().expect("it was read above").0[0];
                 // Without a ratio, which means a loss and no debt, the lowest rating. It weighs nothing then.
                 let known = match known {
-                    Some((i, e)) => if_gt(i, 0.0, coverage, if_gt(e, 0.0, coverage, rows[0].0)),
+                    Some((i, e)) => if_gt(max(i, e), 0.0, coverage, lowest),
                     None => coverage.into(),
                 };
-                let e = rows[1..].iter().fold(Expr::Num(rows[0].2), |below, r| if_gt(known.clone(), r.0 - 1e-9, r.2, below));
+                let e = self.spread_at(known).expect("there is a scale");
                 let note = format!("rating implied by coverage, {}", dated(&t.source, t.as_of, t.stale));
                 self.formula("DebtSpread", None, "Default spread", Percent, &note, e)
             }
@@ -171,6 +173,15 @@ impl Work<'_> {
             debt_rate_guess: base + 0.01,
             rough_wacc: base + m.equity_premium.as_ref().map_or(0.045, |e| e.value) * m.industry.as_ref().map_or(1.0, |i| i.value.unlevered_beta),
         }
+    }
+
+    /// The table that turns interest cover into a rating and a spread.
+    fn rating_scale(&mut self) {
+        let Some(t) = &self.market.spreads else { return };
+        let note = dated(&t.source, t.as_of, t.stale);
+        let floors = t.value.rows.iter().map(|r| self.given("RatingFloor", Some(&r.1), "Interest cover from", Unit::Multiple, &note, r.0)).collect();
+        let spreads = t.value.rows.iter().map(|r| self.given("RatingSpread", Some(&r.1), "Spread", Unit::Percent, &note, r.2)).collect();
+        self.scale = Some((floors, spreads));
     }
 
     /// Another estimate of the cost of equity, for comparison.

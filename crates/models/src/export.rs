@@ -1,10 +1,13 @@
 //! The model as a workbook a person can read, change and check: a tab for each screen,
 //! every figure in one place, and every formula live.
 
+mod cases;
 mod formula;
 mod place;
+mod tables;
 
-use std::collections::HashMap;
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
 use std::io::{Cursor, Read, Write};
 
 use rust_xlsxwriter::{
@@ -13,10 +16,11 @@ use rust_xlsxwriter::{
 };
 use tieout_engine::{CellId, Expr, Kind, State, Unit};
 
+use crate::cases::Case;
 use crate::company::CompanyModel;
 use crate::layout::{SheetId, Style};
-use formula::{Spot, Writer, letters};
-use place::{FIRST, HEAD, Places, place};
+use formula::{Refs, Spot, Writer, letters, reads, shape};
+use place::{CASES, FIRST, HEAD, INTEREST, PASSES, Places, Table, WORKINGS, place};
 
 #[derive(Debug)]
 pub struct ExportError(pub String);
@@ -53,16 +57,20 @@ const PALE: u32 = 0xFFF5D6;
 /// Behind a forecast.
 const BAND: u32 = 0xF5F3EE;
 const LIGHT: u32 = 0xD9A37A;
+const RED: u32 = 0xC00000;
+/// Beside an assumption that is not typed where it is used.
+const BY_CASE: &str = "by case: change it on the Cases tab";
+const PASS: &str = "all pass";
+const FAIL: &str = "look at the Summary";
 /// Column of the range tab where the figures behind its chart begin.
 const DRAWN: u16 = 11;
 
-/// How far the sensitivity tables step away from the plan, in the discount rate and in growth.
-const STEPS: [f64; 5] = [-0.01, -0.005, 0.0, 0.005, 0.01];
-/// Rows the two sensitivity tables take up, with their headings and a gap.
-const FLOW_ROWS: u32 = 10;
-const SOLD_ROWS: u32 = 5;
-/// Assets may differ from claims by what the filed statements were rounded to.
-const ROUNDING: f64 = 5e6;
+/// Money and shares are held in millions, as they are shown.
+const MILLION: f64 = 1e6;
+/// In millions. Assets may differ from claims by what the filed statements were rounded to.
+const ROUNDING: f64 = 5.0;
+/// In millions: a dollar. What is exact in theory is out by less than this in a computer.
+const NOTHING: f64 = 1e-6;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum Ink {
@@ -80,6 +88,36 @@ struct Look {
     ink: Ink,
     style: Style,
     forecast: bool,
+    /// Its formula is not that of its neighbours.
+    odd: bool,
+}
+
+/// The formula of one cell as text.
+#[derive(Clone)]
+struct Text {
+    text: String,
+    /// Taken from another tab as it is.
+    link: bool,
+    odd: bool,
+}
+
+/// A formula and where it goes.
+struct Line<'e> {
+    at: Spot,
+    expr: Cow<'e, Expr>,
+    /// Only another cell, shown again.
+    link: bool,
+}
+
+/// A test of the model by itself.
+struct Check {
+    label: &'static str,
+    /// With `ROOM` where the most it may be out goes.
+    text: String,
+    /// `None` when there is nothing to compare.
+    ok: Option<bool>,
+    /// In millions.
+    room: Option<f64>,
 }
 
 /// A table Excel fills by running the model again. It has no formula text of its own.
@@ -93,18 +131,24 @@ struct DataTable {
 
 struct Export<'a> {
     m: &'a CompanyModel,
+    /// The case on show.
     s: &'a State,
+    cases: &'a [Case],
+    live: usize,
+    /// The cases as the app opens with them, and as they would be around the base case as it is now.
+    opened: [Vec<Case>; 2],
+    layout: cases::Layout,
     places: Places,
     names: Vec<&'static str>,
     looks: HashMap<Look, Format>,
     /// Whether money needs a decimal to be worth reading in millions.
     small: bool,
     tables: Vec<DataTable>,
-    /// What the sensitivity tables vary: a cell beside each lever, added wherever a formula uses the lever.
-    /// Excel changes it while it fills a table, so nothing the table shows may depend on the lever itself.
-    steps: HashMap<CellId, Spot>,
-    /// The switch that clears an error caught in a loop, once the summary has placed it.
-    breaker: Option<String>,
+    grids: Vec<tables::Placed>,
+    /// What the tables vary: cells beside each lever, added wherever a formula uses the lever.
+    steps: HashMap<CellId, Vec<Spot>>,
+    /// The cell that sums up the checks, once the summary has placed it, and whether they all pass.
+    verdict: (Spot, bool),
 }
 
 fn color(c: u32) -> Color {
@@ -128,6 +172,8 @@ fn said(unit: Unit, x: f64) -> String {
         Unit::Multiple => format!("{x:.1}x"),
         Unit::Days => format!("{x:.1}"),
         Unit::Number => format!("{x:.2}"),
+        Unit::Switch => format!("{x:.0}"),
+        Unit::Date => crate::timing::from_serial(x).map_or("missing".into(), |d| d.format("%-d %b %Y").to_string()),
     }
 }
 
@@ -154,6 +200,11 @@ fn dress(chart: &mut Chart) {
     chart.chart_area().set_format(ChartFormat::new().set_no_border());
 }
 
+/// A figure as the workbook holds it.
+fn held(unit: Unit, x: f64) -> f64 {
+    if matches!(unit, Unit::Money | Unit::Shares) { x / MILLION } else { x }
+}
+
 /// A formula with the answer the engine has, so that the file reads right before it is recalculated.
 fn live(text: String, v: f64) -> Formula {
     Formula::new(text).set_result(if v.is_finite() { format!("{v:?}") } else { "#N/A".into() })
@@ -170,14 +221,16 @@ impl Export<'_> {
 
     fn number(&self, unit: Unit) -> &'static str {
         match unit {
-            Unit::Money if self.small => "#,##0.0,,_);(#,##0.0,,);\"–\"_)",
-            Unit::Money => "#,##0,,_);(#,##0,,);\"–\"_)",
-            Unit::Shares => "#,##0.0,,_);(#,##0.0,,);\"–\"_)",
+            Unit::Money if self.small => "#,##0.0_);(#,##0.0);\"–\"_)",
+            Unit::Money => "#,##0_);(#,##0);\"–\"_)",
+            Unit::Shares => "#,##0.0_);(#,##0.0);\"–\"_)",
             Unit::Percent => "0.0%_);(0.0%);\"–\"_)",
             Unit::Multiple => "0.0\"x\"_);(0.0\"x\");\"–\"_)",
             Unit::PerShare => "$#,##0.00_);($#,##0.00);\"–\"_)",
             Unit::Days => "0.0_);(0.0);\"–\"_)",
             Unit::Number => "0.00_);(0.00);\"–\"_)",
+            Unit::Switch => "0_)",
+            Unit::Date => "d mmm yyyy",
         }
     }
 
@@ -200,58 +253,242 @@ impl Export<'_> {
             Style::Ratio => f = f.set_italic(),
             _ => {}
         }
+        if l.odd {
+            f = f.set_border_left(FormatBorder::Dotted).set_border_left_color(color(AMBER));
+        }
         self.looks.insert(l, f.clone());
         f
     }
 
-    fn text(&self, here: usize, e: &Expr) -> String {
-        Writer { at: &|c| self.places.home[&c], names: &self.names, here, plus: &|c| self.steps.get(&c).copied() }.text(e)
+    /// The formulas of neighbouring cells, each written so that it can be copied to the next: what
+    /// they all read has dollars, and what moves along with them has none. Beside each is the same
+    /// formula by distance, which is equal for two cells that hold one formula.
+    fn copies(&self, lines: &[Line], at: &dyn Fn(Spot, CellId) -> Spot, down: bool, table: bool) -> Vec<(String, String)> {
+        let step = |s: Spot| if down { Spot { row: s.row + 1, ..s } } else { Spot { col: s.col + 1, ..s } };
+        let known: Vec<(String, Vec<CellId>, Vec<Spot>)> = lines
+            .iter()
+            .map(|l| {
+                let ids = reads(&l.expr);
+                let spots = ids.iter().map(|&c| at(l.at, c)).collect();
+                (shape(&l.expr), ids, spots)
+            })
+            .collect();
+        let mut out = vec![];
+        let mut from = 0;
+        while from < lines.len() {
+            // A figure on its own is the same for every year, even where no neighbour shows it.
+            let mut fixed: Vec<bool> = known[from].1.iter().map(|c| table && self.places.single.contains(c)).collect();
+            let mut to = from + 1;
+            while to < lines.len() && lines[to].at == step(lines[to - 1].at) && known[to].0 == known[from].0 {
+                // Each cell read has to stay or to move along, and to go on doing so.
+                let pairs = known[to - 1].2.iter().zip(&known[to].2);
+                let Some(stays) = pairs.map(|(a, b)| if a == b { Some(true) } else { (step(*a) == *b).then_some(false) }).collect::<Option<Vec<bool>>>() else { break };
+                if to > from + 1 && stays != fixed {
+                    break;
+                }
+                fixed = stays;
+                to += 1;
+            }
+            for l in &lines[from..to] {
+                let write = |refs: Refs| {
+                    let none = |_: CellId| vec![];
+                    let steps = |c: CellId| self.steps.get(&c).cloned().unwrap_or_default();
+                    let place = |c: CellId| at(l.at, c);
+                    Writer { at: &place, names: &self.names, here: l.at.sheet, plus: if l.link { &none } else { &steps }, refs, seen: Default::default() }.text(&l.expr)
+                };
+                out.push((write(Refs::Held(&fixed)), write(Refs::From(l.at, &fixed))));
+            }
+            from = to;
+        }
+        out
+    }
+
+    /// Where a row of years turns from formulas to typed numbers, or back. An assumption shows
+    /// that by its colour, and what a company files changes with the years.
+    fn breaks(&self, rows: &[place::Row], sheet: usize, texts: &HashMap<(u32, u16), Text>) -> HashSet<(u32, u16)> {
+        let mut out = HashSet::new();
+        if self.page_of(SheetId::Filings).map(|i| i + FIRST) == Some(sheet) {
+            return out;
+        }
+        for r in rows.iter().filter(|r| r.table == Table::Years) {
+            // A formula, or a typed number that is not an assumption, or neither.
+            let sort = |col: u16, c: CellId| match texts.contains_key(&(r.row, col)) {
+                true => Some(true),
+                false => (self.m.model.cell(c).kind != Kind::Input).then_some(false),
+            };
+            for &(col, c) in &r.cells {
+                let left = r.cells.iter().find(|x| x.0 + 1 == col);
+                if let Some((a, b)) = left.and_then(|&(l, x)| sort(l, x)).zip(sort(col, c)) {
+                    if a != b {
+                        out.insert((r.row, col));
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Every formula of a page. A cell that breaks the run of its row, or stands apart from all
+    /// its neighbours in a table of companies, is marked.
+    fn texts(&self, rows: &[place::Row], sheet: usize) -> HashMap<(u32, u16), Text> {
+        let timed: HashSet<u32> = rows.iter().filter(|r| r.table == Table::Years).map(|r| r.row).collect();
+        // The cell that closes a loop is read from the last pass.
+        let at = |here: Spot, c: CellId| match self.places.members.get(&c) {
+            Some(m) if m.closes && self.places.home[&c] == here => Spot { sheet: self.interest(), row: self.places.groups[m.group].line(PASSES - 1, m.line), col: m.col },
+            // What differs by case is read from the case in use.
+            _ if self.places.home[&c] == here && self.layout.live.contains_key(&c) => self.layout.live[&c],
+            _ => self.nearest(here, c, timed.contains(&here.row)),
+        };
+        let line = |row: &place::Row, col: u16, c: CellId| {
+            let here = Spot { sheet, row: row.row, col };
+            let cell = self.m.model.cell(c);
+            let expr = if self.places.home[&c] != here || cell.loop_start().is_some() || self.layout.live.contains_key(&c) {
+                Cow::Owned(Expr::Cell(c))
+            } else if cell.kind == Kind::Formula {
+                Cow::Borrowed(&cell.expr)
+            } else {
+                return None;
+            };
+            Some(Line { at: here, link: matches!(expr, Cow::Owned(_)), expr })
+        };
+        let mut out = HashMap::new();
+        let mut by_distance: HashMap<(u32, u16), String> = HashMap::new();
+        let mut keep = |lines: &[Line], done: Vec<(String, String)>| {
+            for (l, (text, apart)) in lines.iter().zip(done) {
+                let link = match &*l.expr {
+                    Expr::Cell(x) => at(l.at, *x).sheet != sheet && (l.link || !self.steps.contains_key(x)),
+                    _ => false,
+                };
+                out.insert((l.at.row, l.at.col), Text { text, link, odd: false });
+                by_distance.insert((l.at.row, l.at.col), apart);
+            }
+        };
+        for r in rows.iter().filter(|r| r.table != Table::Down) {
+            let lines: Vec<Line> = r.cells.iter().filter_map(|&(col, c)| line(r, col, c)).collect();
+            keep(&lines, self.copies(&lines, &at, false, r.table == Table::Years));
+        }
+        // Companies stand one under another, and the statistics below them side by side.
+        let mut alone: Vec<Line> = vec![];
+        let mut columns: Vec<Line> = rows.iter().filter(|r| r.table == Table::Down).flat_map(|r| r.cells.iter().filter_map(|&(col, c)| line(r, col, c)).collect::<Vec<_>>()).collect();
+        columns.sort_by_key(|l| (l.at.col, l.at.row));
+        let mut runs: Vec<Vec<Line>> = vec![];
+        for l in columns {
+            match runs.last_mut().filter(|r| { let p = r.last().expect("a run has a line"); p.at.col == l.at.col && p.at.row + 1 == l.at.row && shape(&p.expr) == shape(&l.expr) }) {
+                Some(r) => r.push(l),
+                None => runs.push(vec![l]),
+            }
+        }
+        for r in runs {
+            if r.len() > 1 { keep(&r, self.copies(&r, &at, true, true)) } else { alone.extend(r) }
+        }
+        alone.sort_by_key(|l| (l.at.row, l.at.col));
+        keep(&alone, self.copies(&alone, &at, false, false));
+
+        for r in rows.iter().filter(|r| r.table != Table::Single) {
+            for &(col, _) in &r.cells {
+                let here = (r.row, col);
+                let Some(own) = by_distance.get(&here) else { continue };
+                let differs = |x: Option<&String>| x.map(|x| x != own);
+                let odd = if r.table == Table::Years {
+                    differs(by_distance.get(&(r.row, col - 1))) == Some(true)
+                } else {
+                    let near: Vec<bool> = [(r.row - 1, col), (r.row + 1, col), (r.row, col - 1), (r.row, col + 1)].iter().filter_map(|k| differs(by_distance.get(k))).collect();
+                    !out[&here].link && !near.is_empty() && near.iter().all(|x| *x)
+                };
+                out.get_mut(&here).expect("it has a text").odd = odd;
+            }
+        }
+        out
+    }
+
+    /// Where a formula reads a cell from. A line by year reads last year's figure from the column
+    /// beside it, on its own tab or on the forecast, even if the figure was filed: that way the
+    /// first year of the forecast has the formula of all the others.
+    fn nearest(&self, here: Spot, c: CellId, timed: bool) -> Spot {
+        let home = self.places.home[&c];
+        if !timed || home.sheet == here.sheet {
+            return home;
+        }
+        let forecast = self.page_of(SheetId::Forecast).map(|i| i + FIRST);
+        let on = |sheet: usize| self.places.shown.get(&(sheet, c)).copied().filter(|&s| s != here);
+        match on(here.sheet) {
+            Some(s) if s.col != here.col || s.sheet != home.sheet => s,
+            _ if self.page_of(SheetId::Filings).map(|i| i + FIRST) == Some(home.sheet) => forecast.and_then(on).unwrap_or(home),
+            _ => home,
+        }
+    }
+
+    fn interest(&self) -> usize {
+        self.names.iter().position(|n| *n == INTEREST).expect("a model with a loop has a tab for it")
     }
 
     fn cell(&self, here: usize, c: CellId) -> String {
-        Writer { at: &|c| self.places.home[&c], names: &self.names, here, plus: &|_| None }.cell(c)
+        self.list(here, &[c])
+    }
+
+    /// Cells for a list in a formula, as one range if they are neighbours.
+    fn list(&self, here: usize, cells: &[CellId]) -> String {
+        let w = Writer { at: &|c| self.places.home[&c], names: &self.names, here, plus: &|_| vec![], refs: Refs::Plain, seen: Default::default() };
+        (cells.len() > 1).then(|| w.range(cells)).flatten().unwrap_or_else(|| cells.iter().map(|&c| w.cell(c)).collect::<Vec<_>>().join(","))
     }
 
     /// Writes a cell where it lives, or a link to it anywhere else.
-    fn put(&mut self, w: &mut Worksheet, here: Spot, id: CellId, style: Style, forecast: bool) -> Result<(), ExportError> {
+    fn put(&mut self, w: &mut Worksheet, here: Spot, id: CellId, style: Style, forecast: bool, text: Option<&Text>, breaks: bool) -> Result<(), ExportError> {
         let c = self.m.model.cell(id);
-        let v = self.get(id);
-        let home = self.places.home[&id];
-        let (ink, text) = if home != here {
-            (if home.sheet == here.sheet { Ink::Formula } else { Ink::Link }, Some(self.cell(here.sheet, id)))
-        } else {
-            match (c.kind, &c.expr) {
-                (Kind::Formula, Expr::Cell(x)) if self.places.home[x].sheet != here.sheet && !self.steps.contains_key(x) => (Ink::Link, Some(self.cell(here.sheet, *x))),
-                (Kind::Formula, e) => {
-                    let text = self.text(here.sheet, e);
-                    (Ink::Formula, Some(match (c.loop_start(), &self.breaker) {
-                        (Some(start), Some(switch)) => format!("IF({switch}>0,{start},{text})"),
-                        _ => text,
-                    }))
-                }
-                (Kind::Input, _) => (Ink::Assumption, None),
-                (Kind::Filed, _) => (Ink::Typed, None),
-            }
+        let v = held(c.unit, self.get(id));
+        let ink = match (text, c.kind) {
+            (Some(t), _) if t.link => Ink::Link,
+            (Some(_), _) => Ink::Formula,
+            (None, Kind::Input) => Ink::Assumption,
+            (None, _) => Ink::Typed,
         };
-        let mut f = self.look(Look { unit: c.unit, ink, style, forecast });
-        if c.unit == Unit::Number && ink == Ink::Formula && self.get(id) >= 2.0 && self.get(id).fract() == 0.0 {
+        let mut f = self.look(Look { unit: c.unit, ink, style, forecast, odd: breaks || text.is_some_and(|t| t.odd) });
+        if c.unit == Unit::Number && v >= 1.0 && v.fract() == 0.0 && ink != Ink::Assumption {
             f = f.set_num_format("0_)"); // a count
         }
         if ink == Ink::Assumption {
-            // Text in place of a number would spread an error through the whole model.
-            let rule = DataValidation::new()
-                .allow_decimal_number(DataValidationRule::Between(-1e15, 1e15))
-                .set_error_title("A number is needed")?
-                .set_error_message("Type a number, such as 5% or 0.05. Money is in dollars, not millions.")?;
-            w.add_data_validation(here.row, here.col, here.row, here.col, &rule)?;
+            self.only_numbers(w, here.row, here.col, c.unit)?;
         }
         match text {
-            Some(t) if t.len() > 8000 => return Err(ExportError(format!("the formula for {} is too long for Excel", c.key))),
-            Some(t) => w.write_with_format(here.row, here.col, live(t, v), &f)?,
+            Some(t) if t.text.len() > 8000 => return Err(ExportError(format!("the formula for {} is too long for Excel", c.key))),
+            Some(t) => w.write_with_format(here.row, here.col, live(t.text.clone(), v), &f)?,
             // A blank would count as zero in Excel. A missing figure must not.
             None if v.is_nan() => w.write_with_format(here.row, here.col, live("NA()".into(), v), &f)?,
             None => w.write_with_format(here.row, here.col, v, &f)?,
         };
+        Ok(())
+    }
+
+    /// Text in place of a number would spread an error through the whole model.
+    fn only_numbers(&self, w: &mut Worksheet, row: u32, col: u16, unit: Unit) -> Result<(), ExportError> {
+        let rule = if unit == Unit::Switch {
+            let one_or_zero = DataValidation::new().allow_list_strings(&["1", "0"])?;
+            one_or_zero.set_error_title("Choose 1 or 0")?.set_error_message("1 charges interest on average balances, 0 on opening ones.")?
+        } else {
+            DataValidation::new()
+                .allow_decimal_number(DataValidationRule::Between(-1e15, 1e15))
+                .set_error_title("A number is needed")?
+                .set_error_message("Type a number, such as 5% or 0.05. Money and shares are in millions.")?
+        };
+        w.add_data_validation(row, col, row, col, &rule)?;
+        Ok(())
+    }
+
+    /// Writes a link to a cell of another tab.
+    fn link(&mut self, w: &mut Worksheet, here: Spot, id: CellId, style: Style, forecast: bool) -> Result<(), ExportError> {
+        let text = Text { text: self.cell(here.sheet, id), link: true, odd: false };
+        self.put(w, here, id, style, forecast, Some(&text), false)
+    }
+
+    /// The one line every tab has in its frozen heading: the case on show, and whether the model agrees with itself.
+    fn status(&self, w: &mut Worksheet, sheet: usize) -> Result<(), ExportError> {
+        let (spot, pass) = self.verdict;
+        let cell = if sheet == 0 { spot.cell() } else { format!("{}!{}", self.names[0], spot.cell()) };
+        let words = format!("{} case. Checks: {}", self.cases[self.live].name, if pass { PASS } else { FAIL });
+        let text = format!("{}&\" case. Checks: \"&{cell}", self.case_name(sheet));
+        w.write_with_format(HEAD - 1, 0, Formula::new(text).set_result(words), &quiet().set_font_color(color(GREEN)))?;
+        let wrong = ConditionalFormatFormula::new().set_rule(format!("{cell}<>\"{PASS}\"").as_str()).set_format(Format::new().set_bold().set_font_color(color(RED)));
+        w.add_conditional_format(HEAD - 1, 0, HEAD - 1, 0, &wrong)?;
         Ok(())
     }
 
@@ -280,26 +517,21 @@ impl Export<'_> {
             Some(SheetId::Credit) => "How safe its debt is. US$ millions",
             Some(SheetId::Risk) => "How far the forecast could be out",
             Some(SheetId::Options) => "What being able to change course is worth. US$ millions",
-            _ => "Steps no screen shows. US$ and shares in millions, except per share",
+            _ => "Steps the other tabs do not show. US$ and shares in millions, except per share",
         };
         let name = self.places.pages[i].name;
         self.title(w, &format!("{name}: {}", self.m.name), about)?;
         w.set_column_width(0, 46)?;
         w.set_column_range_width(1, 30, 12.5)?;
 
-        let wrap = self.places.pages[i].id == Some(SheetId::Peers);
+        self.status(w, sheet)?;
         for h in &self.places.pages[i].heads {
-            let base = strong().set_align(FormatAlign::Right).set_border_bottom(FormatBorder::Thin).set_border_color(color(INK));
-            for (j, n) in h.names.iter().enumerate() {
-                let mut f = if j >= h.actual { base.clone().set_background_color(color(BAND)) } else { base.clone() };
-                if wrap {
-                    f = f.set_text_wrap();
-                }
-                w.write_with_format(h.row, j as u16 + 1, n.as_str(), &f)?;
-            }
-            if wrap {
-                w.set_row_height(h.row, 40)?;
-            }
+            self.head(w, h.row, &h.title, &h.names, h.wrap)?;
+        }
+        let mut texts = self.texts(&p, sheet);
+        let breaks = self.breaks(&p, sheet, &texts);
+        for (at, t) in &mut texts {
+            t.odd |= breaks.contains(at);
         }
         for r in &p {
             let label = match r.style {
@@ -310,11 +542,13 @@ impl Export<'_> {
             };
             w.write_with_format(r.row, 0, r.label.as_str(), &label)?;
             for &(col, c) in &r.cells {
-                self.put(w, Spot { sheet, row: r.row, col }, c, r.style, col > r.actual)?;
+                self.put(w, Spot { sheet, row: r.row, col }, c, r.style, col > r.actual, texts.get(&(r.row, col)), breaks.contains(&(r.row, col)))?;
             }
             if let Some(words) = self.edits(&r.cells) {
                 let col = r.basis.map_or_else(|| r.cells.iter().map(|x| x.0).max().unwrap_or(0) + 1, |b| b.0);
                 w.write_with_format(r.row, col, words, &quiet().set_font_color(color(AMBER)).set_indent(1))?;
+            } else if let Some((col, _)) = r.basis.filter(|_| r.cells.iter().any(|x| self.layout.live.contains_key(&x.1) && self.places.home[&x.1] == Spot { sheet, row: r.row, col: x.0 })) {
+                w.write_with_format(r.row, col, BY_CASE, &quiet().set_indent(1))?;
             } else if let Some((col, c)) = r.basis.filter(|(_, c)| !self.m.model.cell(*c).note.is_empty()) {
                 w.write_with_format(r.row, col, self.m.model.cell(c).note.as_str(), &quiet().set_indent(1))?;
             }
@@ -322,7 +556,7 @@ impl Export<'_> {
         // A missing figure is shown, but quietly. Excel may have its own word for the error.
         let p0 = &self.places.pages[i];
         w.add_conditional_format(HEAD, 1, p0.end + 40, 30, &ConditionalFormatFormula::new().set_rule(format!("ISERROR(B{})", HEAD + 1).as_str()).set_format(Format::new().set_font_color(color(RULE))))?;
-        let only_table = p0.heads.len() == 1 && !p0.heads[0].names.is_empty();
+        let only_table = p0.id.is_some() && p0.heads.len() == 1 && !p0.heads[0].names.is_empty();
         w.set_freeze_panes(if only_table { HEAD + 1 } else { HEAD }, 1)?;
         if only_table {
             w.set_repeat_rows(0, HEAD)?;
@@ -337,12 +571,124 @@ impl Export<'_> {
         Ok(())
     }
 
+    fn head(&self, w: &mut Worksheet, row: u32, title: &str, names: &[(u16, String, bool)], wrap: bool) -> Result<(), ExportError> {
+        if !title.is_empty() {
+            w.write_with_format(row, 0, title, &strong().set_font_color(color(AMBER)))?;
+        }
+        for (col, name, forecast) in names {
+            let mut f = strong().set_align(FormatAlign::Right).set_border_bottom(FormatBorder::Thin).set_border_color(color(INK));
+            if *forecast {
+                f = f.set_background_color(color(BAND));
+            }
+            if wrap {
+                f = f.set_text_wrap();
+            }
+            w.write_with_format(row, *col, name.as_str(), &f)?;
+        }
+        if wrap {
+            w.set_row_height(row, 40)?;
+        }
+        Ok(())
+    }
+
+    /// Interest depends on cash and cash on interest. Here the circle is worked through a fixed
+    /// number of times instead, which needs no setting in Excel and cannot trap an error.
+    fn passes(&mut self, w: &mut Worksheet, sheet: usize) -> Result<(), ExportError> {
+        self.title(w, &format!("{INTEREST}: {}", self.m.name), "Interest depends on cash, and cash on interest. Each pass starts from the interest of the one before, until it no longer moves. US$ millions")?;
+        w.set_column_width(0, 46)?;
+        w.set_column_range_width(1, 30, 12.5)?;
+        self.status(w, sheet)?;
+        let groups = std::mem::take(&mut self.places.groups);
+        for (number, g) in groups.iter().enumerate() {
+            let title = if g.lines.iter().any(|l| l.0.starts_with("Buyout")) { "The buyout, from the LBO tab" } else { "The company, from the Forecast tab" };
+            let years: Vec<_> = g.loops.iter().map(|&(col, _)| (col, self.places.ruler[col as usize - 1].clone(), true)).collect();
+            self.head(w, g.top, title, &years, false)?;
+            let closing: Vec<usize> = (0..g.lines.len()).filter(|&i| g.lines[i].1).collect();
+            // The cell of a line in a year, and that year's passes.
+            let find = |line: usize, year: usize| g.loops[year].1.iter().position(|c| self.places.members[c].line == line).map(|i| (i, g.loops[year].1[i]));
+            let done: Vec<Vec<Vec<f64>>> = g.loops.iter().map(|l| self.m.model.passes(self.s, &l.1, PASSES)).collect();
+            let label = |line: usize| (0..g.loops.len()).find_map(|y| find(line, y)).map_or(String::new(), |c| self.m.model.cell(c.1).label.clone());
+            // (row, label, style, cells as (column, unit, text, value))
+            type Out = (u32, String, Style, Vec<(u16, Unit, Option<Text>, f64)>);
+            let mut out: Vec<Out> = vec![];
+            for &line in &closing {
+                let cells = (0..g.loops.len()).filter_map(|y| find(line, y).map(|(_, c)| (g.loops[y].0, self.m.model.cell(c).unit, None, self.m.model.cell(c).loop_start().unwrap_or(0.0))));
+                out.push((g.guess(line), format!("{}, first guess", label(line)), Style::Line, cells.collect()));
+            }
+            for k in 0..PASSES {
+                // Within a pass a year reads its own loop from that pass, and all else from the model.
+                let at = |here: Spot, c: CellId| match self.places.members.get(&c) {
+                    Some(m) if m.group == number && m.col == here.col => {
+                        let row = match (m.closes, k) {
+                            (true, 0) => g.guess(m.line),
+                            (true, _) => g.line(k - 1, m.line),
+                            _ => g.line(k, m.line),
+                        };
+                        Spot { sheet, row, col: m.col }
+                    }
+                    _ => self.nearest(here, c, true),
+                };
+                for line in 0..g.lines.len() {
+                    let row = g.line(k, line);
+                    let found: Vec<(usize, usize, CellId)> = (0..g.loops.len()).filter_map(|y| find(line, y).map(|(i, c)| (y, i, c))).collect();
+                    let lines: Vec<Line> = found.iter().map(|&(y, _, c)| Line { at: Spot { sheet, row, col: g.loops[y].0 }, expr: Cow::Borrowed(&self.m.model.cell(c).expr), link: false }).collect();
+                    let texts = self.copies(&lines, &at, false, true);
+                    let mut cells = vec![];
+                    for (n, (&(y, i, c), (text, _))) in found.iter().zip(&texts).enumerate() {
+                        let odd = n > 0 && g.loops[y].0 == lines[n - 1].at.col + 1 && texts[n - 1].1 != texts[n].1;
+                        cells.push((g.loops[y].0, self.m.model.cell(c).unit, Some(Text { text: text.clone(), link: false, odd }), done[y][k][i]));
+                    }
+                    out.push((row, label(line), if g.lines[line].1 { Style::Total } else { Style::Line }, cells));
+                }
+            }
+            for &line in &closing {
+                let cells = (0..g.loops.len()).filter_map(|y| {
+                    let (i, c) = find(line, y)?;
+                    let name = letters(g.loops[y].0);
+                    let text = format!("{name}{}-{name}{}", g.line(PASSES - 1, line) + 1, g.line(PASSES - 2, line) + 1);
+                    Some((g.loops[y].0, self.m.model.cell(c).unit, Some(Text { text, link: false, odd: false }), done[y][PASSES - 1][i] - done[y][PASSES - 2][i]))
+                });
+                out.push((g.moved(line), format!("{}, moved in the last pass", label(line)), Style::Ratio, cells.collect()));
+            }
+            for k in 0..PASSES {
+                w.write_with_format(g.pass(k), 0, format!("Pass {}", k + 1), &strong())?;
+            }
+            w.write_with_format(g.pass(PASSES), 0, "What is left to settle", &strong())?;
+            for (row, label, style, cells) in out {
+                let f = match style {
+                    Style::Total => strong(),
+                    Style::Ratio => plain().set_italic().set_indent(1),
+                    _ => plain().set_indent(1),
+                };
+                w.write_with_format(row, 0, label, &f)?;
+                for (col, unit, text, v) in cells {
+                    let v = held(unit, v);
+                    let ink = if text.is_some() { Ink::Formula } else { Ink::Typed };
+                    let f = self.look(Look { unit, ink, style, forecast: true, odd: text.as_ref().is_some_and(|t| t.odd) });
+                    match text {
+                        Some(t) => w.write_with_format(row, col, live(t.text, v), &f)?,
+                        None => w.write_with_format(row, col, v, &f)?,
+                    };
+                }
+            }
+            // The passes in between can be folded away with the button in the margin.
+            w.group_rows(g.pass(1), g.pass(PASSES - 1) - 1)?;
+        }
+        self.places.groups = groups;
+        w.set_freeze_panes(HEAD, 1)?;
+        w.set_tab_color(color(RULE));
+        Ok(())
+    }
+
     fn page_of(&self, id: SheetId) -> Option<usize> {
         self.places.pages.iter().position(|p| p.id == Some(id))
     }
 
-    /// What an assumption was before it was changed in the app.
+    /// What an assumption was before it was changed in the app. One that differs by case is marked with the cases.
     fn was(&self, c: CellId) -> Option<f64> {
+        if self.layout.live.contains_key(&c) {
+            return None;
+        }
         let (now, was) = (self.get(c), self.m.model.get(&self.m.start, c));
         (self.m.model.cell(c).kind != Kind::Formula && now != was && !(now.is_nan() && was.is_nan())).then_some(was)
     }
@@ -361,122 +707,19 @@ impl Export<'_> {
         Some(format!("changed in the app: {}", words.join(", ")))
     }
 
-    fn exit_lever(&self) -> Option<CellId> {
-        self.find("ExitValue").and(self.find("ExitShift").or(self.find("ExitMultiple")))
-    }
-
-    /// Below the two tables, the cells they vary. The formulas are written first, so this has to be known before.
-    fn plan_steps(&mut self) {
-        let Some(i) = self.page_of(SheetId::Value) else { return };
-        let mut row = self.places.pages[i].end + 1 + FLOW_ROWS + if self.exit_lever().is_some() { SOLD_ROWS } else { 0 } + 2;
-        for c in [Some(self.m.keys.wacc_shift), Some(self.m.keys.terminal_growth), self.exit_lever()].into_iter().flatten() {
-            self.steps.insert(c, Spot { sheet: i + FIRST, row, col: 1 });
-            row += 1;
-        }
-    }
-
-    /// Value per share across two assumptions, and across the exit multiple, as Excel data tables.
-    /// Returns the cells the range of values takes its ends from: low and high for each.
-    fn sensitivities(&mut self, w: &mut Worksheet, i: usize) -> Result<[[(String, f64); 2]; 2], ExportError> {
-        let (m, s) = (self.m, self.s);
-        let here = i + FIRST;
-        let own = |x: &Self, c: CellId| x.places.home[&c].cell();
-        let axis = |f: &str| strong().set_font_color(color(BLUE)).set_num_format(f).set_align(FormatAlign::Right);
-        let money = plain().set_num_format(self.number(Unit::PerShare));
-        let heading = strong().set_font_color(color(AMBER));
-        let mut top = self.places.pages[i].end + 1;
-        let at = |row: u32, col: u16| format!("{}{}", letters(col), row + 1);
-        let block = |rows: std::ops::Range<u32>| rows.flat_map(|r| (1..6).map(move |c| at(r, c))).skip(1).collect::<Vec<_>>();
-        let result = |x: &Self, w: &mut Worksheet, row: u32, k: u16, v: f64, plan: bool| {
-            let f = if plan { money.clone().set_bold().set_background_color(color(BAND)) } else { money.clone() };
-            x.table_cell(w, row, k + 1, v, &f)
-        };
-        // The headings are steps, so the tables stay around the plan when a lever is changed. The line above shows where that is.
-        let across = |x: &Self, w: &mut Worksheet, row: u32, lever: CellId, steps: &[f64; 5], unit: Unit, step: &str| -> Result<(), ExportError> {
-            w.write_with_format(row, 0, x.m.model.cell(lever).label.as_str(), &quiet().set_align(FormatAlign::Right))?;
-            for (k, d) in steps.iter().enumerate() {
-                let k = k as u16 + 1;
-                w.write_with_format(row, k, live(format!("{}+{}", own(x, lever), at(row + 1, k)), x.get(lever) + d), &quiet().set_num_format(x.number(unit)))?;
-                w.write_with_format(row + 1, k, *d, &axis(step).set_border_bottom(FormatBorder::Thin))?;
-            }
-            Ok(())
-        };
-
-        let (rate, growth) = (m.keys.wacc_shift, m.keys.terminal_growth);
-        w.write_with_format(top, 0, "Value per share if the discount rate and long-run growth were different", &heading)?;
-        across(self, w, top + 1, growth, &STEPS, Unit::Percent, "+0.0%_);-0.0%_);\"as modelled\"_)")?;
-        w.write_with_format(top + 2, 0, live(own(self, m.keys.value), self.get(m.keys.value)), &quiet().set_num_format("\"Change →\"").set_align(FormatAlign::Right))?;
-        let grid = m.grid(s, &STEPS, &STEPS);
-        let first = top + 3;
-        for (k, d) in STEPS.iter().enumerate() {
-            let row = first + k as u32;
-            w.write_with_format(row, 0, *d, &axis("+0.0%\" on the discount rate\";-0.0%\" on the discount rate\";\"Discount rate as modelled\""))?;
-            for (j, v) in grid[k].iter().enumerate() {
-                result(self, w, row, j as u16, *v, k == 2 && j == 2)?;
-            }
-        }
-        self.tables.push(DataTable {
-            sheet: here,
-            first: at(first, 1),
-            rest: block(first..first + 5),
-            formula: format!("<f t=\"dataTable\" ref=\"{}:{}\" dt2D=\"1\" dtr=\"1\" r1=\"{}\" r2=\"{}\"/>", at(first, 1), at(first + 4, 5), self.steps[&growth].cell(), self.steps[&rate].cell()),
-        });
-        let far = |x: &Self, row: u32, col: u16, v: f64| (format!("{}!{}", x.names[here], at(row, col)), v);
-        let flow = [far(self, first + 3, 2, grid[3][1]), far(self, first + 1, 4, grid[1][3])];
-
-        top += FLOW_ROWS;
-        let mut sold = [(String::new(), f64::NAN), (String::new(), f64::NAN)];
-        if let (Some(lever), Some(value)) = (self.exit_lever(), self.find("ExitValue")) {
-            let steps = [-2.0, -1.0, 0.0, 1.0, 2.0].map(|k| k * if m.is_bank() { 0.1 } else { 1.0 });
-            w.write_with_format(top, 0, "Value per share if it were sold at a different multiple", &heading)?;
-            across(self, w, top + 1, lever, &steps, Unit::Multiple, "+0.0\"x\"_);-0.0\"x\"_);\"as modelled\"_)")?;
-            w.write_with_format(top + 3, 0, live(own(self, value), self.get(value)), &quiet().set_num_format("\"Value per share\"").set_align(FormatAlign::Right))?;
-            let mut t = s.clone();
-            for (k, d) in (0u16..).zip(steps) {
-                m.model.set(&mut t, &[(lever, self.get(lever) + d)]);
-                let v = m.model.get(&t, value);
-                result(self, w, top + 3, k, v, k == 2)?;
-                if k == 1 || k == 3 {
-                    sold[usize::from(k == 3)] = far(self, top + 3, k + 1, v);
-                }
-            }
-            self.tables.push(DataTable {
-                sheet: here,
-                first: at(top + 3, 1),
-                rest: block(top + 3..top + 4),
-                formula: format!("<f t=\"dataTable\" ref=\"{}:{}\" dt2D=\"0\" dtr=\"1\" r1=\"{}\"/>", at(top + 3, 1), at(top + 3, 5), self.steps[&lever].cell()),
-            });
-            top += SOLD_ROWS;
-        }
-        w.write_with_format(top, 0, "Excel fills these tables by running the whole model again, and they follow every change.", &quiet())?;
-        w.write_with_format(top + 1, 0, "Varied by Excel while it fills them. Leave at zero", &quiet())?;
-        let zero = DataValidation::new()
-            .allow_decimal_number(DataValidationRule::EqualTo(0.0))
-            .set_error_title("Leave this at zero")?
-            .set_error_message("The tables above use this cell. To change the assumption, change it under Levers.")?;
-        let mut steps: Vec<_> = self.steps.iter().collect();
-        steps.sort_by_key(|x| x.1.row); // the same model gives the same file
-        for (&lever, spot) in steps {
-            w.write_with_format(spot.row, 0, m.model.cell(lever).label.as_str(), &quiet().set_indent(1))?;
-            w.write_with_format(spot.row, spot.col, 0.0, &quiet().set_num_format("0"))?;
-            w.add_data_validation(spot.row, spot.col, spot.row, spot.col, &zero)?;
-        }
-        Ok([flow, sold])
-    }
-
     fn table_cell(&self, w: &mut Worksheet, row: u32, col: u16, v: f64, f: &Format) -> Result<(), ExportError> {
         if v.is_finite() { w.write_with_format(row, col, v, f)? } else { w.write_with_format(row, col, live("NA()".into(), v), f)? };
         Ok(())
     }
 
     /// The ends that need the model run again, and the chart.
-    fn range(&mut self, w: &mut Worksheet, i: usize, ends: [[(String, f64); 2]; 2]) -> Result<(), ExportError> {
+    fn range(&mut self, w: &mut Worksheet, i: usize) -> Result<(), ExportError> {
         let here = i + FIRST;
-        let link = self.look(Look { unit: Unit::PerShare, ink: Ink::Link, style: Style::Line, forecast: false });
+        let link = self.look(Look { unit: Unit::PerShare, ink: Ink::Link, style: Style::Line, forecast: false, odd: true });
         let helper = quiet().set_num_format(self.number(Unit::PerShare));
         let head = quiet().set_align(FormatAlign::Right).set_border_bottom(FormatBorder::Thin).set_border_color(color(INK));
         w.write_with_format(HEAD, 4, "What low and high stand for", &quiet().set_indent(1).set_border_bottom(FormatBorder::Thin).set_border_color(color(INK)))?;
-        for (col, name) in (DRAWN..).zip(["To the bar", "Low part", "High part", "High, loss", "Low, loss"]) {
+        for (col, name) in (DRAWN..).zip(["To the bar", "Low part", "High part", "High, loss", "Low, loss", "Middle or high"]) {
             w.write_with_format(HEAD, col, name, &head)?;
         }
         w.write_with_format(HEAD - 1, DRAWN, "What the chart draws, from zero outwards", &quiet())?;
@@ -492,6 +735,8 @@ impl Export<'_> {
             })
             .collect();
         let known = self.m.ranges(self.s);
+        // One step either way in both the discount rate and growth, and in the exit multiple.
+        let ends = [("Value per share: ", [(3, 1), (1, 3)]), ("Value per share if sold", [(2, 1), (2, 3)])].map(|(table, at)| at.map(|(row, col)| self.far(table, row, col)));
         for (k, (row, mut v)) in rows.iter().copied().enumerate() {
             let label = &self.places.pages[i].rows[k].label;
             let which = ["Discounted cash flow", "The same, sold at a multiple"].iter().position(|x| x == label);
@@ -499,7 +744,7 @@ impl Export<'_> {
             let of = |col: u16| cells.iter().find(|x| x.0 == col).map(|x| x.1);
             let far = |c: Option<CellId>| c.filter(|c| self.places.home[c].sheet != here).map(|c| (self.cell(here, c), self.get(c)));
             let sides = match which.map(|x| ends[x].clone()) {
-                Some([a, b]) => (!a.0.is_empty()).then_some((a, b)),
+                Some([a, b]) => a.zip(b),
                 None => far(of(1)).zip(far(of(3))),
             };
             // On a loss a higher multiple means a lower value.
@@ -512,9 +757,10 @@ impl Export<'_> {
             // A row without a middle is one bar. A missing end draws nothing. A chart stacks gains
             // and losses apart, so a bar that crosses zero is drawn in both directions.
             let n = row + 1;
-            let mid = if of(2).is_some() { ('C', v[1]) } else { ('D', v[2]) };
-            let (l, m, h) = (v[0], mid.1, v[2]);
-            let m_ = mid.0;
+            let (l, h) = (v[0], v[2]);
+            let m = if v[1].is_nan() { h } else { v[1] };
+            let (mid, m_) = (DRAWN + 5, letters(DRAWN + 5));
+            w.write_with_format(row, mid, live(format!("IF(ISNUMBER(C{n}),C{n},D{n})"), m), &helper)?;
             for (col, (text, x)) in (DRAWN..).zip([
                 (format!("MAX(B{n},0)+MIN(D{n},0)"), l.max(0.0) + h.min(0.0)),
                 (format!("MAX({m_}{n},0)-MAX(B{n},0)"), m.max(0.0) - l.max(0.0)),
@@ -523,7 +769,7 @@ impl Export<'_> {
                 (format!("MIN(B{n},0)-MIN({m_}{n},0)"), l.min(0.0) - m.min(0.0)),
             ]) {
                 let x = if (l + m + h).is_nan() { 0.0 } else { x };
-                w.write_with_format(row, col, live(format!("IF(ISNUMBER(B{n}+{m_}{n}+D{n}),{text},0)"), x), &helper)?;
+                w.write_with_format(row, col, live(format!("IF(ISNUMBER(B{n}+D{n}),{text},0)"), x), &helper)?;
             }
             if let Some(r) = known.iter().find(|r| r.label == *label) {
                 w.write_with_format(row, 4, r.note, &quiet().set_indent(1))?;
@@ -582,7 +828,7 @@ impl Export<'_> {
             chart.combine(&other);
         }
         chart.title().set_name(title);
-        chart.y_axis().set_num_format("#,##0,,");
+        chart.y_axis().set_num_format("#,##0");
         chart.legend().set_position(ChartLegendPosition::Bottom);
         chart.set_width(760).set_height(300);
         dress(&mut chart);
@@ -599,7 +845,7 @@ impl Export<'_> {
             if sim.values.is_empty() {
                 return Ok(());
             }
-            about = format!("{},000 random futures, run in the app", sim.trials / 1000);
+            about = format!("{},000 random futures, run in the app for the {} case", sim.trials / 1000, self.cases[self.live].name);
             let price = self.get(self.m.keys.price);
             for q in [0.05, 0.25, 0.5, 0.75, 0.95] {
                 rows.push((format!("Value per share, {:.0}th percentile", q * 100.0), sim.at(q), Unit::PerShare));
@@ -608,7 +854,7 @@ impl Export<'_> {
             rows.push(("Share of futures worth more than today's price".into(), sim.above(price), Unit::Percent));
             rows.extend(sim.drivers.iter().map(|(n, x)| (format!("Share of the spread: {}", n.to_lowercase()), *x, Unit::Percent)));
         } else if let Some(c) = self.m.options(self.s) {
-            about = "Priced in the app on a lattice of 500 steps".into();
+            about = format!("Priced in the app on a lattice of 500 steps, for the {} case", self.cases[self.live].name);
             for x in [&c.expand, &c.abandon, &c.both, &c.project] {
                 rows.push((x.label.into(), x.value, Unit::Money));
                 rows.push((format!("{}, a share", x.label), x.per_share, Unit::PerShare));
@@ -624,7 +870,7 @@ impl Export<'_> {
         for (label, v, unit) in rows {
             at += 1;
             w.write_with_format(at, 0, label, &quiet().set_indent(1))?;
-            self.table_cell(w, at, 1, v, &quiet().set_num_format(self.number(unit)))?;
+            self.table_cell(w, at, 1, held(unit, v), &quiet().set_num_format(self.number(unit)))?;
         }
         Ok(())
     }
@@ -637,21 +883,23 @@ impl Export<'_> {
         w.set_column_range_width(1, 12, 12.5)?;
         w.set_tab_color(color(AMBER));
         let heading = strong().set_font_color(color(AMBER));
-        let edited: Vec<_> = m.model.ids().filter_map(|c| Some((c, self.was(c)?))).collect();
+        let plain_edits = m.model.ids().filter_map(|c| Some((None, c, self.was(c)?)));
+        let edited: Vec<_> = plain_edits.chain(self.case_edits().into_iter().map(|(i, c, was)| (Some(i), c, was))).collect();
         if !edited.is_empty() {
             let mut words: Vec<_> = edited
                 .iter()
                 .take(3)
-                .map(|&(c, was)| {
+                .map(|&(i, c, was)| {
                     let x = m.model.cell(c);
-                    format!("{}{} {} (was {})", x.label, x.period.as_ref().map_or(String::new(), |p| format!(" {p}")), said(x.unit, self.get(c)), said(x.unit, was))
+                    let (now, case) = i.map_or((self.get(c), String::new()), |i: usize| (m.model.get(&self.cases[i].state, c), format!(", {}", self.cases[i].name)));
+                    format!("{}{}{case} {} (was {})", x.label, x.period.as_ref().map_or(String::new(), |p| format!(" {p}")), said(x.unit, now), said(x.unit, was))
                 })
                 .collect();
             if edited.len() > 3 {
-                words.push(format!("and {} more, marked in Sources", edited.len() - 3));
+                words.push(format!("and {} more, marked where they are", edited.len() - 3));
             }
             let count = if edited.len() == 1 { "1 figure was".into() } else { format!("{} figures were", edited.len()) };
-            w.write_with_format(HEAD - 1, 0, format!("{count} changed in the app: {}", words.join(", ")), &quiet().set_font_color(color(AMBER)))?;
+            w.write_with_format(HEAD - 1, 1, format!("{count} changed in the app: {}", words.join(", ")), &quiet().set_font_color(color(AMBER)))?;
         }
         let mut at = HEAD;
         w.write_with_format(at, 0, "Value per share", &strong().set_font_size(14))?;
@@ -662,7 +910,7 @@ impl Export<'_> {
             let Some(c) = self.find(key) else { continue };
             at += 1;
             w.write_with_format(at, 0, m.model.cell(c).label.as_str(), &plain().set_indent(1))?;
-            self.put(w, Spot { sheet: 0, row: at, col: 1 }, c, Style::Line, false)?;
+            self.link(w, Spot { sheet: 0, row: at, col: 1 }, c, Style::Line, false)?;
         }
 
         // The years, as links.
@@ -679,6 +927,8 @@ impl Export<'_> {
         } else {
             &[("Revenue", Style::Line), ("Growth", Style::Ratio), ("OperatingIncome", Style::Line), ("OperatingMargin", Style::Ratio), ("NetIncome", Style::Line), ("FreeCashFlow", Style::Total)]
         };
+        // Where the forecast tab shows them, so that every year of a line comes from one row there.
+        let forecast = self.page_of(SheetId::Forecast).expect("there is a plan") + FIRST;
         let mut row_of = HashMap::new();
         for &(key, style) in lines {
             let cells: Vec<_> = plan.columns.iter().map(|c| self.find(&format!("{key}.{c}"))).collect();
@@ -688,7 +938,9 @@ impl Export<'_> {
             w.write_with_format(at, 0, m.model.cell(c).label.as_str(), &if style == Style::Ratio { plain().set_italic().set_indent(1) } else { plain().set_indent(1) })?;
             for (j, c) in cells.iter().enumerate() {
                 if let Some(c) = c {
-                    self.put(w, Spot { sheet: 0, row: at, col: j as u16 + 1 }, *c, style, j >= plan.actual)?;
+                    let from = self.places.shown[&(forecast, *c)];
+                    let text = Text { text: format!("{}!{}", self.names[from.sheet], from.cell()), link: true, odd: false };
+                    self.put(w, Spot { sheet: 0, row: at, col: j as u16 + 1 }, *c, style, j >= plan.actual, Some(&text), false)?;
                 }
             }
         }
@@ -703,23 +955,31 @@ impl Export<'_> {
 
         at += 1;
         w.write_with_format(at, 0, "Checks", &heading)?;
+        w.write_with_format(at, 2, "At most", &quiet().set_align(FormatAlign::Right))?;
+        w.write_with_format(at, 3, "US$ millions it may be out", &quiet())?;
         let first = at + 1;
-        let mut worst = true;
-        for (label, text, ok) in self.checks() {
+        let mut pass = true;
+        for c in self.checks() {
             at += 1;
-            worst &= ok != Some(false);
-            w.write_with_format(at, 0, label, &plain().set_indent(1))?;
-            let shown = match ok {
+            pass &= c.ok != Some(false);
+            w.write_with_format(at, 0, c.label, &plain().set_indent(1))?;
+            let shown = match c.ok {
                 Some(true) => "OK",
                 Some(false) => "LOOK",
                 None => "n/a",
             };
-            w.write_with_format(at, 1, Formula::new(text).set_result(shown), &strong().set_align(FormatAlign::Right))?;
+            let room = format!("C{}", at + 1);
+            w.write_with_format(at, 1, Formula::new(c.text.replace("ROOM", &room)).set_result(shown), &strong().set_align(FormatAlign::Right))?;
+            if let Some(x) = c.room {
+                w.write_with_format(at, 2, x, &quiet().set_num_format("General"))?;
+            }
         }
         at += 1;
-        let all = format!("IF(COUNTIF(B{}:B{at},\"LOOK\")=0,\"All pass\",\"Look above\")", first + 1);
-        w.write_with_format(at, 0, "Together", &strong())?;
-        w.write_with_format(at, 1, Formula::new(all).set_result(if worst { "All pass" } else { "Look above" }), &strong().set_align(FormatAlign::Right).set_border_top(FormatBorder::Thin))?;
+        let all = format!("IF(COUNTIF(B{}:B{at},\"LOOK\")=0,\"{PASS}\",\"{FAIL}\")", first + 1);
+        w.write_with_format(at, 0, "Together, as every tab shows it", &strong())?;
+        w.write_with_format(at, 1, Formula::new(all).set_result(if pass { PASS } else { FAIL }), &strong().set_align(FormatAlign::Right).set_border_top(FormatBorder::Thin))?;
+        self.verdict = (Spot { sheet: 0, row: at, col: 1 }, pass);
+        self.status(w, 0)?;
 
         at += 2;
         w.write_with_format(at, 0, "How to use it", &heading)?;
@@ -728,20 +988,18 @@ impl Export<'_> {
             (plain().set_font_color(color(BLUE)), "Blue: a figure as filed, or a market figure."),
             (plain(), "Black: a formula."),
             (plain().set_font_color(color(GREEN)), "Green: taken from another tab."),
+            (plain().set_border_left(FormatBorder::Dotted).set_border_left_color(color(AMBER)), "Dotted on its left: a formula that differs from its neighbour, such as the first forecast year."),
         ] {
             at += 1;
             w.write_with_format(at, 0, words, &sample.set_indent(1))?;
         }
         at += 1;
-        w.write_with_format(at, 0, "Money is held in dollars and shown in millions, so type 5 billion as 5,000,000,000.", &plain().set_indent(1))?;
-        if m.model.ids().any(|c| m.model.cell(c).loop_start().is_some()) {
+        w.write_with_format(at, 0, "The Cases tab chooses which case every tab shows, and compares them all.", &plain().set_indent(1))?;
+        at += 1;
+        w.write_with_format(at, 0, "Money and shares are in millions on every tab, so type 5 billion as 5,000.", &plain().set_indent(1))?;
+        if !self.places.groups.is_empty() {
             at += 1;
-            w.write_with_format(at, 0, "Interest depends on cash and cash on interest, so iterative calculation is switched on in this workbook.", &plain().set_indent(1))?;
-            at += 1;
-            w.write_with_format(at, 0, "Circuit breaker for that loop", &plain().set_indent(1))?;
-            w.write_with_format(at, 1, 0.0, &plain().set_font_color(color(BLUE)).set_background_color(color(PALE)))?;
-            w.write_with_format(at, 2, "Excel keeps an error that gets into a loop. Mend its cause, then type 1 here, and 0 again.", &quiet())?;
-            self.breaker = Some(format!("Summary!B{}", at + 1));
+            w.write_with_format(at, 0, format!("Interest depends on cash and cash on interest. The Interest tab works through that {PASSES} times, so Excel needs no special setting."), &plain().set_indent(1))?;
         }
         at += 2;
         w.write_with_format(at, 0, "Tabs", &heading)?;
@@ -781,49 +1039,63 @@ impl Export<'_> {
                 Some(SheetId::Credit) => "Cover, capacity, a downturn and recovery",
                 Some(SheetId::Risk) => "How far each driver can vary, and what follows",
                 Some(SheetId::Options) => "Inputs to the option values",
-                _ => "Steps between the tabs",
+                _ if p.name == CASES => "Which case is on show, what each assumes and what each gives",
+                _ if p.name == WORKINGS => "Steps between the tabs",
+                _ => "Interest and cash, worked out together in passes",
             })
             .chain(["Where every figure is, how it is worked out, and the filing it came from"])
             .collect()
     }
 
-    /// Whether the model agrees with itself, as formulas. `None` when there is nothing to compare.
-    fn checks(&self) -> Vec<(&'static str, String, Option<bool>)> {
+    /// Whether the model agrees with itself, as formulas.
+    fn checks(&self) -> Vec<Check> {
         let mut out = vec![];
         // An error is a failure, except where the check had nothing to look at from the start.
         let otherwise = |ok: Option<bool>| if ok.is_none() { "n/a" } else { "LOOK" };
         if let Some(c) = self.find("ValuePerShare") {
-            out.push(("The value per share is a number", format!("IF(ISNUMBER({}),\"OK\",\"LOOK\")", self.cell(0, c)), Some(!self.get(c).is_nan())));
+            let text = format!("IF(ISNUMBER({}),\"OK\",\"LOOK\")", self.cell(0, c));
+            out.push(Check { label: "The value per share is a number", text, ok: Some(!self.get(c).is_nan()), room: None });
         }
-        let zero = |cells: Vec<CellId>, room: f64| {
-            let v: Vec<f64> = cells.iter().map(|&c| self.get(c)).collect();
-            let refs: Vec<String> = cells.iter().map(|&c| self.cell(0, c)).collect();
-            let list = refs.join(",");
+        // Whether all of `list` is nothing, give or take `room`.
+        let zero = |label, list: String, v: &[f64], room: f64| {
             let ok = (!v.iter().any(|x| x.is_nan())).then(|| v.iter().all(|x| x.abs() < room));
-            (format!("IFERROR(IF(AND(MAX({list})<{room},MIN({list})>-{room}),\"OK\",\"LOOK\"),\"{}\")", otherwise(ok)), ok)
+            let text = format!("IFERROR(IF(AND(MAX({list})<ROOM,MIN({list})>-ROOM),\"OK\",\"LOOK\"),\"{}\")", otherwise(ok));
+            Check { label, text, ok, room: Some(room) }
         };
-        let years = |key: &str| self.m.model.ids().filter(|&c| self.m.model.cell(c).key.strip_prefix(key).is_some_and(|r| r.starts_with('.'))).collect::<Vec<_>>();
+        let millions = |c: &CellId| held(Unit::Money, self.get(*c));
         for (label, key, room) in [
             ("The forecast balance sheet balances every year", "BalanceCheck", ROUNDING),
             ("The buyout balance sheet balances every year", "BuyoutCheck", ROUNDING),
-            ("The buyout never needs more than its revolver", "FundingGap", 1.0),
+            ("The buyout never needs more than its revolver", "FundingGap", NOTHING),
+            ("The combined balance sheet balances", "PfCheck", ROUNDING),
+            ("Excess returns and distributions give one value", "ValueCheck", 1e-3),
         ] {
-            let cells = years(key);
+            let cells: Vec<CellId> = self.m.model.ids().filter(|&c| place::stem(&self.m.model.cell(c).key) == key).collect();
             if !cells.is_empty() {
-                let (text, ok) = zero(cells, room);
-                out.push((label, text, ok));
-            }
-        }
-        for (label, key, room) in [("The combined balance sheet balances", "PfCheck", ROUNDING), ("Excess returns and distributions give one value", "ValueCheck", 1e3)] {
-            if let Some(c) = self.find(key) {
-                let (text, ok) = zero(vec![c], room);
-                out.push((label, text, ok));
+                out.push(zero(label, self.list(0, &cells), &cells.iter().map(millions).collect::<Vec<_>>(), room));
             }
         }
         if let (Some(a), Some(b)) = (self.find("UsesTotal"), self.find("SourcesTotal")) {
-            let (x, y) = (self.get(a), self.get(b));
-            let ok = (!(x - y).is_nan()).then(|| (x - y).abs() < 1.0);
-            out.push(("Buyout sources equal uses", format!("IFERROR(IF(ABS({}-{})<1,\"OK\",\"LOOK\"),\"{}\")", self.cell(0, a), self.cell(0, b), otherwise(ok)), ok));
+            let gap = millions(&a) - millions(&b);
+            let ok = (!gap.is_nan()).then(|| gap.abs() < NOTHING);
+            let text = format!("IFERROR(IF(ABS({}-{})<ROOM,\"OK\",\"LOOK\"),\"{}\")", self.cell(0, a), self.cell(0, b), otherwise(ok));
+            out.push(Check { label: "Buyout sources equal uses", text, ok, room: Some(NOTHING) });
+        }
+        for (g, label) in self.places.groups.iter().zip(["Interest in the forecast has settled", "Interest in the buyout has settled"]) {
+            let mut v = vec![];
+            let mut rows = vec![];
+            for (line, _) in g.lines.iter().enumerate().filter(|l| l.1.1) {
+                rows.push(g.moved(line) + 1);
+                for l in &g.loops {
+                    let done = self.m.model.passes(self.s, &l.1, PASSES);
+                    let i = l.1.iter().position(|c| self.places.members[c].line == line);
+                    v.extend(i.map(|i| held(Unit::Money, done[PASSES - 1][i] - done[PASSES - 2][i])));
+                }
+            }
+            let cols: Vec<u16> = g.loops.iter().map(|l| l.0).collect();
+            let (a, b) = (cols.iter().min().expect("a loop has a year"), cols.iter().max().expect("a loop has a year"));
+            let list = format!("{INTEREST}!{}{}:{}{}", letters(*a), rows[0], letters(*b), rows[rows.len() - 1]);
+            out.push(zero(label, list, &v, NOTHING));
         }
         out
     }
@@ -831,6 +1103,7 @@ impl Export<'_> {
     fn sources(&self, w: &mut Worksheet) -> Result<(), ExportError> {
         let m = self.m;
         self.title(w, &format!("Sources: {}", m.name), "Every figure in the model: where it is, how it is worked out, and the filing it came from")?;
+        self.status(w, self.names.len() - 1)?;
         let head = strong().set_border_bottom(FormatBorder::Thin).set_border_color(color(INK));
         let widths = [("Key", 28), ("Line", 40), ("Period", 11), ("Kind", 12), ("Where", 17), ("Basis", 60), ("Tag", 44), ("Form", 8), ("Filed", 11), ("Filing", 23)];
         for (i, (h, width)) in widths.into_iter().enumerate() {
@@ -845,7 +1118,8 @@ impl Export<'_> {
             let c = m.model.cell(id);
             let kind = match c.kind {
                 Kind::Input => "assumption",
-                Kind::Filed => "filed",
+                Kind::Filed if m.is_filed(id) => "filed",
+                Kind::Filed => "given",
                 Kind::Formula => "formula",
             };
             for (i, t) in [c.key.as_str(), &c.label, c.period.as_deref().unwrap_or(""), kind].into_iter().enumerate() {
@@ -855,7 +1129,8 @@ impl Export<'_> {
             let home = self.places.home[&id];
             let (tab, cell) = (self.names[home.sheet], home.cell());
             w.write_url_with_format(row, 4, Url::new(format!("internal:'{tab}'!{cell}")).set_text(format!("{tab}!{cell}")), &link)?;
-            w.write_with_format(row, 5, edited.as_deref().unwrap_or(&c.note), &body)?;
+            let by_case = self.layout.live.contains_key(&id).then(|| format!("{BY_CASE}{}{}", if c.note.is_empty() { "" } else { "; " }, c.note));
+            w.write_with_format(row, 5, edited.or(by_case).as_deref().unwrap_or(&c.note), &body)?;
             let facts = m.sources.get(&id).map_or(&[][..], |s| &s.facts);
             if let Some(f) = facts.first() {
                 let mut tags: Vec<&str> = facts.iter().map(|f| f.tag.as_ref()).collect();
@@ -874,13 +1149,35 @@ impl Export<'_> {
 }
 
 impl CompanyModel {
-    /// The model as an Excel workbook, with every formula live.
+    /// The model as an Excel workbook, with the cases it opens with around the plan in `s`.
     pub fn to_xlsx(&self, s: &State) -> Result<Vec<u8>, ExportError> {
+        self.workbook(&self.cases(s), 0)
+    }
+
+    /// The model as an Excel workbook, with every formula live and the case at `live` on show.
+    pub fn workbook(&self, cases: &[Case], live: usize) -> Result<Vec<u8>, ExportError> {
+        let s = &cases[live].state;
         let places = place(self);
+        let layout = cases::Layout::new(self, cases, &places);
         let names: Vec<&'static str> = ["Summary"].into_iter().chain(places.pages.iter().map(|p| p.name)).chain(["Sources"]).collect();
         let revenue = self.model.find(&format!("Revenue.{}", self.last_actual)).map_or(0.0, |c| self.model.get(s, c));
-        let mut x = Export { m: self, s, places, names, looks: HashMap::new(), small: revenue < 1e9, tables: vec![], steps: HashMap::new(), breaker: None };
-        x.plan_steps();
+        let mut x = Export {
+            m: self,
+            s,
+            cases,
+            live,
+            opened: [self.cases(&self.start), self.cases(&cases[0].state)],
+            layout,
+            places,
+            names,
+            looks: HashMap::new(),
+            small: revenue < 1e9,
+            tables: vec![],
+            grids: vec![],
+            steps: HashMap::new(),
+            verdict: (Spot { sheet: 0, row: 0, col: 0 }, false),
+        };
+        x.plan_tables();
 
         let mut book = Workbook::new();
         // The day of the price, not the hour of the export: the same model gives the same file.
@@ -892,13 +1189,16 @@ impl CompanyModel {
         }
         x.summary(&mut sheets[0])?;
         for i in 0..x.places.pages.len() {
-            x.page(&mut sheets[i + FIRST], i)?;
-        }
-        if let Some(i) = x.page_of(SheetId::Value) {
-            let ends = x.sensitivities(&mut sheets[i + FIRST], i)?;
-            if let Some(i) = x.page_of(SheetId::Range) {
-                x.range(&mut sheets[i + FIRST], i, ends)?;
+            let w = &mut sheets[i + FIRST];
+            match x.places.pages[i].name {
+                CASES => x.choose(w)?,
+                INTEREST => x.passes(w, i + FIRST)?,
+                _ => x.page(w, i)?,
             }
+            x.sensitivities(w, i + FIRST)?;
+        }
+        if let Some(i) = x.page_of(SheetId::Range) {
+            x.range(&mut sheets[i + FIRST], i)?;
         }
         for id in [SheetId::Risk, SheetId::Options] {
             if let Some(i) = x.page_of(id) {
@@ -913,23 +1213,18 @@ impl CompanyModel {
     }
 }
 
-/// Adds what the writer has no option for: iterative calculation, and data tables.
+/// Adds what the writer has no option for: data tables.
 fn finish(bytes: &[u8], tables: &[DataTable]) -> Result<Vec<u8>, ExportError> {
     let mut zip = zip::ZipArchive::new(Cursor::new(bytes))?;
     let mut out = zip::ZipWriter::new(Cursor::new(vec![]));
     let mut done = 0;
     for i in 0..zip.len() {
         let mut f = zip.by_index(i)?;
-        let name = f.name().to_string();
+        let name = f.name()?.into_owned();
         let mut data = vec![];
         f.read_to_end(&mut data)?;
         let here: Vec<&DataTable> = tables.iter().filter(|t| name == format!("xl/worksheets/sheet{}.xml", t.sheet + 1)).collect();
-        if name == "xl/workbook.xml" {
-            let text = String::from_utf8_lossy(&data);
-            let new = text.replacen("<calcPr ", "<calcPr iterate=\"1\" iterateCount=\"1000\" iterateDelta=\"1E-9\" ", 1);
-            done += usize::from(new != text);
-            data = new.into_bytes();
-        } else if !here.is_empty() {
+        if !here.is_empty() {
             let mut text = String::from_utf8_lossy(&data).into_owned();
             for t in here {
                 // The formula goes before the value, in place of whatever stands for a missing one.
@@ -951,8 +1246,8 @@ fn finish(bytes: &[u8], tables: &[DataTable]) -> Result<Vec<u8>, ExportError> {
         out.start_file(name, zip::write::SimpleFileOptions::default())?;
         out.write_all(&data)?;
     }
-    if done != tables.len() + 1 {
-        return Err(ExportError("the workbook's settings could not be changed".into()));
+    if done != tables.len() {
+        return Err(ExportError("the tables could not be added".into()));
     }
     Ok(out.finish()?.into_inner())
 }

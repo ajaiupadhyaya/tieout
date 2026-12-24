@@ -1,20 +1,11 @@
 //! One open company: its cases, edits, undo history and derived analysis.
 
-use std::collections::HashMap;
-
 use tieout_data::market::MarketInputs;
 use tieout_data::{Company, Statements};
 use tieout_engine::{CellId, Kind, Model, State};
-use tieout_models::{Bar, Book, Choices, CompanyModel, Hindcast, Implied, Options, Party, Range, Simulation};
+use tieout_models::{Bar, Book, Case, Choices, CompanyModel, Hindcast, Implied, Options, Party, Range, Simulation};
 
 use crate::app::{Opened, Subject};
-
-pub struct Case {
-    pub name: String,
-    pub state: State,
-    /// Figures this case sets for itself. All others follow the base case.
-    pub own: HashMap<CellId, f64>,
-}
 
 struct Step {
     case: usize,
@@ -59,8 +50,10 @@ pub const FUTURES: usize = 20_000;
 impl Desk {
     pub fn new(o: Opened) -> Desk {
         let Opened { subject, company, statements, market, origin } = o;
-        let base = subject.book().start.clone();
-        let mut d = Desk {
+        // A company without a valuation has its filed figures and nothing to vary.
+        let alone = || Case { name: "Base".into(), about: String::new(), state: subject.book().start.clone(), own: Default::default() };
+        let cases = subject.valued().map_or_else(|| vec![alone()], |m| m.cases(&m.start));
+        Desk {
             subject,
             company,
             statements,
@@ -68,7 +61,7 @@ impl Desk {
             origin,
             peers: vec![],
             target: None,
-            cases: vec![Case { name: "Base".into(), state: base.clone(), own: HashMap::new() }],
+            cases,
             active: 0,
             done: vec![],
             undone: vec![],
@@ -77,16 +70,7 @@ impl Desk {
             simulation: None,
             choices: None,
             past: None,
-        };
-        if let Some(m) = d.subject.valued() {
-            let (up, down) = m.default_cases(&base);
-            for (name, edits) in [("Upside", up), ("Downside", down)] {
-                let mut state = base.clone();
-                m.model.set(&mut state, &edits);
-                d.cases.push(Case { name: name.into(), state, own: edits.into_iter().collect() });
-            }
         }
-        d
     }
 
     pub fn book(&self) -> &Book {
@@ -173,8 +157,8 @@ impl Desk {
     /// A copy of the active case under a new name, which becomes the active one.
     pub fn add_case(&mut self, name: &str) {
         let c = &self.cases[self.active];
-        let (state, own) = (c.state.clone(), c.own.clone());
-        self.cases.push(Case { name: name.into(), state, own });
+        let copy = Case { name: name.into(), about: format!("Started as a copy of {}", c.name), ..c.clone() };
+        self.cases.push(copy);
         self.active = self.cases.len() - 1;
         self.forget();
     }

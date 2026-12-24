@@ -121,7 +121,7 @@ fn four_methods_agree() {
     let r = b.input(Meta::new("r", "", Unit::Percent), ronic);
     let last = b.input(Meta::new("n", "", Unit::Money), nopat[n - 1]);
     let flows: Vec<_> = (0..n).map(|i| (Expr::Num(nopat[i] - invest[i]), Expr::Num(i as f64 + 1.0))).collect();
-    let tv = b.formula(Meta::new("tv", "", Unit::Money), dcf::terminal_value(last.into(), growth.into(), r.into(), rate.into()));
+    let tv = b.formula(Meta::new("tv", "", Unit::Money), dcf::terminal_value(last.into(), growth.into(), r.into(), rate.into(), 0.0.into()));
     let pv = b.formula(Meta::new("pv", "", Unit::Money), sum(flows.into_iter().map(|(f, t)| f * dcf::discount(rate, t))));
     let ev = b.formula(Meta::new("ev", "", Unit::Money), pv + tv * dcf::discount(rate, n as f64));
     let m = b.build().unwrap();
@@ -182,7 +182,7 @@ fn matches_published_two_stage_example() {
         value.push(Expr::Num(flow) * dcf::discount(w, t as f64));
     }
     let last = ebit * (1.0 - tax) * (1.0 + growth).powi(5);
-    let tv = dcf::terminal_value(last.into(), 0.06.into(), 0.12.into(), w.into());
+    let tv = dcf::terminal_value(last.into(), 0.06.into(), 0.12.into(), w.into(), 0.0.into());
     value.push(tv * dcf::discount(w, 5.0));
     let firm = b.formula(Meta::new("firm", "", Unit::Money), sum(value));
     let m = b.build().unwrap();
@@ -247,18 +247,6 @@ fn reverse_dcf_round_trips() {
             assert!(close(m.model.get(&t, m.keys.value), target, 1e-7), "{}", m.model.cell(cell).key);
         }
     }
-}
-
-#[test]
-fn cases_order_and_restore() {
-    let m = build("KO", 90.0);
-    let value = |c: &[(CellId, f64)]| {
-        let mut s = m.start.clone();
-        m.model.set(&mut s, c);
-        m.model.get(&s, m.keys.value)
-    };
-    let (up, down) = m.default_cases(&m.start);
-    assert!(value(&down) < value(&[]) && value(&[]) < value(&up));
 }
 
 #[test]
@@ -574,4 +562,17 @@ fn a_company_that_never_gives_its_operating_costs_has_no_value_until_they_are_ty
     assert!(m.model.get(&m.start, m.keys.value).is_nan(), "costs nobody gave must not count as profit");
     let names: Vec<_> = m.missing(&m.start).iter().map(|&c| m.model.cell(c).key.clone()).collect();
     assert!(names.iter().any(|k| k.starts_with("OtherOperatingRate")), "{names:?}");
+}
+
+#[test]
+fn interest_can_be_charged_on_opening_balances_instead_of_average_ones() {
+    let m = common::build("KO", 93.59);
+    let get = |s: &tieout_engine::State, k: &str| m.model.get(s, m.model.find(k).unwrap());
+    let owed = |s: &tieout_engine::State, y: &str| ["ShortDebt", "LongDebt", "Revolver"].iter().map(|k| get(s, &format!("{k}.{y}"))).sum::<f64>();
+    let mut s = m.start.clone();
+    let rate = get(&s, "DebtRate.FY28E");
+    assert!((get(&s, "InterestExpense.FY28E") / (rate * (owed(&s, "FY27E") + owed(&s, "FY28E")) / 2.0) - 1.0).abs() < 1e-12);
+    m.model.set(&mut s, &[(m.model.find("AverageInterest").unwrap(), 0.0)]);
+    assert!((get(&s, "InterestExpense.FY28E") / (rate * owed(&s, "FY27E")) - 1.0).abs() < 1e-12);
+    assert!(get(&s, "BalanceCheck.FY28E").abs() < 5e6);
 }

@@ -10,9 +10,9 @@ everything follows at once. Press Enter on any figure to see its formula, then i
 
 - **Real figures only.** Every reported figure comes from a company's own SEC filings and every market figure from a named
   source, and says which. Every assumption says how its default was set.
-- **One linked model.** Forecast, valuation, peers, buyout, merger, credit and simulation run on one set of cells: 1,854
-  for Coca-Cola, 2,206 with six peers and a company to buy.
-- **Checked twice.** Separate Python code recalculates 47 exported workbooks and agrees to one part in a billion.
+- **One linked model.** Forecast, valuation, peers, buyout, merger, credit and simulation run on one set of cells: 2,003
+  for Coca-Cola, 2,436 with six peers and a company to buy.
+- **Checked twice.** Separate Python code recalculates 67 exported workbooks and agrees to one part in a billion.
 - **Fast.** A new value 27 µs after an edit; 100,000 futures of the forecast and its value in 14 ms. [How that was measured](docs/benchmarks.md).
 - **Honest about its forecasts.** The app replays them against what happened, and shows how far off they were.
 
@@ -38,6 +38,7 @@ you can read and are sent only to sec.gov. `tieout contact --forget` deletes the
 | `e` | type one |
 | `Enter` | trace a figure to its filing |
 | `c` `n` `v` | next case, new case, compare cases |
+| `g` | on the value, buyout and merger screens: the result across two assumptions at once |
 | `u` `U` | undo, redo |
 | `x` | export to Excel, every formula live |
 | `a` `d` | add a peer or choose a company to buy; drop a peer |
@@ -55,26 +56,29 @@ The same models without the app: `tieout statements KO`, `tieout dcf KO --json`,
 - **Filings.** Up to ten years and the year to date, mapped from XBRL to one standard layout. Four checks per period:
   balance sheet, cash flow, change in cash, and earnings per share.
 - **Forecast.** Linked income statement, balance sheet and cash flow. Interest depends on average debt and cash, which
-  depend on interest; the loop is solved, not cut. Depreciation follows the assets and is charged against profit.
+  depend on interest; the loop is solved, not cut, and one switch charges interest on opening balances instead. Depreciation follows the assets and is charged against profit.
 - **Cost of capital.** Industry beta relevered for the company, implied equity premium, a default spread from interest
   coverage. A regression beta and a five-factor cost of equity are shown as cross-checks.
 - **Value.** Mid-year discounting, a terminal value that pays the full tax rate and charges growth for the reinvestment it needs, an
   exit-multiple cross-check, and a reverse DCF: what today's price would need.
+- **Cases.** Upside and downside move growth and margins by one standard deviation of the company's own past ten years, at most ten and
+  five points. Stress adds its worst single year on top, fading over three. Each says what it was measured from, and any case can be changed or added.
 - **Peers.** Six are proposed by industry and size, and you can change them. Their years are restated to the company's
   own fiscal year. Four multiples, on filed and on forecast figures, with quartiles and a line of multiple against growth.
 - **Leveraged buyout.** Sources and uses, four kinds of debt, a cash sweep, covenants, the limit on interest deductions,
-  the sponsor's return and where it comes from, and the highest price that still gives a wanted return.
+  the sponsor's return and where it comes from, and the highest price that still gives a wanted return. The return and the money
+  multiple across the premium, the size of the loan and the year of sale, each against the exit multiple.
 - **Merger.** Cash, stock and debt; purchase price allocation with deferred tax; savings; change in earnings per share;
-  break-even savings; return on the price against the cost of capital; the combined balance sheet.
+  break-even savings; the change across the premium, the share paid in stock and the savings; return on the price against the cost of capital; the combined balance sheet.
 - **Range.** Every method's value side by side, against today's price and the past year.
 - **Credit.** Cover and leverage, a rating implied by interest cover, both Altman scores, how much debt the company could
   carry at a chosen rating, a downturn run year by year, and what each class of lender would recover in a failure.
 - **Banks.** Interest, fees, costs, provisions and required capital, then the value of returns above the cost of equity.
   The same value has to come out of the cash a bank can pay its owners, and does.
 - **Simulation.** Yearly growth and margins drawn from how much the company's own have varied, and moving together as they
-  did, through the whole linked model. The discount rate and long-run growth are drawn separately: the first from how far
-  estimates of beta disagree, the second from a judgement. Months already filed are not drawn. The screen shows 20,000
-  futures and what drives their spread.
+  did, through the linked forecast and its valuation, not the peers or deals. The discount rate and long-run growth are
+  drawn separately: the first from how far estimates of beta disagree, the second from a judgement. Months already filed
+  are not drawn. The screen shows 20,000 futures and what drives their spread.
 - **Real options.** What it is worth to be able to expand, close or delay, on a 500-step lattice fed by the model's own
   value, cash flow and assets.
 - **Hindcast.** The default forecast rebuilt as of each past annual report, with only what was public then, against what
@@ -84,6 +88,8 @@ The same models without the app: `tieout statements KO`, `tieout dcf KO --json`,
 
 ![Tracing a figure to its filing](docs/images/trace.png)
 ![Buyout screen](docs/images/lbo.png)
+![The buyout's return across premium, loan and year of sale](docs/images/tables.png)
+![Four cases compared](docs/images/cases.png)
 ![Range screen](docs/images/range.png)
 ![Simulation screen](docs/images/risk.png)
 ![Hindcast screen](docs/images/hindcast.png)
@@ -96,23 +102,40 @@ app would propose.
 ![Summary tab in Excel](docs/images/workbook.png)
 
 - A summary with the value, eight years at a glance, a chart and live checks, then a tab for each screen but the hindcast, and one for sources.
+- A *Cases* tab holds every case side by side. Choose one from the list and the whole workbook follows, with its name at the top of
+  every tab. The same tab compares value, returns, leverage and earnings per share for all of them at once.
 - Every line of the model is a formula. Assumptions are blue on yellow; change one and the whole workbook follows.
-- The two sensitivity tables are real Excel data tables, so they follow too. So does the football field.
+- Money and shares are held in millions, so typing 150 means $150 million. Per-share figures are in dollars.
+- Rows can be copied. A forecast row is one formula across, with `$` where years share an assumption, and a year stands in the same
+  column on every tab. A cell that has to differ, such as a first year that is part reported, has a dotted border.
+- No circular references. Interest depends on cash and cash on interest, so the *Interest* tab works the figures out in twelve passes,
+  one under the other, and a check fails if the last pass still moved anything.
+- No macros, no hidden tabs, no nested `IF`s, no formula over 150 characters, and nothing newer than Excel 2010.
+- The case on show and the state of all checks show at the top of every tab.
+- Sensitivity tables, two on *Value*, six on *LBO* and, when there is a company to buy, four on *Merger*, and the comparison of the
+  cases are real Excel data tables, so they follow too. So does the football field.
 - An assumption changed in the app before the export is marked, with what it was.
 - *Sources* lists every figure: where it is, how it is worked out, and for a filed one the tag, the form and a link to the filing.
 - The simulation and the option values cannot be formulas. They are copied from the app, and labelled as copies.
 
 ## How it is checked
 
-- `checks/verify.py` recalculates every formula and sensitivity table in 47 exported workbooks (16 companies and 7 banks,
-  base and stressed, and Ford without its debt figure) with separate Python code, and rebuilds each forecast, valuation, peer comparison, buyout, merger, credit view and bank by
+- `checks/verify.py` recalculates every formula, sensitivity table and comparison in 67 exported workbooks (16 companies and 7 banks,
+  base and stressed, four with interest on opening balances, 16 with other cases on show, changed by hand or added, and Ford without its debt figure) with separate Python code, and rebuilds each forecast, valuation, peer comparison, buyout, merger, credit view and bank by
   hand. It prices the options on its own lattice and repeats single trials of the simulation. All agree to one part in a
   billion. A second simulation, drawn with Python's own random numbers, has to agree within sampling error on the mean value
   and on the spread and correlation of what is drawn.
-- Excel itself agrees. Three workbooks were opened in Excel for Mac 16.118 and changed there: Coca-Cola with its peers and
-  JPMorgan got other growth and discount rates, and Ford the debt figure its filings leave out. The files Excel saved were
-  compared with the Python check. All 2,097, 954 and 2,008 cells, the links between tabs and the sensitivity tables match to
-  one part in a billion. This was done by hand, for those three companies.
+- It also rebuilds every case of every workbook by hand but Ford's without debt, measures again from the filed years how far the
+  upside, downside and stress cases go, and then does what a person would: changes the assumptions and the case on show, and expects
+  the middle of every table to equal the live figure.
+- `checks/structure.py` audits how each workbook is built: circular references, rows that stop copying across without a mark, missing `$`,
+  numbers buried in formulas, long formulas, nested `IF`s, hidden rows and tabs, and years out of line. `checks/plant.py` then
+  plants 43 faults, one at a time, to prove that the checkers catch each, and tries an untouched copy to prove that they pass it.
+- Excel itself agrees. Coca-Cola, Delta and JPMorgan were opened in Excel for Mac 16.118, which gave no warning about circular
+  references. Each was switched to another case and changed there: a case's growth, the premium and size of the loan in a buyout, the
+  premium and share paid in stock in a merger, and a bank's discount rate. The files Excel saved were compared with the Python check.
+  All 4,960, 4,828 and 1,277 figures, in the models, links, tables and case comparison, match to one part in a billion. This was
+  done by hand, for those three companies.
 - Published worked examples are reproduced: Damodaran's two-stage value, his Goldman Sachs valuation of May 2011 and three
   of his real options, and an American put from Hull.
 - Tests run on real filings from 24 companies. For the first 18, in every year held, no company's net income disagrees
@@ -125,6 +148,8 @@ app would propose.
 cargo test --workspace
 cargo run --release -p tieout-models --example export_all -- books
 uv run --no-project --with openpyxl python checks/verify.py books
+uv run --no-project --with openpyxl python checks/structure.py books
+uv run --no-project --with openpyxl python checks/plant.py books
 ```
 
 ## Speed
@@ -134,8 +159,8 @@ Measured on an Apple M2 Pro. The targets were set before anything was built. [Al
 | | Target | Median |
 |---|---|---|
 | Edit an assumption, new value | under 1 ms | 27 µs |
-| Key press to finished frame, value screen | under 16 ms | 5.3 ms |
-| Start the program and value a company from saved data | under 200 ms | 40 ms |
+| Key press to finished frame, value screen | under 16 ms | 4.8 ms |
+| Start the program and value a company from saved data | under 200 ms | 37 ms |
 | 100,000 futures of the forecast and its value | under 1 s | 14 ms |
 
 ## Limits
@@ -147,6 +172,8 @@ Measured on an Apple M2 Pro. The targets were set before anything was built. [Al
   For JPMorgan that is 44% of the value.
 - The simulation's spreads come from ten years at most and are capped, so rare disasters are under-represented. In the
   hindcast its 5–95% band held fewer results than the 90% it should.
+- The upside and downside cases add one standard deviation in every forecast year. Five such years in a row are much rarer than one, so
+  read them as wide bounds, not as likely outcomes.
 - A credit rating here is read from interest cover alone. A company that would be worth more than it owes even on earnings
   that barely pay its way gets no recovery figure in the headline. Recovery uses a usual multiple and typical liquidation rates, not
   the company's own loan documents.
@@ -166,8 +193,7 @@ Measured on an Apple M2 Pro. The targets were set before anything was built. [Al
 - Loan terms are common shapes and spreads by rating, not quotes. The base rate is read from the Treasury curve, because
   no free SOFR forward curve exists. New merger debt is not repaid in the years shown.
 - There are no separate quarterly columns yet, and no way to choose a past date from the app.
-- The workbook needs iterative calculation, because interest depends on cash and cash on interest. It is switched on in the file.
-  If an error ever gets into that loop, the summary has a switch that clears it.
+- Twelve passes settle interest in every workbook tried. An extreme change made in Excel could need more; a check on the summary says so.
 
 Tieout shows what assumptions imply. It is not investment advice.
 
@@ -176,5 +202,7 @@ Tieout shows what assumptions imply. It is not investment advice.
 `engine` compiles formulas to a flat list and recomputes only what changed. `data` fetches, caches and maps filings.
 `models` builds the company model and the workbook. `tui` is the interface. `tieout` is the program.
 `docs/record.py` makes the pictures on this page by running the program.
+
+Licensed under the [MIT License](LICENSE). The filings and market data belong to their sources.
 
 Data: SEC EDGAR, US Treasury, Yahoo Finance, Aswath Damodaran (NYU Stern), Kenneth French (Dartmouth).

@@ -6,7 +6,7 @@ use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
 use tieout_data::{TieKind, TieStatus};
 use tieout_engine::{CellId, Kind, Unit};
-use tieout_models::{Row, Sheet, SheetId, Style as RowStyle};
+use tieout_models::{Down, Grid, Row, Sheet, SheetId, Style as RowStyle};
 
 use crate::app::{App, Cursor, Hit, Message, Mode, SHEETS, place};
 use crate::desk::{Desk, GRID_GROWTH, GRID_RATES};
@@ -128,6 +128,7 @@ pub fn draw(app: &mut App, f: &mut Frame) {
         Mode::Help => help(app, &mut p, area),
         Mode::Notes => notes(app, &mut p, area),
         Mode::Compare => compare(app, &mut p, area),
+        Mode::Grids(all, at) => grids(app, &mut p, area, all, *at),
         Mode::Command(t, i) => command(app, &mut p, area, t, *i),
         Mode::Pick(t, i) => pick(app, &mut p, area, t, *i),
         Mode::Contact(t, q) => contact(app, &mut p, area, t, q),
@@ -201,8 +202,8 @@ fn footer(app: &mut App, p: &mut Pen, r: Rect) {
         SheetId::Filings => vec!["↑↓←→ move", "i notes", "⏎ trace", "/ go", "? help"],
         SheetId::Forecast => vec!["u undo", "c case", "f fill", "- + nudge", "e type", "⏎ trace", "/ go", "? help"],
         SheetId::Peers => vec!["←→ move", "/ go", "⏎ trace", "d drop", "a add", "? help"],
-        SheetId::Merger => vec!["- + nudge", "/ go", "⏎ trace", "e type", "a target", "? help"],
-        SheetId::Buyout => vec!["c case", "- + nudge", "/ go", "⏎ trace", "e type", "? help"],
+        SheetId::Merger => vec!["- + nudge", "g tables", "/ go", "⏎ trace", "e type", "a target", "? help"],
+        SheetId::Buyout => vec!["c case", "- + nudge", "g tables", "/ go", "⏎ trace", "e type", "? help"],
         SheetId::Hindcast => vec!["/ go", "←→ report", "? help"],
         SheetId::Range => vec!["↑↓ move", "c case", "⏎ trace", "/ go", "? help"],
         _ => vec!["u undo", "c case", "←→ nudge", "e type", "⏎ trace", "/ go", "? help"],
@@ -828,7 +829,8 @@ fn trace(app: &App, p: &mut Pen, area: Rect, path: &[(CellId, usize)]) {
     if !cell.note.is_empty() {
         let lead = match cell.kind {
             Kind::Input => "Assumption: ",
-            Kind::Filed => "Filed figure, ",
+            Kind::Filed if b.is_filed(c) => "Filed figure, ",
+            Kind::Filed => "Given: ",
             Kind::Formula => "",
         };
         say(p, &mut y, &format!("{lead}{}", cell.note), t.quiet(), 3);
@@ -866,7 +868,8 @@ fn trace(app: &App, p: &mut Pen, area: Rect, path: &[(CellId, usize)]) {
             let on = i == at;
             let kind = match m.cell(x).kind {
                 Kind::Input => "assumption",
-                Kind::Filed => "filed",
+                Kind::Filed if b.is_filed(x) => "filed",
+                Kind::Filed => "given",
                 Kind::Formula => "",
             };
             let row = figure_style(app, d, t, x, RowStyle::Line);
@@ -909,6 +912,7 @@ fn help(app: &App, p: &mut Pen, area: Rect) {
             ("c", "next case"),
             ("n", "new case from this one"),
             ("v", "compare all cases"),
+            ("g", "tables across two assumptions, on Value, LBO and Merger"),
             ("x", "export to Excel, formulas included"),
         ]);
     }
@@ -967,23 +971,21 @@ fn compare(app: &App, p: &mut Pen, area: Rect) {
     let fits = ((area.width - 12 - label) / 13) as usize;
     let skip = (d.active + 1).saturating_sub(fits);
     let cases: Vec<_> = d.cases.iter().enumerate().skip(skip).take(fits).collect();
-    let mut all = vec![(k.value, t.strong())];
-    all.extend([k.upside, k.enterprise, k.wacc].map(|c| (c, t.text())));
-    if let Some(year) = v.forecast_labels.last() {
-        let keys = ["Revenue", "OperatingMargin", "FreeCashFlow", "CommonIncome", "ReturnOnEquity"];
-        all.extend(keys.iter().filter_map(|key| m.find(&format!("{key}.{year}"))).map(|c| (c, t.text())));
-    }
+    let mut all: Vec<_> = v.compared().into_iter().map(|c| (c, if c == k.value { t.strong() } else { t.text() })).collect();
     let differs = |c: &CellId| {
         let x = |i: usize| m.get(&d.cases[i].state, *c);
         d.is_input(*c) && (1..d.cases.len()).any(|i| x(i) != x(0) && !(x(i).is_nan() && x(0).is_nan()))
     };
     all.extend(m.ids().filter(differs).map(|c| (c, t.input())));
-    let h = (all.len() as u16 + 6).min(area.height - 4);
-    let r = p.panel(middle(area, label + 13 * cases.len() as u16 + 8, h), "Cases side by side");
+    let wide = label + 13 * cases.len() as u16;
+    // Where the case on screen comes from.
+    let about = words::fold(&d.cases[d.active].about, wide as usize);
+    let h = (all.len() as u16 + 7 + about.len() as u16).min(area.height - 2);
+    let r = p.panel(middle(area, wide + 8, h), "Cases side by side");
     for (j, (i, c)) in cases.iter().enumerate() {
         p.right(r.x + label + 13 * j as u16, r.y, 12, &c.name.chars().take(12).collect::<String>(), if *i == d.active { t.accent().add_modifier(Modifier::BOLD) } else { t.strong() });
     }
-    let room = r.height as usize - 3;
+    let room = (r.height as usize).saturating_sub(4 + about.len());
     for (n, &(c, style)) in all.iter().take(room).enumerate() {
         let y = r.y + 1 + n as u16;
         if n + 1 == room && all.len() > room {
@@ -995,7 +997,56 @@ fn compare(app: &App, p: &mut Pen, area: Rect) {
             p.right(r.x + label + 13 * j as u16, y, 12, &format::alone(m.cell(c).unit, m.get(&case.state, c)), style);
         }
     }
+    for (i, l) in about.iter().enumerate() {
+        p.put(r.x, r.bottom() - 2 - (about.len() - i) as u16, r.width, l, t.text());
+    }
     p.put(r.x, r.bottom() - 1, r.width, "Teal lines are the assumptions that differ.   c next case   esc close", t.quiet());
+}
+
+/// Tables across two assumptions, two side by side, as many pairs as the window has room for.
+fn grids(app: &App, p: &mut Pen, area: Rect, all: &[(Grid, Vec<Vec<f64>>)], at: usize) {
+    const LEFT: u16 = 9;
+    const TALL: u16 = 9;
+    let d = app.desk.as_ref().unwrap();
+    let Some(v) = d.subject.valued() else { return };
+    let (m, t) = (&v.model, p.t);
+    let cell = if area.width >= 120 { 9 } else { 7 };
+    let wide = LEFT + 5 * cell;
+    let pairs = all.len().div_ceil(2);
+    let room = (area.height.saturating_sub(6) / TALL).max(1) as usize;
+    let shown = pairs.min(room);
+    let first = if shown == pairs { 0 } else { at.min(pairs - shown) };
+    let r = p.panel(middle(area, 2 * wide + 8, shown as u16 * TALL + 4), &format!("What if, {} case", d.cases[d.active].name));
+    // A figure that would touch its neighbour goes without its decimals.
+    let short = |unit: Unit, x: f64| {
+        let s = format::alone(unit, x);
+        if s.chars().count() < cell as usize { s } else { format::whole(unit, x) }
+    };
+    for (n, (g, figures)) in all.iter().enumerate().skip(2 * first).take(2 * shown) {
+        let (x, y) = (r.x + (n % 2) as u16 * (wide + 3), r.y + ((n / 2 - first) as u16) * TALL);
+        let (what, across) = g.title.rsplit_once(": ").unwrap_or((&g.title, ""));
+        p.heading(x, y, wide, what);
+        p.put(x, y + 1, wide, across, t.quiet());
+        let level = |c: CellId, by: f64| short(m.cell(c).unit, d.get(v.level(c)) + by);
+        for (j, by) in (0..).zip(g.over.steps) {
+            p.right(x + LEFT + j * cell, y + 2, cell, &level(g.over.lever, by), t.quiet());
+        }
+        let last = figures.len() - 1;
+        for (i, line) in figures.iter().enumerate() {
+            let y = y + 3 + i as u16;
+            let (name, middle) = match &g.down {
+                Down::Lever(a) => (level(a.lever, a.steps[i]), i == 2),
+                Down::Years(years) => (years[i].0.clone(), i == last),
+            };
+            p.right(x, y, LEFT - 1, &name, t.quiet());
+            for (j, x_) in (0..).zip(line) {
+                let style = if middle && j == 2 { t.accent().add_modifier(Modifier::BOLD) } else { t.text() };
+                p.right(x + LEFT + j * cell, y, cell, &short(m.cell(g.result).unit, *x_), style);
+            }
+        }
+    }
+    let more = if shown < pairs { "g more tables   " } else { "" };
+    p.put(r.x, r.bottom() - 1, r.width, &format!("Each figure is a full run of the model. Marked: as it stands.   {more}esc close"), t.quiet());
 }
 
 fn command(app: &App, p: &mut Pen, area: Rect, text: &str, at: usize) {

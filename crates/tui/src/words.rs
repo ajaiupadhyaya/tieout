@@ -22,6 +22,7 @@ pub fn name(m: &Model, c: CellId, home: Option<&str>) -> String {
 
 fn piece(m: &Model, e: &Expr, home: Option<&str>) -> Piece {
     let go = |e: &Expr| piece(m, e, home);
+    let list = |v: &[CellId]| v.iter().map(|&c| name(m, c, home)).collect::<Vec<_>>().join(", ");
     match e {
         Expr::Num(x) if x.is_nan() => Piece("an error".into(), 4),
         Expr::Num(x) => {
@@ -45,6 +46,7 @@ fn piece(m: &Model, e: &Expr, home: Option<&str>) -> Piece {
             }
             Piece(s, 1)
         }
+        Expr::Bin(BinOp::Sub, a, b) if matches!(&**b, Expr::Num(x) if *x == 0.0) => go(a),
         Expr::Bin(BinOp::Sub, a, b) => Piece(format!("{} − {}", wrap(go(a), 1), wrap(go(b), 2)), 1),
         Expr::Bin(BinOp::Add, a, b) => match &**b {
             Expr::Num(x) if *x == 0.0 => go(a),
@@ -70,7 +72,16 @@ fn piece(m: &Model, e: &Expr, home: Option<&str>) -> Piece {
                 100 => "the highest".into(),
                 n => format!("the {n}th percentile"),
             };
-            Piece(format!("{which} of {}, errors left out", v.iter().map(|&c| name(m, c, home)).collect::<Vec<_>>().join(", ")), 0)
+            Piece(format!("{which} of {}, errors left out", list(v)), 0)
+        }
+        Expr::Mean(v) => Piece(format!("the average of {}, errors left out", list(v)), 0),
+        Expr::SumProduct(a, b) => {
+            let pairs: Vec<_> = a.iter().zip(b).map(|(&a, &b)| format!("{} × {}", name(m, a, home), name(m, b, home))).collect();
+            Piece(pairs.join(" + "), 1)
+        }
+        Expr::Lookup(x, from, found) => {
+            let column = |v: &[CellId]| v.first().map_or(String::new(), |&c| m.cell(c).label.clone());
+            Piece(format!("{}, from the last row whose {} is no more than {}", column(found), column(from), wrap(go(x), 1)), 0)
         }
         Expr::IfGt(v) => {
             let [a, b, yes, no] = &**v;
@@ -105,4 +116,29 @@ pub fn fold(text: &str, width: usize) -> Vec<String> {
         line.push_str(word);
     }
     lines
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tieout_engine::{Builder, Meta, Unit, lookup, mean, sum_product};
+
+    #[test]
+    fn averages_pairs_and_tables_read_as_sentences() {
+        let mut b = Builder::new();
+        let cell = |b: &mut Builder, key: &str, label: &str, x: f64| b.input(Meta::new(key, label, Unit::Number), x);
+        let (x, y) = (cell(&mut b, "X", "Growth", 1.0), cell(&mut b, "Y", "Margin", 2.0));
+        let floors = [cell(&mut b, "F1", "Cover from", 0.0), cell(&mut b, "F2", "Cover from", 2.0)];
+        let found = [cell(&mut b, "S1", "Spread", 0.1), cell(&mut b, "S2", "Spread", 0.2)];
+        let mut say = |key: &str, e: Expr| b.formula(Meta::new(key, key, Unit::Number), e);
+        let cells = [say("A", mean([x, y])), say("B", sum_product([x, y], [y, x])), say("C", lookup(x, floors, found)), say("D", Expr::Cell(x) - Expr::Num(0.0))];
+        let m = b.build().unwrap();
+        let said = cells.map(|c| formula(&m, c).unwrap());
+        assert_eq!(said, [
+            "the average of Growth, Margin, errors left out",
+            "Growth × Margin + Margin × Growth",
+            "Spread, from the last row whose Cover from is no more than Growth",
+            "Growth",
+        ]);
+    }
 }

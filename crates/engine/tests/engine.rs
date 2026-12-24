@@ -293,3 +293,76 @@ fn a_sweep_starts_from_the_state_it_is_given() {
         }
     }
 }
+
+#[test]
+fn a_lookup_takes_the_last_row_reached() {
+    let mut b = Builder::new();
+    let x = input(&mut b, "x", 2.5);
+    let keys: Vec<_> = [-10.0, 1.0, 2.5, 4.0].iter().enumerate().map(|(i, v)| input(&mut b, &format!("k{i}"), *v)).collect();
+    let values: Vec<_> = [9.0, 7.0, 5.0, 3.0].iter().enumerate().map(|(i, v)| input(&mut b, &format!("v{i}"), *v)).collect();
+    let y = formula(&mut b, "y", lookup(x, keys, values.clone()) * 2.0);
+    let m = b.build().unwrap();
+    let mut s = m.state();
+    assert_eq!(m.get(&s, y), 10.0, "a row is reached at its own key");
+    for (at, want) in [(-50.0, 18.0), (0.0, 18.0), (1.0, 14.0), (2.4999, 14.0), (100.0, 6.0)] {
+        m.set(&mut s, &[(x, at)]);
+        assert_eq!(m.get(&s, y), want, "{at}");
+    }
+    let g = m.gradient(&s, y);
+    assert_eq!((g[values[3].index()], g[values[2].index()], g[x.index()]), (2.0, 0.0, 0.0));
+    m.set(&mut s, &[(x, f64::NAN)]);
+    assert!(m.get(&s, y).is_nan());
+}
+
+#[test]
+fn a_mean_leaves_errors_out_and_products_do_not() {
+    let mut b = Builder::new();
+    let a: Vec<_> = [1.0, f64::NAN, 4.0].iter().enumerate().map(|(i, v)| input(&mut b, &format!("a{i}"), *v)).collect();
+    let c: Vec<_> = [2.0, 3.0, 5.0].iter().enumerate().map(|(i, v)| input(&mut b, &format!("c{i}"), *v)).collect();
+    let mean_of = formula(&mut b, "mean", mean(a.clone()));
+    let dot = formula(&mut b, "dot", sum_product(a.clone(), c));
+    let m = b.build().unwrap();
+    let mut s = m.state();
+    assert_eq!(m.get(&s, mean_of), 2.5);
+    assert!(m.get(&s, dot).is_nan());
+    m.set(&mut s, &[(a[1], 7.0)]);
+    assert_eq!((m.get(&s, mean_of), m.get(&s, dot)), (4.0, 43.0));
+    m.set(&mut s, &[(a[0], f64::NAN), (a[1], f64::NAN), (a[2], f64::NAN)]);
+    assert!(m.get(&s, mean_of).is_nan(), "there is no mean of nothing");
+}
+
+#[test]
+fn a_model_lists_its_loops_in_order() {
+    let mut b = Builder::new();
+    let x = input(&mut b, "x", 100.0);
+    let mut open = x;
+    for y in 1..=2 {
+        let t = b.tear(Meta::new(format!("interest{y}"), "", Unit::Money), 0.0);
+        let close = formula(&mut b, &format!("close{y}"), open + t);
+        b.define(t, (open + close) * 0.01);
+        open = close;
+    }
+    let m = b.build().unwrap();
+    let names: Vec<Vec<&str>> = m.loops().iter().map(|l| l.iter().map(|&c| m.cell(c).key.as_str()).collect()).collect();
+    assert_eq!(names, [["interest1", "close1"], ["interest2", "close2"]]);
+}
+
+#[test]
+fn a_loop_written_out_as_passes_ends_where_the_solver_does() {
+    let mut b = Builder::new();
+    let open = input(&mut b, "open", 100.0);
+    let rate = input(&mut b, "rate", 0.1);
+    let t = b.tear(Meta::new("interest", "", Unit::Money), 0.0);
+    let close = formula(&mut b, "close", open + t);
+    b.define(t, (open + close) * rate / 2.0);
+    let m = b.build().unwrap();
+    let mut s = m.state();
+    m.set(&mut s, &[(open, 200.0)]);
+    let passes = m.passes(&s, &m.loops()[0], 20);
+    let near = |a: &[f64], b: [f64; 2]| a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-12);
+    assert!(near(&passes[0], [20.0, 200.0]), "the first pass knows no interest: {:?}", passes[0]);
+    assert!(near(&passes[1], [21.0, 220.0]), "{:?}", passes[1]);
+    for (x, c) in passes[19].iter().zip(&m.loops()[0]) {
+        assert!((x / m.get(&s, *c) - 1.0).abs() < 1e-14);
+    }
+}

@@ -2,7 +2,7 @@ use std::collections::HashMap;
 
 use crate::build::{Cell, Kind, Loop, Step};
 use crate::expr::CellId;
-use crate::tape::Ins;
+use crate::tape::{Compiler, Ins};
 
 pub(crate) const LOOP_LIMIT: usize = 400;
 pub(crate) const LOOP_TOLERANCE: f64 = 1e-14;
@@ -52,6 +52,50 @@ impl Model {
             }
         });
         v
+    }
+
+    /// The cells of every loop, in the order they were made. Loops come in the order they are solved.
+    pub fn loops(&self) -> Vec<Vec<CellId>> {
+        let mut out = vec![];
+        for step in &self.steps {
+            if let Step::Loop(l) = step {
+                let mut cells: Vec<CellId> = l.cells.iter().map(|&c| CellId(c)).collect();
+                cells.sort_unstable();
+                out.push(cells);
+            }
+        }
+        out
+    }
+
+    /// A loop worked through by hand, `n` times over: what each of its cells comes to in each pass,
+    /// in the order given. A pass takes the cells that close the loop from the pass before, and the
+    /// first takes them from where they start. All other cells are as they are in `s`.
+    pub fn passes(&self, s: &State, cells: &[CellId], n: usize) -> Vec<Vec<f64>> {
+        let mut c = Compiler { regs: s.regs.clone(), code: vec![] };
+        let (closing, body): (Vec<CellId>, Vec<CellId>) = cells.iter().partition(|&&c| self.cell(c).loop_start().is_some());
+        for id in body {
+            c.compile_into(&self.cell(id).expr, id.0);
+        }
+        let closing: Vec<(CellId, u32)> = closing
+            .into_iter()
+            .map(|id| {
+                c.regs[id.index()] = self.cell(id).loop_start().expect("it was chosen for that");
+                let next = c.slot(0.0);
+                c.compile_into(&self.cell(id).expr, next);
+                (id, next)
+            })
+            .collect();
+        let mut out = vec![];
+        for _ in 0..n {
+            for i in &c.code {
+                i.run(&mut c.regs);
+            }
+            for &(id, next) in &closing {
+                c.regs[id.index()] = c.regs[next as usize];
+            }
+            out.push(cells.iter().map(|c0| c.regs[c0.index()]).collect());
+        }
+        out
     }
 
     /// A fully evaluated state with every input at its starting value.

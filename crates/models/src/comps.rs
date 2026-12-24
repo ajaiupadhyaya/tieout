@@ -1,7 +1,7 @@
 //! Trading comparables: what the market pays for similar companies, applied to this one.
 
 use chrono::{Months, NaiveDate};
-use tieout_engine::{CellId, Expr, Unit, if_err, if_gt, pow, quantile, sum};
+use tieout_engine::{CellId, Expr, Unit, if_err, if_gt, mean, quantile, sum, sum_product};
 
 use crate::company::Work;
 use crate::forecast::Plan;
@@ -25,7 +25,7 @@ pub(crate) const METRICS: [Metric; 4] = [
 pub(crate) const STATISTICS: [(&str, &str); 6] =
     [("High", "Highest"), ("Upper", "75th percentile"), ("Median", "Median"), ("Mean", "Mean"), ("Lower", "25th percentile"), ("Low", "Lowest")];
 
-fn name_of(under: &str) -> &'static str {
+pub fn name_of(under: &str) -> &'static str {
     match under {
         "Revenue" => "Revenue",
         "Ebitda" => "EBITDA",
@@ -54,14 +54,19 @@ impl Work<'_> {
         let saved = if p.saved { ", saved with the app" } else { "" };
         let key = format!("Other{key}");
         match v {
-            Some(v) => self.known(&key, &period, label, unit, &format!("{note}{saved}"), v),
+            Some(v) => self.given(&key, Some(&period), label, unit, &format!("{note}{saved}"), v),
             None => self.input(&key, Some(&period), label, unit, "not found in the filings; type a value", f64::NAN),
         }
     }
 
-    /// Another company's figure for the twelve months that end on `end`.
-    pub fn about_year(&mut self, p: &Party, under: &str, of: fn(&Figures) -> Option<f64>, end: NaiveDate) -> Expr {
+    /// Another company's figure for this company's fiscal year `year`, which ends on `end`.
+    pub fn about_year(&mut self, p: &Party, under: &str, of: fn(&Figures) -> Option<f64>, year: &str, end: NaiveDate) -> Expr {
+        let (key, period) = (format!("Restated{under}"), format!("{} {year}", p.ticker));
+        if let Some(c) = self.find(&key, &period) {
+            return c.into();
+        }
         let Some((a, b, w)) = p.share_of_years(end) else { return Expr::Num(f64::NAN) };
+        let ticker = self.ticker.clone();
         let mut one = |i: usize| {
             let y = &p.years[i];
             let what = if y.actual { "as filed with SEC" } else { "Tieout's own forecast at default assumptions, not an analyst estimate" };
@@ -69,7 +74,18 @@ impl Work<'_> {
             self.about(p, under, Some(&y.label), name_of(under), Unit::Money, &note, of(&y.f))
         };
         let last = one(b);
-        if a == b { last.into() } else { one(a) * (1.0 - w) + last * w }
+        let label = format!("{}, over {ticker}'s year", name_of(under));
+        let (e, note) = if a == b {
+            (Expr::from(last), "their fiscal years end together".to_string())
+        } else {
+            let first = one(a);
+            let part = match self.find("LaterYear", &period) {
+                Some(c) => c,
+                None => self.given("LaterYear", Some(&period), "Part from its later fiscal year", Unit::Percent, &format!("days of {ticker}'s fiscal year that fall in it, over 365"), w),
+            };
+            (first * (1.0 - Expr::from(part)) + last * part, format!("two of its fiscal years, by days in {ticker}'s"))
+        };
+        self.formula(&key, Some(&period), &label, Unit::Money, &note, e).into()
     }
 
     pub fn market_value(&mut self, p: &Party) -> (CellId, CellId) {
@@ -118,7 +134,7 @@ impl Work<'_> {
         let values: Vec<(CellId, CellId)> = peers.iter().map(|p| self.market_value(p)).collect();
         let growth: Vec<Expr> = peers
             .iter()
-            .map(|p| self.about_year(p, "Revenue", |f| f.revenue, end) / self.about_year(p, "Revenue", |f| f.revenue, end_before) - 1.0)
+            .map(|p| self.about_year(p, "Revenue", |f| f.revenue, &ahead, end) / self.about_year(p, "Revenue", |f| f.revenue, &before, end_before) - 1.0)
             .collect();
         let margin: Vec<Expr> = peers
             .iter()
@@ -145,7 +161,7 @@ impl Work<'_> {
                     .iter()
                     .map(|p| match suffix {
                         "" => self.about(p, m.under, Some("LTM"), name_of(m.under), Unit::Money, "last twelve months, as filed with SEC", (m.of)(&p.ltm)).into(),
-                        _ => self.about_year(p, m.under, m.of, end),
+                        _ => self.about_year(p, m.under, m.of, &ahead, end),
                     })
                     .collect();
                 let e = under.into_iter().zip(&values).map(|(u, v)| multiple(if m.whole { v.1 } else { v.0 }, u)).collect();
@@ -167,14 +183,24 @@ impl Work<'_> {
         // The multiple against growth, by least squares over the peers that have both.
         let (Some(own), Some(profit)) = (self.cells.get("OwnGrowth").copied(), self.find("Ebitda", &ahead)) else { return };
         let pairs: Vec<(CellId, CellId)> = growth.into_iter().zip(against).collect();
-        let over = |f: &dyn Fn(CellId, CellId) -> Expr| sum(pairs.iter().map(|&(x, y)| if_err(f(x, y), 0.0)));
-        let n = self.formula("FitCount", None, "Peers with both figures", Unit::Number, "", over(&|x, y| (x + y) * 0.0 + 1.0));
-        let enough = |e: Expr| if_gt(n, 2.5, e, f64::NAN);
-        let mx = self.formula("FitMeanGrowth", None, "Their mean growth", Unit::Percent, "", over(&|x, y| x + y * 0.0) / n);
-        let my = self.formula("FitMeanMultiple", None, "Their mean multiple", Unit::Multiple, "", over(&|x, y| y + x * 0.0) / n);
-        let sxx = self.formula("FitSxx", None, "Spread of growth", Unit::Number, "sum of squared distances from the mean", over(&|x, y| pow(x - mx, 2.0) + y * 0.0));
-        let syy = self.formula("FitSyy", None, "Spread of multiples", Unit::Number, "sum of squared distances from the mean", over(&|x, y| pow(y - my, 2.0) + x * 0.0));
-        let sxy = self.formula("FitSxy", None, "Growth and multiple together", Unit::Number, "sum of the products of the two distances", over(&|x, y| (x - mx) * (y - my)));
+        // One line for each step, with a cell for each peer. A peer without both counts for nothing.
+        let each = |w: &mut Self, key: &str, label: &str, unit, f: &dyn Fn(usize) -> Expr| -> Vec<CellId> {
+            peers.iter().enumerate().map(|(i, p)| w.formula(key, Some(&p.ticker), label, unit, "", f(i))).collect()
+        };
+        let both = each(self, "FitHas", "Has growth and a multiple", Unit::Number, &|i| if_err((pairs[i].0 + pairs[i].1) * 0.0 + 1.0, 0.0));
+        let xs = each(self, "FitX", "Growth, if both", Unit::Percent, &|i| if_err(pairs[i].0 * both[i], 0.0));
+        let ys = each(self, "FitY", "Multiple, if both", Unit::Multiple, &|i| if_err(pairs[i].1 * both[i], 0.0));
+        let add = |v: &[CellId]| sum(v.iter().map(|&c| Expr::from(c)));
+        let n = self.formula("FitCount", None, "Peers with both figures", Unit::Number, "", add(&both));
+        let enough = |e: Expr| if_gt(n, 2.0, e, f64::NAN);
+        let mx = self.formula("FitMeanGrowth", None, "Their mean growth", Unit::Percent, "", add(&xs) / n);
+        let my = self.formula("FitMeanMultiple", None, "Their mean multiple", Unit::Multiple, "", add(&ys) / n);
+        let dx = each(self, "FitGrowthGap", "Growth, from the mean", Unit::Percent, &|i| (xs[i] - mx) * both[i]);
+        let dy = each(self, "FitMultipleGap", "Multiple, from the mean", Unit::Multiple, &|i| (ys[i] - my) * both[i]);
+        let product = |a: &[CellId], b: &[CellId]| sum_product(a.iter().copied(), b.iter().copied());
+        let sxx = self.formula("FitSxx", None, "Spread of growth", Unit::Number, "sum of squared distances from the mean", product(&dx, &dx));
+        let syy = self.formula("FitSyy", None, "Spread of multiples", Unit::Number, "sum of squared distances from the mean", product(&dy, &dy));
+        let sxy = self.formula("FitSxy", None, "Growth and multiple together", Unit::Number, "sum of the products of the two distances", product(&dx, &dy));
         let slope = self.formula("FitSlope", None, "Multiple per unit of growth", Unit::Number, "least squares; needs at least three peers", enough(sxy / sxx));
         let start = self.formula("FitIntercept", None, "Multiple at no growth", Unit::Multiple, "", my - slope * mx);
         self.formula("FitR2", None, "Share of variation explained", Unit::Percent, "R²; with this few peers even a high figure is weak evidence", enough(sxy * sxy / (sxx * syy)));
@@ -190,7 +216,7 @@ impl Work<'_> {
                 "Median" => quantile(0.5, of.iter().copied()),
                 "Lower" => quantile(0.25, of.iter().copied()),
                 "Low" => quantile(0.0, of.iter().copied()),
-                _ => sum(of.iter().map(|&c| if_err(c, 0.0))) / sum(of.iter().map(|&c| if_err(c * 0.0 + 1.0, 0.0))),
+                _ => mean(of.iter().copied()),
             };
             self.formula(&format!("Stat{stat}.{key}"), None, &format!("{title} {name}"), unit, "of the peers for which it can be calculated", e);
         }

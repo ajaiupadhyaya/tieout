@@ -272,6 +272,21 @@ fn paying_the_highest_price_gives_exactly_the_target_return() {
 /// Without debt or fees the return is that of the bare cash flows, which can be
 /// checked without any of the debt machinery.
 #[test]
+fn fees_are_written_off_in_full_even_over_part_of_a_year_or_none() {
+    let m = common::build("KO", 93.59);
+    let get = |s: &State, k: &str| m.model.get(s, m.model.find(k).unwrap());
+    let years = buyout_columns(&m);
+    for (over, first) in [(7.0, 1.0 / 7.0), (2.5, 1.0 / 2.5), (0.0, 1.0)] {
+        let mut s = m.start.clone();
+        m.model.set(&mut s, &[(m.model.find("FeeYears").unwrap(), over)]);
+        let fees = get(&s, "FinancingFees");
+        let off: Vec<f64> = years.iter().filter_map(|y| m.model.find(&format!("FeesWrittenOff.{y}"))).map(|c| m.model.get(&s, c)).collect();
+        assert!((off[0] / fees - first).abs() < 1e-12, "{over}: {off:?}");
+        assert!(over > 5.0 || (off.iter().sum::<f64>() / fees - 1.0).abs() < 1e-12, "{over}: {off:?}");
+    }
+}
+
+#[test]
 fn a_buyout_without_debt_earns_the_bare_cash_flows() {
     let m = build("HD", 330.0);
     let edits = vec![("TermTurns", 0.0), ("NoteTurns", 0.0), ("PikTurns", 0.0), ("RevolverTurns", 0.0), ("AdviceFee", 0.0)];

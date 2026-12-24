@@ -35,6 +35,17 @@ pub fn grid(unit: Unit, x: f64) -> String {
     }
 }
 
+/// A figure without decimals, for where `alone` has no room.
+pub fn whole(unit: Unit, x: f64) -> String {
+    match unit {
+        _ if !x.is_finite() => alone(unit, x),
+        Unit::PerShare => signed(x, format!("${}", commas(x, 0))),
+        Unit::Percent => signed(x, format!("{}%", commas(x * 100.0, 0))),
+        Unit::Multiple => signed(x, format!("{}×", commas(x, 0))),
+        _ => alone(unit, x),
+    }
+}
+
 /// For a figure on its own, with its unit.
 pub fn alone(unit: Unit, x: f64) -> String {
     if !x.is_finite() {
@@ -58,6 +69,8 @@ pub fn alone(unit: Unit, x: f64) -> String {
         Unit::Multiple => signed(x, format!("{}×", commas(x, 1))),
         Unit::Days => signed(x, commas(x, 1)),
         Unit::Number => signed(x, commas(x, 2)),
+        Unit::Switch => commas(x, 0),
+        Unit::Date => tieout_models::from_serial(x).map_or("n/a".into(), |d| d.format("%-d %b %Y").to_string()),
     }
 }
 
@@ -116,6 +129,9 @@ pub fn parse(unit: Unit, text: &str) -> Result<f64, String> {
         return Err(bad());
     }
     let x: f64 = t.parse().map_err(|_| bad())?;
+    if unit == Unit::Switch && x != 0.0 && x != 1.0 {
+        return Err("Type 1 or 0".into());
+    }
     // Dividing keeps 7% as exactly 0.07.
     Ok(if scale == 0.01 { x / 100.0 } else { x * scale })
 }
@@ -138,7 +154,7 @@ pub fn step(unit: Unit, x: f64) -> f64 {
     match unit {
         Unit::Percent => 0.0025,
         Unit::Multiple => 0.5,
-        Unit::Days => 1.0,
+        Unit::Days | Unit::Date | Unit::Switch => 1.0,
         Unit::Number => 0.05,
         Unit::PerShare | Unit::Money | Unit::Shares => {
             // One percent, rounded to one significant figure so that steps stay tidy.
@@ -161,6 +177,7 @@ mod tests {
         assert_eq!(alone(Unit::Money, 402_615e6), "$402.6bn");
         assert_eq!(alone(Unit::Percent, -0.0123), "(1.2%)");
         assert_eq!(alone(Unit::PerShare, 1046.5), "$1,046.50");
+        assert_eq!((whole(Unit::Percent, -0.2096), whole(Unit::PerShare, 1046.5)), ("(21%)".into(), "$1,046".into()));
         assert_eq!(change(Unit::Percent, 0.164), "+16.4%");
         assert_eq!(change(Unit::Percent, -0.00001), "0.0%");
         assert_eq!(grid(Unit::Money, f64::NAN), "n/a");

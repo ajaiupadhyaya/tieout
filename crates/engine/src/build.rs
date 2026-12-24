@@ -15,6 +15,10 @@ pub enum Unit {
     PerShare,
     Days,
     Number,
+    /// A choice: one or zero.
+    Switch,
+    /// Days since 30 December 1899, as spreadsheets count them.
+    Date,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

@@ -1,11 +1,14 @@
 """Checks the engine against two independent calculations.
 
-1. Every formula on every tab of each exported workbook is recalculated here, from the
-   inputs up, by a small evaluator that shares no code with the engine. So is every cell
-   of the sensitivity tables, by running the whole workbook again.
+1. Every formula on every tab of each exported workbook is recalculated here, once and
+   from the inputs up, by a small evaluator that shares no code with the engine. It gives
+   up at a circular reference. So is every cell of the tables across two assumptions and
+   of the comparison of the cases, by running the whole workbook again.
 2. The forecast, valuation, peers, buyout, merger and credit view, or for a bank its
    forecast and equity value, are rebuilt by hand below, straight from the inputs and
-   the filed figures, without looking at any formula.
+   the filed figures, without looking at any formula. So is each case the workbook holds,
+   whichever is on show, from the figures typed for it. How far the upside, the downside and
+   the stress case go is measured here again from the filed years.
 3. The options are priced on a lattice written here, five trials of the simulation are
    repeated through part 2, and a few hundred more are drawn with Python's own random
    numbers. Their mean, and the spread and correlation of 4,000 draws, have to agree with
@@ -21,16 +24,30 @@ import random
 import re
 import statistics
 import sys
+from collections import defaultdict
 from concurrent.futures import ProcessPoolExecutor
-from datetime import date
+from datetime import date, datetime
 from pathlib import Path
 
 import openpyxl
 from openpyxl.utils import coordinate_to_tuple, range_boundaries
+from openpyxl.utils.datetime import to_excel
 from openpyxl.worksheet.formula import DataTableFormula
 
 NAN = float("nan")
 LIMIT = 1e-9
+MILLION = 1e6  # the workbook holds money and shares in millions
+
+
+def number(x):
+    """What a cell holds as a number, or None. A date is a count of days."""
+    if isinstance(x, datetime):
+        return float(to_excel(x))
+    return float(x) if isinstance(x, (int, float)) else None
+
+
+# What a tab with tables has, however many of its levers there are.
+TABLES = {"Cases": (1,), "Value": (1, 2), "LBO": (6,), "Merger": (2, 4)}
 
 
 def read(path):
@@ -52,12 +69,18 @@ def read(path):
                 if isinstance(f.value, DataTableFormula):
                     tables.append((tab.title, f.value))
                 elif at in named or isinstance(f.value, str) and f.value.startswith("=") and f.data_type == "f":
-                    got = float(v.value) if isinstance(v.value, (int, float)) else NAN
+                    got = number(v.value)
+                    got = NAN if got is None else got
+                    words = isinstance(v.value, str) and not v.value.startswith("#")
                     key, kind = named.get(at, (f"{tab.title}!{f.coordinate}", "link"))
-                    cell = dict(money=f.number_format.startswith("#,##0"), kind=kind, formula=f.value, engine=got, key=key, tab=tab.title)
+                    if kind == "formula" and not str(f.value).startswith("="):
+                        raise SystemExit(f"{path.name}: {key} should be a formula, and holds {f.value}")
+                    if at in named and kind != "formula" and f.data_type == "f" and f.value != "=NA()" and not BY_CASE.fullmatch(f.value):
+                        raise SystemExit(f"{path.name}: {key} should be typed, or taken from the Cases tab, and holds {f.value}")
+                    cell = dict(words=words, money=f.number_format.startswith("#,##0"), kind=kind, formula=f.value, engine=got, key=key, tab=tab.title)
                     (model if at in named else rest)[at] = cell
-                elif tab.title in ("Summary", "Value") and isinstance(f.value, (int, float)):
-                    loose[at] = float(f.value)  # the circuit breaker, and what the tables vary
+                elif isinstance(f.value, (int, float)):
+                    loose[at] = float(f.value)  # what the tables vary, first guesses, what a check allows
     if len(model) != len(named):
         raise SystemExit(f"{path.name}: a cell the Sources tab lists is empty")
     # In the order of the model, which is the order of the Sources tab.
@@ -66,7 +89,8 @@ def read(path):
 
 # --- 1. Recalculate the workbook ---------------------------------------------------
 
-TOKEN = re.compile(r"\s*(?:(\d+(?:\.\d*)?(?:[eE][+-]?\d+)?)|(?:_xlfn\.)?([A-Z]+)\(|((?:[A-Za-z]+!)?[A-Z]{1,3}\d+)|(.))")
+BY_CASE = re.compile(r"=Cases!\$?([A-Z]+)\$?(\d+)")
+TOKEN = re.compile(r"\s*(?:(\d+(?:\.\d*)?(?:[eE][+-]?\d+)?)|(?:_xlfn\.)?([A-Z]+)\(|((?:[A-Za-z]+!)?\$?[A-Z]{1,3}\$?\d+)|(.))")
 
 
 class Formula:
@@ -95,7 +119,7 @@ class Formula:
         elif name:
             self.kind, self.value = "call", name
         elif cell:
-            tab, _, at = cell.rpartition("!")
+            tab, _, at = cell.replace("$", "").rpartition("!")
             self.kind, self.value = "cell", (tab or self.tab, *coordinate_to_tuple(at))
         else:
             self.kind, self.value = "sign", sign
@@ -150,6 +174,34 @@ class Formula:
             return a
         if kind == "call" and value == "AGGREGATE":
             return self.aggregate()
+        if kind == "call" and value == "ISNUMBER" and self.kind == "cell":
+            one, before = self.value, (self.at, self.kind, self.value)
+            self.step()
+            if self.next_is(")"):  # a cell on its own may be empty, which is no number
+                self.step()
+                self.cells.add(one)
+                return lambda v: float(not math.isnan(v.get(one, NAN)))
+            self.at, self.kind, self.value = before
+        if kind == "call" and value == "SUMPRODUCT":
+            a = self.span(self.take_cell())
+            self.take(",")
+            b = self.span(self.take_cell())
+            self.take(")")
+            return lambda v: sum(v[x] * v[y] for x, y in zip(a, b, strict=True))
+        if kind == "call" and value == "LOOKUP":
+            x = self.compare()
+            self.take(",")
+            floors = self.span(self.take_cell())
+            self.take(",")
+            answers = self.span(self.take_cell())
+            self.take(")")
+            return lambda v: look_up(x(v), [(v[a], v[b]) for a, b in zip(floors, answers, strict=True)])
+        if kind == "call" and value == "INDEX":
+            cells = self.span(self.take_cell())
+            self.take(",")
+            n = self.compare()
+            self.take(")")
+            return lambda v: v[cells[int(n(v)) - 1]] if 1 <= n(v) <= len(cells) else NAN
         if kind == "call" and value == "SUM":
             cells = self.span(self.take_cell())
             self.take(")")
@@ -181,13 +233,17 @@ class Formula:
         return cells
 
     def aggregate(self):
-        """AGGREGATE(16,6,a:b,q): the percentile of the cells that are not errors."""
-        for want in (16, 6):
-            if (self.kind, self.value) != ("number", want):
+        """AGGREGATE(16,6,a:b,q): the percentile of the cells that are not errors. AGGREGATE(1,6,a:b): their mean."""
+        what = self.value
+        for want in ((1, 16), (6,)):
+            if self.kind != "number" or self.value not in want:
                 raise ValueError(f"cannot read {self.text!r}")
             self.step()
             self.take(",")
         cells = self.span(self.take_cell())
+        if what == 1:
+            self.take(")")
+            return lambda v: mean([v[c] for c in cells])
         self.take(",")
         q = self.value
         self.step()
@@ -202,6 +258,18 @@ def percentile(values, q):
     at = q * (len(good) - 1)
     low = math.floor(at)
     return good[low] + (at - low) * (good[min(low + 1, len(good) - 1)] - good[low])
+
+
+def mean(values):
+    good = [x for x in values if not math.isnan(x)]
+    return math.fsum(good) / len(good) if good else NAN
+
+
+def look_up(x, table):
+    """The answer beside the last floor that `x` reaches. The floors have to rise."""
+    if any(a >= b for (a, _), (b, _) in zip(table, table[1:])):
+        raise SystemExit("a lookup table is out of order")
+    return next((answer for floor, answer in reversed(table) if x >= floor), NAN)
 
 
 def greater(a, b):
@@ -250,54 +318,65 @@ def compiled(cell):
     return cell["code"]
 
 
-def recalculate(rows, loose):
-    v, code = dict(loose), {}
-    for r, c in rows.items():
-        if isinstance(c["formula"], str) and c["formula"].startswith("="):
-            v[r], code[r] = 0.0, compiled(c).run
-        else:
-            v[r] = float(c["formula"])
-    return settle(rows, v, code)
+class Sheet:
+    """All the formulas of a workbook that give a number, in an order that has each read only what is done."""
 
+    def __init__(self, cells):
+        self.cells = {at: c for at, c in cells.items() if not c.get("words")}
+        self.live = {at: compiled(c) for at, c in self.cells.items() if isinstance(c["formula"], str)}
+        self.users, self.order = defaultdict(list), []
+        state = {}
+        for first in self.live:
+            stack = [(first, None)]
+            while stack:
+                at, todo = stack.pop()
+                if todo is None:
+                    if at in state:
+                        continue
+                    state[at] = "open"
+                    todo = iter(sorted(self.live[at].cells))
+                for r in todo:
+                    self.users[r].append(at)
+                    if r in self.live and r not in state:
+                        stack += [(at, todo), (r, None)]
+                        break
+                    if state.get(r) == "open":
+                        raise SystemExit(f"{cells[r]['key']} depends on itself")
+                else:
+                    state[at] = "done"
+                    self.order.append(at)
 
-def settle(rows, v, code):
-    """Plain repeated sweeps in the model's order, as a spreadsheet with iteration on would do."""
-    for sweep in range(2000):
-        moved = False
-        for r, f in code.items():
-            new, old = f(v), v[r]
-            if not (new == old or (math.isnan(new) and math.isnan(old))):
-                # Differences of large sums of money never settle below a fraction of a cent.
-                least = 1e-4 if rows[r]["money"] else 1e-19
-                moved = moved or math.isnan(new) != math.isnan(old) or abs(new - old) > max(1e-13 * abs(new), least)
-                v[r] = new
-        if not moved:
-            return v, sweep
-        # An error met before its inputs were ready must not stay in a loop.
-        if sweep < 5:
-            for r in code:
-                if math.isnan(v[r]):
-                    v[r] = 0.0
-    raise SystemExit("no fixed point")
+    def run(self, v):
+        """Works out every formula once, from the numbers in `v`."""
+        v = dict(v)
+        v |= {at: number(c["formula"]) for at, c in self.cells.items() if at not in self.live}
+        for at in self.order:
+            try:
+                v[at] = self.live[at].run(v)
+            except KeyError as e:
+                raise SystemExit(f"{self.cells[at]['key']} reads {e}, which is empty") from None
+        return v
 
-
-def rerun(rows, users, v, change, answer):
-    """One cell of the solved model `v` after some assumptions change: only what follows from them moves."""
-    after, todo = set(), list(change)
-    while todo:
-        for r in users.get(todo.pop(), ()):
-            if r not in after:
-                after.add(r)
-                todo.append(r)
-    before, todo = {answer}, [answer]
-    while todo:
-        c = rows.get(todo.pop(), {})
-        for r in c["code"].cells if "code" in c else ():
-            if r not in before:
-                before.add(r)
-                todo.append(r)
-    v = {**v, **change}
-    return settle(rows, v, {r: c["code"].run for r, c in rows.items() if r in after and r in before})[0][answer]
+    def after(self, v, change, answers):
+        """Some cells of the solved model `v` after some assumptions change: only what follows from them moves."""
+        after, todo = set(), list(change)
+        while todo:
+            for r in self.users.get(todo.pop(), ()):
+                if r not in after:
+                    after.add(r)
+                    todo.append(r)
+        before, todo = set(answers), list(answers)
+        while todo:
+            f = self.live.get(todo.pop())
+            for r in f.cells if f else ():
+                if r not in before:
+                    before.add(r)
+                    todo.append(r)
+        v = {**v, **change}
+        for at in self.order:
+            if at in after and at in before:
+                v[at] = self.live[at].run(v)
+        return {a: v[a] for a in answers}
 
 
 # --- 2. Rebuild the valuation by hand -----------------------------------------------
@@ -316,6 +395,8 @@ def by_hand(about, given, known, others):
     def rate(name, y, default=0.0):
         return given.get(f"{name}.{y}", default)
 
+    # Interest on the mean of the two balances of a year, or on the first of them.
+    over_year = (lambda a, b: (a + b) / 2) if given["AverageInterest"] == 1 else (lambda a, b: a)
     growth_up, margin_up = given["GrowthShift"], given["MarginShift"]
     g_end = given["TerminalGrowth"]
     y0 = years[0]
@@ -351,19 +432,19 @@ def by_hand(about, given, known, others):
                 new[k] = on * given[f"{days}.{y}"] / 365
         wc_new = sum(new[k] for k in names) - sum(new[k] for k in owed)
 
-        w = i / len(years)
+        w = given[f"CapexFade.{y}"]
         capex = (1 - w) * rev * rate("CapexRate", y) + w * (wear + g_end * ppe)
         stock = rev * rate("StockCompRate", y)
         debt_new = debt * rev / revenue
         floor = given["MinimumCash"]
         tax_rate = rate("TaxRate", y)
 
-        # Interest and cash depend on each other: bisect on closing net position instead of iterating.
+        # Interest and cash depend on each other: bisect on the closing net position instead of making passes.
         def close(cash_end, rev_end):
-            earned = rate("CashYield", y) * max((cash + cash_end) / 2 + idle, 0)
-            paid = rate("DebtRate", y) * (debt + debt_new + revolver + rev_end) / 2
+            earned = rate("CashYield", y) * max(over_year(cash, cash_end) + idle, 0)
+            paid = rate("DebtRate", y) * over_year(debt + revolver, debt_new + rev_end)
             pretax = ebit - paid + earned + given[f"OtherNonOperating.{y}"]
-            used = min(losses, 0.8 * max(pretax, 0))
+            used = min(losses, given["LossLimit"] * max(pretax, 0))
             net = pretax - tax_rate * (max(pretax, 0) - used)
             mine = net * (1 - minority)
             before = (cash + net + wear + amort + stock - (wc_new - wc) - capex
@@ -385,7 +466,7 @@ def by_hand(about, given, known, others):
         c = close(*split_up(lo))
         cash_end, rev_end = split_up(c["position"])
 
-        sheltered = min(trading_losses, 0.8 * max(ebit, 0))
+        sheltered = min(trading_losses, given["LossLimit"] * max(ebit, 0))
         nopat = ebit - tax_rate * (max(ebit, 0) - sheltered)
         trading_losses += max(-ebit, 0) - sheltered
         fcf = nopat + wear + amort - capex - (wc_new - wc)
@@ -436,7 +517,7 @@ def by_hand(about, given, known, others):
         value += f / (1 + wacc) ** (clock + span / 2)
         clock += span
     profit = ebit - given["TerminalTax"] * max(ebit, 0)
-    perpetual = profit * (1 + g_end) * (1 - g_end / given["ReturnOnNew"]) / (wacc - g_end) if wacc > g_end + 1e-6 else NAN
+    perpetual = profit * (1 + g_end) * (1 - g_end / given["ReturnOnNew"]) / (wacc - g_end) if wacc > g_end + given["LeastGap"] else NAN
     value += perpetual / (1 + wacc) ** (clock - 0.5)
 
     # A line the quarterly report leaves out is carried from the annual one.
@@ -463,12 +544,13 @@ def by_hand(about, given, known, others):
     k = min((0, 1), key=lambda n: abs((day("Price date") - ends[n]).days))
     options = (given[f"OptionsOutstanding.{fy}"], given[f"OptionsStrike.{fy}"]) if counted else None
     book_now = opening("MinorityEquity") + opening("TemporaryEquity")
-    me = dict(k=k, ends=ends, years=years, cap=cap, plain=plain, options=options, plan=plan, start=start, kd=kd, g=g_end, floor=floor, held=spare)
+    me = dict(k=k, ends=ends, years=years, cap=cap, plain=plain, options=options, plan=plan, start=start, kd=kd, g=g_end, floor=floor, held=spare, over_year=over_year)
     out |= peers_by_hand(me, given, known, fy, others["peers"])
     borrowings = [f"{k}.{bs}" in known or f"{k}.{fy}" in known for k in ("ShortDebt", "LongDebt")]
     leases = owed_now - opening("ShortDebt") - opening("LongDebt") if any(borrowings) else 0.0
     out |= buyout_by_hand(me, given, known, fy, leases, max(cap * minority / (1 - minority), book_now))
     out |= merger_by_hand(me, given, others["target"])
+    out |= {f"EarningsPerShare.{y}": at["mine"] / shares_for(me, given["Price"]) for y, at in zip(years, plan)}
     # Profit filed for six months or more of the first forecast year, whatever its balance sheet lacks.
     late = any(f"Revenue.{n}M {y0[:-1]}" in known for n in (6, 9))
     out |= credit_by_hand(me, given, known, fy, bs, owed_now, interest, steps, late, next((f"{n}M {y0[:-1]}" for n in (9, 6, 3) if f"Revenue.{n}M {y0[:-1]}" in known), None), start("Cash") + start("ShortInvestments"))
@@ -547,7 +629,7 @@ def credit_by_hand(me, given, known, fy, bs, owed, interest, steps, late, quarte
     out["WorstSpread"] = NAN if math.isnan(worst) else next((s for c, s in steps if worst >= c), .19)
 
     # Failure: pay each class in turn from what is left.
-    left = given["DistressMultiple"] * (interest - 0.75 * plan[0]["capex"])
+    left = given["DistressMultiple"] * (interest - given["DistressCapex"] * plan[0]["capex"])
     left -= given["AdminShare"] * left
     first = min(given["SecuredDebt"], owed)
     second = owed - first + known.get(f"Payables.{bs}", 0) + known.get(f"LeaseLiabilities.{bs}", 0)
@@ -601,14 +683,16 @@ def bank_by_hand(about, given, known, others):
         out |= {f"Revenue.{y}": revenue, f"CommonIncome.{y}": mine, f"CommonEquity.{y}": close, f"Distributions.{y}": paid}
         assets, equity, last = new, close, clock
         clock += 1
-    later = mine * (1 + g) * (1 - g / (r + given["NewReturnSpread"])) / (r - g) if r > g + 1e-6 else NAN
+    later = mine * (1 + g) * (1 - g / (r + given["NewReturnSpread"])) / (r - g) if r > g + given["LeastGap"] else NAN
     value += (equity + (later - equity) * given["ReturnKept"]) / (1 + r) ** last
 
     wait = max((day("Price date") - day("Starting balance sheet date")).days, 0) / 365
     worth = value * (1 + r) ** wait - given["DividendsPaid"] * wait
-    share = a_share(worth, given, known, fy)[0]
+    share, plain, counted = a_share(worth, given, known, fy)
     if others is None:
         return dict(ValuePerShare=share)
+    me = dict(plain=plain, options=(given[f"OptionsOutstanding.{fy}"], given[f"OptionsStrike.{fy}"]) if counted else None)
+    out |= {f"EarningsPerShare.{y}": out[f"CommonIncome.{y}"] / shares_for(me, given["Price"]) for y in years}
     cap = given["Price"] * given["BasicShares"]
     out |= {"EquityRate": r, "EquityAtBalance": value, "ValuePerShare": share, "MarketToBook": cap / book, "ImpliedReturn": g + (r - g) * cap / book}
     return out
@@ -810,6 +894,7 @@ def buyout_by_hand(me, given, known, fy, leases, outside_now):
 
     note_rate, pik_rate = given["RiskFree"] + given["NoteSpread"], given["RiskFree"] + given["PikSpread"]
     cash, drawn, losses, waiting = floor, 0.0, 0.0, 0.0
+    yearly_fee = fees / max(given["FeeYears"], 1)
     for i, (y, at) in enumerate(zip(labels[1:], held), 1):
         due = min(given["Amortize"] * loan0, loan)
         accrued = pik * pik_rate
@@ -821,12 +906,12 @@ def buyout_by_hand(me, given, known, fy, leases, outside_now):
             swept = min(given["Sweep"] * max(spare - drawn, 0), loan - due)
             left = loan - due - swept
             end = floor + max(spare - drawn, 0) - swept if spare >= drawn else floor
-            mean = (drawn + rev) / 2
-            paid = rate * ((loan + left) / 2 + mean) + note_rate * notes + given["RevolverFee"] * max(limit - mean, 0)
-            earned = at["earns"] * (cash + end) / 2
-            allowed = min(waiting + paid + accrued, 0.3 * max(at["ebitda"], 0) + earned)
-            taxable = at["ebitda"] - at["wear"] + earned + at["other"] - fees / 7 - allowed
-            used = min(losses, 0.8 * max(taxable, 0))
+            mean = me["over_year"](drawn, rev)
+            paid = rate * (me["over_year"](loan, left) + mean) + note_rate * notes + given["RevolverFee"] * max(limit - mean, 0)
+            earned = at["earns"] * me["over_year"](cash, end)
+            allowed = min(waiting + paid + accrued, given["InterestLimit"] * max(at["ebitda"], 0) + earned)
+            taxable = at["ebitda"] - at["wear"] + earned + at["other"] - max(min(yearly_fee, fees - yearly_fee * (i - 1)), 0) - allowed
+            used = min(losses, given["LossLimit"] * max(taxable, 0))
             tax = at["tax"] * (max(taxable, 0) - used)
             flow = at["ebitda"] + earned + at["other"] - paid - tax - at["outside"] + at["capex"] + at["working"]
             return dict(spare=cash + flow - due - floor, loan=left, drawn=rev, cash=end, paid=paid, tax=tax,
@@ -887,7 +972,7 @@ def merger_by_hand(me, given, t):
         end = me["ends"][k + 1 + i]
         at = me["plan"][k + i]
         shift = 1 + given["TargetShift"]
-        saved = given["Synergies"] * (given[f"Phase.{y}"] - (given["IntegrationCost"] if i == 0 else 0))
+        saved = given["Synergies"] * (given[f"Phase.{y}"] - given["IntegrationCost"] * given[f"IntegrationTiming.{y}"])
         wear = left if math.isnan(left) else min(write_up / given["WriteUpLife"], left)
         left -= wear
         drag = debt * (me["kd"] + given["BorrowSpread"]) + own_cash * at["earns"] + wear
@@ -900,67 +985,89 @@ def merger_by_hand(me, given, t):
 
 
 def gap(a, b, money):
-    """Relative gap. Dollar amounts that should cancel to zero are judged against a million."""
+    """Relative gap. Dollar amounts that should cancel to zero may be a cent out: a bank's
+    four trillion cannot be added up in ordinary numbers more closely than a tenth of one."""
     if math.isnan(a) or math.isnan(b):
         return 0.0 if math.isnan(a) and math.isnan(b) else math.inf
-    return abs(a - b) / max(abs(a), abs(b), 1e6 if money else 1e-3)
+    return abs(a - b) / max(abs(a), abs(b), 1e7 if money else 1e-3)
 
 
-def verdict(text, v):
-    """What a check on the summary should say, from the cells it names and the room it allows."""
-    cells = [(m[1], *coordinate_to_tuple(m[2])) for m in re.finditer(r"([A-Za-z]+)!([A-Z]+\d+)", text)]
-    seen = [v[c] for c in cells]
-    if "ISNUMBER(" in text:
-        return "LOOK" if math.isnan(seen[0]) else "OK"
-    room = float(re.search(r"<([\d.]+)", text)[1])
-    if "ABS(" in text:
-        seen = [seen[0] - seen[1]]
+def verdict(text, tab, v):
+    """What a check on the summary should say, from the cells it names and the room beside it."""
+    at = lambda x: ((x.rpartition("!")[0] or tab), *coordinate_to_tuple(x.rpartition("!")[2]))
+    if m := re.fullmatch(r'=IF\(ISNUMBER\((\w+!\w+)\),"OK","LOOK"\)', text):
+        return "LOOK" if math.isnan(v[at(m[1])]) else "OK"
+    if m := re.fullmatch(r'=IFERROR\(IF\(ABS\((\w+!\w+)-(\w+!\w+)\)<(\w+),"OK","LOOK"\),"([^"]+)"\)', text):
+        seen, room, without = [v[at(m[1])] - v[at(m[2])]], v[at(m[3])], m[4]
+    elif m := re.fullmatch(r'=IFERROR\(IF\(AND\(MAX\((\w+)!([\w:]+)\)<(\w+),MIN\(\1!\2\)>-\3\),"OK","LOOK"\),"([^"]+)"\)', text):
+        left, top, right, bottom = range_boundaries(m[2])
+        seen = [v[m[1], r, c] for r in range(top, bottom + 1) for c in range(left, right + 1)]
+        room, without = v[at(m[3])], m[4]
     else:
-        seen = seen[: len(seen) // 2]
+        raise SystemExit(f"nobody checks {text}")
     if any(math.isnan(x) for x in seen):
-        return re.search(r'"([^"]+)"\)$', text)[1]
+        return without
     return "OK" if all(abs(x) < room for x in seen) else "LOOK"
 
 
-def tabs(rest, tables, values, rows, v):
-    """Links, checks and sensitivity tables: what the workbook adds to the model."""
-    solved, v, users = v, dict(v), {}
-    for at, c in rows.items():
-        for r in c["code"].cells if "code" in c else ():
-            users.setdefault(r, []).append(at)
+def corners(tables, rest):
+    """Each table: its tab, its edges, the cells it varies, and the formula each of its rows shows."""
     for tab, t in tables:
         left, top, right, bottom = range_boundaries(t.ref)
         across, down = (tab, *coordinate_to_tuple(t.r1)), t.r2 and (tab, *coordinate_to_tuple(t.r2))
-        sheet = values[tab]
-        corner = rest[(tab, top - 1 if down else top, left - 1)]["formula"]
-        answer = (tab, *coordinate_to_tuple(corner[1:]))
+        shows = {r: (tab, top - 1 if down else r, left - 1) for r in range(top, bottom + 1)}
+        if any(at not in rest for at in shows.values()):
+            raise SystemExit(f"a table on {tab} shows nothing")
+        yield tab, (left, top, right, bottom), across, down, shows
+
+
+def tabs(sheet, rest, tables, values, loose):
+    """Everything a workbook shows, worked out here: the model, its links, the tables, the checks."""
+    edges = list(corners(tables, rest))
+    inside = [(tab, r, c) for tab, (left, top, right, bottom), *_ in edges for r in range(top, bottom + 1) for c in range(left, right + 1)]
+    # The chart of ranges reads the tables, so whatever follows from them has to wait for them.
+    solved = sheet.run(loose | dict.fromkeys(inside, NAN))
+    # What each cell is after which change. Tables side by side vary the same, so it is worked out once for both.
+    asked = defaultdict(dict)
+    for tab, (left, top, right, bottom), across, down, shows in edges:
+        kept = values[tab]
         for r in range(top, bottom + 1):
             for c in range(left, right + 1):
-                change = {across: float(sheet.cell(top - 1, c).value)}
+                change = {across: float(kept.cell(top - 1, c).value)}
                 if down:
-                    change[down] = float(sheet.cell(r, left - 1).value)
-                kept = sheet.cell(r, c).value
-                key = (tab, r, c)
-                if key in rest or not (isinstance(kept, (int, float)) or kept == "#N/A"):
+                    change[down] = float(kept.cell(r, left - 1).value)
+                cell, key = kept.cell(r, c), (tab, r, c)
+                said = cell.value
+                if key in rest or not (isinstance(said, (int, float)) or said == "#N/A"):
                     raise SystemExit(f"{tab}!{r},{c} is in a table, but holds something of its own")
-                v[key] = rerun(rows, users, solved, change, answer)
-                rest[key] = dict(key=f"{tab}!{r},{c}", engine=float(kept) if isinstance(kept, (int, float)) else NAN, money=False, formula=None)
+                asked[tuple(change.items())][key] = shows[r]
+                rest[key] = dict(key=f"{tab}!{r},{c}", engine=float(said) if isinstance(said, (int, float)) else NAN, money=cell.number_format.startswith("#,##0"), formula=None)
+    found = {}
+    for change, wanted in asked.items():
+        answers = sheet.after(solved, dict(change), set(wanted.values()))
+        found |= {key: answers[at] for key, at in wanted.items()}
+    v = sheet.run(loose | found)
     for at, c in rest.items():
-        if not c["formula"]:
+        if not c.get("words"):
             continue
+        text = c["formula"]
         said = values[at[0]].cell(at[1], at[2]).value
-        if '"OK"' in c["formula"]:
-            if said != verdict(c["formula"], v):
-                raise SystemExit(f"{c['key']} says {said}")
-        elif '"' not in c["formula"]:
-            v[at] = compiled(c).run(v)
-        elif said != sentence(c["formula"], at[0], values, v):
-            raise SystemExit(f"{c['key']} says {said}")
+        want = verdict(text, at[0], v) if '"OK"' in text else sentence(text, at[0], values, v)
+        if said != want:
+            raise SystemExit(f"{c['key']} says {said}, not {want}")
     return v
 
 
 def sentence(text, tab, values, v):
-    """The two other cells that hold words: the verdict on all checks, and the heading of the range chart."""
+    """The other cells that hold words: the verdict on all checks, the line under every title,
+    the names of the cases, and the heading of the range chart."""
+    if m := re.fullmatch(r'=(?:(\w+)!)?(\w+)&" case. Checks: "&(?:(\w+)!)?(\w+)', text):
+        return f"{values[m[1] or tab][m[2]].value} case. Checks: {values[m[3] or tab][m[4]].value}"
+    if tab == "Cases" and (m := re.fullmatch(r"=INDEX\((\w+):(\w+),\$(\w+)\$(\w+)\)", text)):
+        names = [c.value for row in values[tab][f"{m[1]}:{m[2]}"] for c in row]
+        return names[int(v[(tab, *coordinate_to_tuple(m[3] + m[4]))]) - 1]
+    if tab == "Cases" and (m := re.fullmatch(r"=([A-Z]+)\$(\d+)", text)):
+        return values[tab][m[1] + m[2]].value
     if m := re.fullmatch(r'=IF\(COUNTIF\((\w+):(\w+),"LOOK"\)=0,"([^"]+)","([^"]+)"\)', text):
         seen = [c.value for row in values[tab][f"{m[1]}:{m[2]}"] for c in row]
         return m[4] if "LOOK" in seen else m[3]
@@ -969,39 +1076,118 @@ def sentence(text, tab, values, v):
     raise SystemExit(f"nobody checks {text}")
 
 
-def moved(rows, tables, rest, values, solved):
-    """Changes each lever as a person would in Excel. The middle of every table has to be the new value."""
-    users = {}
-    for at, c in rows.items():
-        for r in c["code"].cells if "code" in c else ():
-            users.setdefault(r, []).append(at)
+def moved(sheet, rows, tables, rest, values, solved, loose):
+    """Changes the workbook as a person would in Excel: first the levers, then the case on show.
+
+    The middle of every table has to be what its corner has become, and the comparison has to
+    stay as it is, whichever case is chosen."""
     worst = (0.0, "")
-    for lever, by in (("TerminalGrowth", 0.004), ("WaccShift", 0.007), ("ExitShift", -0.6), ("ExitMultiple", 1.5)):
-        cell = next((at for at, c in rows.items() if c["key"] == lever and c["kind"] == "assumption"), None)
-        if cell is None:
-            continue
-        for tab, t in tables:
-            left, top, right, bottom = range_boundaries(t.ref)
-            across, down = (tab, *coordinate_to_tuple(t.r1)), t.r2 and (tab, *coordinate_to_tuple(t.r2))
-            answer = (tab, *coordinate_to_tuple(rest[(tab, top - 1 if down else top, left - 1)]["formula"][1:]))
-            edit = {cell: solved[cell] + by}
-            want = rerun(rows, users, solved, edit, answer)
-            middle = {across: float(values[tab].cell(top - 1, (left + right) // 2).value)}
-            if down:
-                middle[down] = float(values[tab].cell((top + bottom) // 2, left - 1).value)
-            worst = max(worst, (gap(rerun(rows, users, solved, edit | middle, answer), want, False), f"{lever} moved"))
+    levers = {"TerminalGrowth": 0.004, "WaccShift": 0.007, "ExitShift": -0.6, "ExitMultiple": 1.5, "OfferPremium": 0.03, "TermTurns": -0.7,
+              "DealPremium": 0.06, "StockShare": -0.15, "Synergies": 45.0}
+    edit = {at: solved[at] + levers[c["key"]] for at, c in rows.items() if c["key"] in levers and at not in sheet.live}
+    edges = list(corners(tables, rest))
+    tab, (left, top, right, _), across, _, compared = next(e for e in edges if e[0] == "Cases")
+    # The switch is the cell with the list to choose from.
+    (listed,) = [d for d in values[tab].data_validations.dataValidation if d.type == "list"]
+    choice = (tab, *coordinate_to_tuple(str(listed.sqref)))
+    cases = {loose[tab, top - 1, c]: c for c in range(left, right + 1)}
+    other = 2.0 if solved[choice] != 2 else 3.0
+    for change in (edit, edit | {choice: other}):
+        corner = {shows[(top + bottom) // 2 if down else bottom] for tab, (_, top, _, bottom), _, down, shows in edges if tab != "Cases"}
+        want, stays = sheet.after(solved, change, corner), defaultdict(dict)
+        for tab, (left, top, right, bottom), across, down, shows in edges:
+            if tab != "Cases":
+                row, col = (top + bottom) // 2 if down else bottom, (left + right) // 2
+                middle = {across: loose[tab, top - 1, col]} | ({down: loose[tab, row, left - 1]} if down else {})
+                stays[tuple(middle.items())][shows[row]] = f"the middle of {tab}!{top}"
+        for middle, at in stays.items():
+            got = sheet.after(solved, change | dict(middle), at)
+            worst = max([worst] + [(gap(got[a], want[a], False), name) for a, name in at.items()])
+    if sorted(cases) != [float(i + 1) for i in range(len(cases))] or solved[choice] not in cases or listed.formula1 != f'"{",".join(f"{n:.0f}" for n in sorted(cases))}"':
+        raise SystemExit("the cases are not numbered from one")
+    for n, c in cases.items():
+        now = sheet.after(solved, {choice: n}, compared.values())
+        for r, at in compared.items():
+            size = MILLION if rest["Cases", r, c]["money"] else 1.0
+            worst = max(worst, (gap(now[at] * size, solved["Cases", r, c] * size, rest["Cases", r, c]["money"]), f"case {n:.0f}, line {r}"))
+    return worst
+
+
+def typed_for(rows, rest, loose, n):
+    """What the Cases tab holds for case `n`, counted from nought."""
+    own = {}
+    for c in rows.values():
+        if c["kind"] != "formula" and (m := BY_CASE.fullmatch(str(c["formula"]))):
+            live = rest["Cases", *coordinate_to_tuple(m[1] + m[2])]["formula"]
+            span = re.fullmatch(r"=INDEX\((\w+:\w+),\$\w+\$\d+\)", live)
+            left, top, right, _ = range_boundaries(span[1])
+            own[c["key"]] = loose.get(("Cases", top + n, left) if left == right else ("Cases", top, left + n), NAN) * (MILLION if c["money"] else 1.0)
+    return own
+
+
+def measured(about, given, known, cases):
+    """How far the three cases beside the base go, from the filed years alone.
+
+    One standard deviation of growth and of the margin, at most ten and five points. The
+    stress case adds the worst single year of ten, between limits, which fades over three."""
+    profit = "PretaxIncome" if "CapitalShift" in given else "OperatingIncome"
+    last = int(about["Last annual report"][2:])
+    past = [f"FY{y:02}" for y in range(last - 9, last + 1) if f"Revenue.FY{y:02}" in known]
+    sales = [known[f"Revenue.{y}"] for y in past]
+    margins = [known[f"{profit}.{y}"] / s for y, s in zip(past, sales) if f"{profit}.{y}" in known]
+    growth = [b / a - 1 for a, b in zip(sales, sales[1:])]
+    up, wider = min(statistics.stdev(growth), 0.10), min(statistics.stdev(margins), 0.05)
+    fall = min(max(-min(growth), 0.10), 0.30)
+    squeeze = min(max(max(a - b for a, b in zip(margins, margins[1:])), 0.03), 0.15)
+    years = about["Forecast years"].split()
+    skip = any(f"Revenue.{n}M {years[0][:-1]}" in known for n in (6, 9))
+    base, high, low, hard = cases[:4]
+    gaps = []
+    for key, by in (("GrowthShift", up), ("MarginShift", wider)):
+        gaps += [(gap(c[key] - base[key], x, False), f"{key} {name}") for c, x, name in ((high, by, "upside"), (low, -by, "downside"), (hard, -by, "stress"))]
+    level = 1.0
+    for i, y in enumerate(years):
+        grows = lambda c: 1 + c.get(f"GrowthRate.{y}", given[f"GrowthRate.{y}"]) + c["GrowthShift"] + c.get(f"GrowthShock.{y}", given[f"GrowthShock.{y}"])
+        level *= grows(hard) / grows(low)
+        hit = max(1 - (i - skip) / 3, 0) if i >= skip else 0.0
+        shock = lambda c: c.get(f"MarginShock.{y}", given[f"MarginShock.{y}"])
+        gaps += [(gap(level, 1 - fall * hit, False), f"stress, revenue {y}"), (gap(shock(hard) - shock(low), -squeeze * hit, False), f"stress, margin {y}")]
+    return max(gaps)
+
+
+def every_case(rows, tables, rest, given, cases, rebuild):
+    """Rebuilds each case by hand from what is typed for it, and compares what it gives with the comparison of the cases."""
+    worst = (0.0, "")
+    tab, (left, top, right, bottom), *_, shows = next(e for e in corners(tables, rest) if e[0] == "Cases")
+    size = lambda c: MILLION if c["money"] else 1.0
+    for n, col in enumerate(range(left, right + 1)):
+        hand = rebuild(given | cases[n])
+        for r, at in shows.items():
+            # The line is a link to the figure of the model that it compares.
+            link = re.fullmatch(r"=(\w+)!(\w+)", rest[at]["formula"])
+            key = rows[link[1], *coordinate_to_tuple(link[2])]["key"]
+            if key in hand:
+                cell = rest[tab, r, col]
+                worst = max(worst, (gap(hand[key], cell["engine"] * size(cell), cell["money"]), f"{key}, case {n + 1}"))
     return worst
 
 
 def check(path):
     rows, rest, tables, values, loose = read(path)
-    if len(tables) != 2:
-        raise SystemExit(f"{path.name} has {len(tables)} sensitivity tables")
-    solved, _ = recalculate(rows, loose)
-    v = tabs(rest, tables, values, rows, solved)
+    many = defaultdict(int)
+    for tab, _ in tables:
+        many[tab] += 1
+    if set(many) != {t for t in TABLES if t in values.sheetnames} or any(n not in TABLES[t] for t, n in many.items()):
+        raise SystemExit(f"{path.name} has these tables: {dict(many)}")
+    sheet = Sheet({**rows, **rest})
+    v = tabs(sheet, rest, tables, values, loose)
     # Words have been checked already; every other formula has a number to compare.
-    first = max((gap(v[r], c["engine"], c["money"]), c["key"]) for r, c in {**rows, **rest}.items() if '"' not in str(c["formula"]))
-    first = max(first, moved(rows, tables, rest, values, solved))
+    size = lambda c: MILLION if c["money"] else 1.0
+    first = max((gap(v[r] * size(c), c["engine"] * size(c), c["money"]), c["key"]) for r, c in {**rows, **rest}.items() if not c.get("words"))
+    first = max(first, moved(sheet, rows, tables, rest, values, v, loose))
+    # From here on in dollars, as the filings have it.
+    for c in rows.values():
+        c["engine"] *= size(c)
     engine = {c["key"]: c["engine"] for c in rows.values()}
     # Two missing answers agree, so say how many there are, and never let the answer itself go missing unnoticed.
     missing = sum(math.isnan(x) for x in engine.values())
@@ -1009,7 +1195,7 @@ def check(path):
         raise SystemExit(f"{path.name}: value per share is {engine['ValuePerShare']}")
     beside = Path(path.parent, path.name.split(".")[0] + ".json")
     others = json.loads(beside.read_text()) if beside.exists() else {}
-    given = {c["key"]: c["engine"] for c in rows.values() if c["kind"] in ("assumption", "filed")}
+    given = {c["key"]: c["engine"] for c in rows.values() if c["kind"] != "formula"}
     rebuild = bank_by_hand if "CapitalShift" in given else by_hand
     extra = json.loads(path.with_suffix(".json").read_text())
     about = extra["about"]
@@ -1021,11 +1207,18 @@ def check(path):
         # where there is none. Compare it where the workbook has a number; part 1 has covered the rest.
         hand = {k: x for k, x in hand.items() if k == "ValuePerShare" or not math.isnan(engine[k])}
     second = max((gap(x, engine[k], money[k]), k) for k, x in hand.items())
+    if ".missing" not in path.name:
+        left, _, right, _ = next(e[1] for e in corners(tables, rest) if e[0] == "Cases")
+        cases = [typed_for(rows, rest, loose, n) for n in range(right - left + 1)]
+        second = max(second, every_case(rows, tables, rest, given, cases, lambda g: rebuild(about, g, engine, others)))
+        # A case changed by hand, or added, is no longer what the filings say.
+        if path.name.split(".")[1] not in ("cases", "added"):
+            second = max(second, measured(about, given, engine, cases))
     return path.name, len(rows), missing, first, second, third, apart, engine["ValuePerShare"], hand["ValuePerShare"]
 
 
 if __name__ == "__main__":
-    files = sorted(Path(sys.argv[1]).glob("*.xlsx"))
+    files = sorted(p for p in Path(sys.argv[1]).glob("*.xlsx") if not p.name.startswith("~$"))
     if not files:
         raise SystemExit("no workbooks found")
     bad = 0
