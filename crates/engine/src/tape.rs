@@ -1,4 +1,4 @@
-use crate::expr::{BinOp, Expr};
+use crate::expr::{BinOp, CellId, Expr, if_err, sum};
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub(crate) enum Op {
@@ -208,6 +208,22 @@ impl Compiler {
             Expr::IfErr(a, b) => {
                 let (a, b) = (self.operand(a), self.operand(b));
                 (Op::IfErr, [a, b, a, a])
+            }
+            // These three are short for formulas the tape already runs.
+            Expr::Mean(v) => {
+                let of = |f: fn(CellId) -> Expr| sum(v.iter().map(|&c| if_err(f(c), 0.0)));
+                return self.operand(&(of(Expr::from) / of(|c| c * 0.0 + 1.0)));
+            }
+            Expr::SumProduct(a, b) => return self.operand(&sum(a.iter().zip(b).map(|(&a, &b)| a * b))),
+            Expr::Lookup(x, keys, values) => {
+                let x = self.operand(x);
+                let mut found = values[0].0;
+                for (k, v) in keys.iter().zip(values).skip(1) {
+                    let out = self.slot(0.0);
+                    self.push(Op::IfGt, [k.0, x, found, v.0], out);
+                    found = out;
+                }
+                return found;
             }
             Expr::Quantile(q, v) => {
                 // The instruction reads a run of neighbouring registers.

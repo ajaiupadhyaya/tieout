@@ -1,16 +1,50 @@
 //! Writes workbooks for `checks/verify.py`: every test company, at its defaults and
-//! under a stress that brings losses, a drawn revolver and loss carry-forwards. Each has
+//! under a stress that brings losses, a drawn revolver and loss carry-forwards. A few come a
+//! third time, with interest on opening balances and other conventions changed. Each has
 //! three other test companies as peers and one as a target, kept beside it as JSON. So are
 //! its options and simulation, which have no cells. Banks have neither peers nor options.
+//! Some come once more with another case than Base on show, cases changed by hand and one added.
 #[path = "../tests/common/mod.rs"]
 mod common;
 
 use tieout_engine::State;
-use tieout_models::{Choice, CompanyModel, Options, Party};
+use tieout_models::{Case, Choice, CompanyModel, Options, Party};
 
 /// The workbook, and beside it what the model works out outside its cells.
 fn save(dir: &std::path::Path, name: &str, m: &CompanyModel, s: &State) {
-    std::fs::write(dir.join(format!("{name}.xlsx")), m.to_xlsx(s).unwrap()).unwrap();
+    save_cases(dir, name, m, &m.cases(s), 0);
+}
+
+/// Changes a figure in one case only, as the app does.
+fn change(m: &CompanyModel, case: &mut Case, edits: &[(&str, f64)]) {
+    for &(key, x) in edits {
+        let c = m.model.find(key).unwrap_or_else(|| panic!("no {key}"));
+        m.model.set(&mut case.state, &[(c, x)]);
+        case.own.insert(c, x);
+    }
+}
+
+/// Stress on show, changed by hand, and a fifth case that a person added.
+fn another(dir: &std::path::Path, t: &str, m: &CompanyModel, s: &State, single: &[(&str, f64)], yearly: &[(&str, f64)]) {
+    let mut cases = m.cases(s);
+    let year = |k: &str, i: usize| format!("{k}.{}", m.forecast_labels[i]);
+    change(m, &mut cases[3], &[(&year("TaxRate", 1), 0.27), ("TerminalGrowth", 0.02)]);
+    let mut own = cases[1].clone();
+    (own.name, own.about) = ("Turnaround".into(), "Started as a copy of Upside".into());
+    change(m, &mut own, single);
+    for (i, (k, x)) in yearly.iter().enumerate() {
+        change(m, &mut own, &[(&year(k, i), *x)]);
+    }
+    cases.push(own);
+    save_cases(dir, &format!("{t}.cases"), m, &cases, 3);
+    if single.len() > 3 {
+        save_cases(dir, &format!("{t}.added"), m, &cases, 4);
+    }
+}
+
+fn save_cases(dir: &std::path::Path, name: &str, m: &CompanyModel, cases: &[Case], live: usize) {
+    let s = &cases[live].state;
+    std::fs::write(dir.join(format!("{name}.xlsx")), m.workbook(cases, live).unwrap()).unwrap();
     let sim = m.simulate(s, 50_000, 7);
     let trials: Vec<_> = (0..5)
         .map(|i| {
@@ -40,6 +74,9 @@ fn bank(dir: &std::path::Path, t: &str) {
         m.model.set(&mut base, &[(find("PreferredBook"), 5e9)]);
     }
     save(dir, &format!("{t}.base"), &m, &base);
+    if matches!(t, "JPM" | "GS") {
+        another(dir, t, &m, &base, &[("CapitalShift", 0.005), ("ExitShift", 0.2)], &[("CostRatio", 0.5), ("ProvisionRate", 0.004)]);
+    }
     let mut hard = base.clone();
     let year = |k: &str, i: usize| find(&format!("{k}.{}", m.forecast_labels[i]));
     m.model.set(&mut hard, &[
@@ -88,6 +125,11 @@ fn main() {
                     m.model.set(&mut base, &[(find("Debt"), 150e9)]);
                 }
                 save(dir, &format!("{t}.base"), &m, &base);
+                if i % 3 == 0 || t == "KO" {
+                    // What the tables vary differs by case as well.
+                    let single = [("OfferPremium", 0.35), ("TermTurns", 0.6), ("StockShare", 0.8), ("DealPremium", 0.2), ("WaccShift", -0.01), ("Synergies", 5e8)];
+                    another(dir, t, &m, &base, &single, &[("PayoutRate", 0.5), ("CapexRate", 0.07), ("DebtRate", 0.05)]);
+                }
                 let mut hard = base.clone();
                 let year = |k: &str, i: usize| find(&format!("{k}.{}", m.forecast_labels[i]));
                 let revenue = m.model.get(&base, find(&format!("Revenue.{}", m.last_actual)));
@@ -126,6 +168,18 @@ fn main() {
                     (find("TargetShift"), if i % 3 == 0 { -1.5 } else { -0.2 }),
                 ]);
                 save(dir, &format!("{t}.stress"), &m, &hard);
+                if i % 4 == 0 {
+                    m.model.set(&mut hard, &[
+                        (find("AverageInterest"), 0.0),
+                        (find("LossLimit"), 0.6),
+                        (year("CapexFade", 1), 0.7),
+                        (find("DistressCapex"), 0.4),
+                        (find("InterestLimit"), 0.15),
+                        (find("FeeYears"), 2.5),
+                        (year("IntegrationTiming", 1), 0.4),
+                    ]);
+                    save(dir, &format!("{t}.opening"), &m, &hard);
+                }
             });
         }
     });

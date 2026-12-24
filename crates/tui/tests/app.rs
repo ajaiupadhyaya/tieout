@@ -116,6 +116,23 @@ fn nudge_changes_the_value_and_undo_restores_it_exactly() {
 }
 
 #[test]
+fn a_switch_is_one_or_zero_whatever_is_pressed_or_typed() {
+    let mut r = Rig::new(140, 40, Some("KO"));
+    r.keys("3");
+    assert!(r.app.select("AverageInterest"));
+    for (k, want) in [(KeyCode::Right, 1.0), (KeyCode::Left, 0.0), (KeyCode::Left, 0.0), (KeyCode::Right, 1.0)] {
+        r.key(k);
+        assert_eq!(r.app.figure("AverageInterest"), Some(want));
+    }
+    r.keys("e5\n");
+    assert_eq!(r.app.figure("AverageInterest"), Some(1.0));
+    assert!(r.screen().contains("1 or 0"));
+    r.key(KeyCode::Esc);
+    r.keys("e0\n");
+    assert_eq!(r.app.figure("AverageInterest"), Some(0.0));
+}
+
+#[test]
 fn typed_edit_takes_a_percentage_and_rejects_words() {
     let mut r = Rig::new(140, 40, Some("KO"));
     r.app.select("TerminalGrowth");
@@ -153,6 +170,16 @@ fn trace_walks_down_to_the_filing() {
     assert!(r.screen().contains("10-K"), "{}", r.screen());
     r.key(KeyCode::Backspace);
     assert!(r.screen().contains("Operating income ÷ Revenue"), "{}", r.screen());
+}
+
+#[test]
+fn a_published_weight_is_not_called_a_filed_figure() {
+    let mut r = Rig::new(140, 40, Some("KO"));
+    r.keys("7");
+    assert!(r.app.select("AltmanZ"));
+    r.key(KeyCode::Enter);
+    let s = r.screen();
+    assert!(s.contains("given") && !s.contains("filed "), "{s}");
 }
 
 #[test]
@@ -251,7 +278,10 @@ fn cases_inherit_from_base_and_compare_side_by_side() {
     let up = r.value();
     assert!(up > base);
     r.keys("c");
-    assert!(r.value() < base);
+    let down = r.value();
+    assert!(down < base);
+    r.keys("c");
+    assert!(r.value() < down);
     r.keys("c");
     assert_eq!(r.value(), base);
     // A base edit reaches the other cases.
@@ -264,7 +294,11 @@ fn cases_inherit_from_base_and_compare_side_by_side() {
     assert!(s.contains("Mine"), "{s}");
     r.keys("v");
     let s = r.screen();
-    assert!(s.contains("Base") && s.contains("Upside") && s.contains("Downside") && s.contains("Mine"), "{s}");
+    assert!(["Base", "Upside", "Downside", "Stress", "Mine"].iter().all(|c| s.contains(c)), "{s}");
+    assert!(s.contains("Started as a copy of Upside"), "{s}");
+    let s = r.keys("cccc").screen();
+    assert!(s.contains("a downturn in FY27E that fades over three years"), "{s}");
+    assert!(["yearly return", "Earnings per share FY27E", "Net debt ÷ EBITDA FY27E", "Net debt ÷ EBITDA FY30E"].iter().all(|l| s.contains(l)), "{s}");
 }
 
 #[test]
@@ -308,6 +342,30 @@ fn export_writes_a_workbook_and_never_overwrites() {
     assert_eq!(files.len(), 2, "{files:?}");
     assert!(files.iter().all(|f| f.starts_with("KO") && f.ends_with(".xlsx")));
     assert!(r.screen().contains(".xlsx"));
+}
+
+#[test]
+fn a_workbook_holds_every_case_and_opens_on_the_one_on_screen() {
+    use calamine::{Data, DataType, Reader, Xlsx, open_workbook};
+    let mut r = Rig::new(140, 40, Some("KO"));
+    // A name that Excel could take for a formula is still a name.
+    r.keys("4ccn=Mine \"A\"\n");
+    r.app.select("GrowthShift");
+    r.keys("e7\n");
+    let value = r.value();
+    r.keys("x");
+    let file = std::fs::read_dir(&r.dir).unwrap().map(|f| f.unwrap().path()).find(|p| p.extension().is_some_and(|e| e == "xlsx")).unwrap();
+    let mut book: Xlsx<_> = open_workbook(file).unwrap();
+    let cases = book.worksheet_range("Cases").unwrap();
+    let text = |r: u32, c: u32| cases.get_value((r, c)).unwrap_or(&Data::Empty).to_string();
+    let heads: Vec<_> = (2..=6).map(|c| text(8, c)).collect();
+    assert_eq!(heads, ["Base", "Upside", "Downside", "Stress", "=Mine \"A\""]);
+    assert_eq!((text(4, 1), text(6, 1)), ("5".into(), heads[4].clone()));
+    assert!(text(2, 0).starts_with("=Mine \"A\" case. Checks: all pass"), "{}", text(2, 0));
+    for c in [1, 6] {
+        let x = cases.get_value((10, c)).unwrap().as_f64().unwrap();
+        assert!((x / value - 1.0).abs() < 1e-9, "{x} is not {value}");
+    }
 }
 
 #[test]
@@ -383,9 +441,10 @@ fn panels_are_no_taller_than_their_contents() {
     r.key(KeyCode::Enter);
     let (a, b) = panel(&r.screen());
     assert!(b - a < 14, "{}", r.screen());
-    r.key(KeyCode::Esc).keys("v");
-    let (a, b) = panel(&r.screen());
-    assert!(b - a < 18, "{}", r.screen());
+    let s = r.key(KeyCode::Esc).keys("v").screen();
+    let (a, b) = panel(&s);
+    let empty = s.lines().skip(a + 1).take(b - a - 1).filter(|l| l.chars().skip_while(|c| *c != '│').all(|c| c == '│' || c == ' ')).count();
+    assert!(empty <= 4, "{empty}\n{s}");
 }
 
 #[test]
@@ -475,7 +534,7 @@ fn edits_in_every_case_survive_a_change_of_peers() {
     r.keys("c"); // Upside
     r.app.select("GrowthShift");
     r.keys("e4\n");
-    r.keys("cc"); // Base again
+    r.keys("ccc"); // Base again
     r.app.select("OfferPremium");
     r.keys("e10\n");
     let before = r.value();
@@ -488,7 +547,7 @@ fn edits_in_every_case_survive_a_change_of_peers() {
     assert_eq!((see(&r), r.value()), (base, before));
     r.keys("c");
     assert_eq!(see(&r), [0.03, 0.04, 0.10]);
-    r.keys("cc");
+    r.keys("ccc");
     // Adding it back, by typing.
     r.keys("aNFLX\n");
     assert!(r.app.figure("PeerCap.NFLX").is_some(), "{}", r.screen());
@@ -497,6 +556,40 @@ fn edits_in_every_case_survive_a_change_of_peers() {
     r.keys("uuu");
     assert!((r.app.figure("OfferPremium").unwrap() - 0.30).abs() < 1e-12);
     assert!(r.app.figure("TerminalGrowth").unwrap() < 0.03);
+}
+
+#[test]
+fn tables_across_two_assumptions_open_on_the_screens_that_have_them() {
+    for (w, h) in [(140, 40), (100, 30)] {
+        let mut r = Rig::new(w, h, Some("KO"));
+        let s = r.keys("4g").screen();
+        assert!(s.contains("WHAT IF, BASE CASE") && s.contains("discount rate × terminal growth") && s.contains("discount rate × exit multiple"), "{s}");
+        r.key(KeyCode::Esc).keys("6");
+        let irr = format!("{:.1}%", 100.0 * r.app.figure("SponsorIrr").unwrap().abs());
+        let s = r.keys("g").screen();
+        let titles = ["premium × exit multiple", "term loan × exit multiple", "year of sale × exit multiple"];
+        let seen = |s: &str| titles.iter().filter(|t| s.contains(**t)).count();
+        assert!(s.matches(&irr).count() >= 1 && s.contains("YEARLY RETURN") && s.contains("MONEY MULTIPLE"), "{irr}\n{s}");
+        let mut all = s.clone();
+        if h == 40 {
+            assert_eq!(seen(&s), 3, "{s}");
+        } else {
+            // A low window shows them in turn.
+            all += &r.keys("g").screen();
+            assert!(seen(&s) < 3 && seen(&all) == 3, "{all}");
+        }
+        // However long it is, a return is a percentage. Coca-Cola's first year loses more than a tenth.
+        let year = all.lines().find(|l| l.matches("FY27E").count() == 2 && l.contains('×')).unwrap_or_else(|| panic!("no year of sale in\n{all}"));
+        assert_eq!(year.split("FY27E").nth(1).unwrap().matches('%').count(), 5, "{year}");
+        // Closing them leaves the screen as it was.
+        r.key(KeyCode::Esc);
+        assert!(!r.screen().contains("WHAT IF"));
+        // In a loss case every table follows.
+        let s = r.keys("cccg").screen();
+        assert!(s.contains("WHAT IF, STRESS CASE"), "{s}");
+        let s = r.key(KeyCode::Esc).keys("2g").screen();
+        assert!(s.contains("Value, LBO and Merger have tables"), "{s}");
+    }
 }
 
 #[test]

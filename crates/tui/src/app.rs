@@ -12,8 +12,8 @@ use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers, M
 use ratatui::layout::{Position, Rect};
 use tieout_data::market::MarketInputs;
 use tieout_data::{Company, Statements};
-use tieout_engine::{CellId, Kind};
-use tieout_models::{Book, CompanyModel, Hindcast, Party, Sheet, SheetId, Style as RowStyle};
+use tieout_engine::{CellId, Kind, Unit};
+use tieout_models::{Book, CompanyModel, Grid, Hindcast, Party, Sheet, SheetId, Style as RowStyle};
 
 use crate::desk::Desk;
 use crate::theme::{Depth, Theme};
@@ -97,6 +97,8 @@ pub(crate) enum Mode {
     Help,
     Notes,
     Compare,
+    /// The tables of the screen, each worked out once, and the first pair shown.
+    Grids(Vec<(Grid, Vec<Vec<f64>>)>, usize),
     NameCase(String),
     /// Text, and the lookup to repeat once it is given.
     Contact(String, String),
@@ -675,9 +677,12 @@ impl App {
     /// The selected assumption, or a message saying why it cannot be changed.
     fn editable(&mut self) -> Option<CellId> {
         let c = self.selected();
-        let kind = c.and_then(|c| Some(self.desk.as_ref()?.book().model.cell(c).kind));
+        let book = self.desk.as_ref().map(|d| d.book());
+        let kind = c.and_then(|c| Some(book?.model.cell(c).kind));
+        let filed = c.is_some_and(|c| book.is_some_and(|b| b.is_filed(c)));
         let why = match kind {
             Some(Kind::Input) => return c,
+            Some(Kind::Filed) if !filed => "That is fixed. Change an assumption, shown in teal, instead",
             Some(Kind::Filed) => "That is a filed figure. Change an assumption, shown in teal, instead",
             Some(Kind::Formula) => "That is calculated. Press Enter to see what it is made of",
             None => "There is no figure here",
@@ -702,6 +707,7 @@ impl App {
             return;
         }
         let to = x + by * format::step(unit, x);
+        let to = if unit == Unit::Switch { to.clamp(0.0, 1.0) } else { to };
         // Keep steps free of floating-point crumbs.
         let to = if to.abs() < 1e6 { (to * 1e10).round() / 1e10 } else { to.round() };
         self.edit(vec![(c, to)]);
@@ -751,6 +757,17 @@ impl App {
         }
     }
 
+    /// Opens the tables of this screen: the model run again for every cell.
+    fn grids(&mut self) {
+        let Some((d, m)) = self.desk.as_ref().and_then(|d| Some((d, d.subject.valued()?))) else { return };
+        let all: Vec<_> = m.grids().into_iter().filter(|g| g.sheet == self.sheet).map(|g| (g.clone(), m.table(d.state(), &g))).collect();
+        if all.is_empty() {
+            self.message = Some(Message::Info("Value, LBO and Merger have tables across two assumptions".into()));
+        } else {
+            self.mode = Mode::Grids(all, 0);
+        }
+    }
+
     fn export(&mut self) {
         let Some(d) = &self.desk else { return };
         let Some(m) = d.subject.valued() else {
@@ -758,7 +775,7 @@ impl App {
             return;
         };
         let stem = format!("{}-{}", d.book().ticker.replace(|c: char| !c.is_ascii_alphanumeric(), "-"), m.price_date);
-        let result = m.to_xlsx(d.state()).map_err(|e| e.to_string()).and_then(|bytes| {
+        let result = m.workbook(&d.cases, d.active).map_err(|e| e.to_string()).and_then(|bytes| {
             use std::io::Write;
             for n in 1..1000 {
                 let name = if n == 1 { format!("{stem}.xlsx") } else { format!("{stem} ({n}).xlsx") };
@@ -907,6 +924,15 @@ impl App {
             Mode::Command(t, i) => self.on_command(k, t, i),
             Mode::Pick(t, i) => self.on_pick(k, t, i),
             Mode::Trace(path) => self.on_trace(k, path),
+            Mode::Grids(all, at) => {
+                // On to the next pair where the window is too low for all of them. Any other key closes them.
+                let pairs = all.len().div_ceil(2);
+                match k.code {
+                    KeyCode::Char('g') | KeyCode::Down => self.mode = Mode::Grids(all, (at + 1) % pairs),
+                    KeyCode::Up => self.mode = Mode::Grids(all, (at + pairs - 1) % pairs),
+                    _ => {}
+                }
+            }
             Mode::Help | Mode::Notes | Mode::Compare => {
                 // Any key closes these, and `c` still changes case while comparing.
                 if matches!((&mode, k.code), (Mode::Compare, KeyCode::Char('c'))) {
@@ -1088,6 +1114,7 @@ impl App {
             }
             Char('n') if self.desk.as_ref().unwrap().subject.valued().is_some() => self.mode = Mode::NameCase(String::new()),
             Char('v') if self.desk.as_ref().unwrap().subject.valued().is_some() => self.mode = Mode::Compare,
+            Char('g') => self.grids(),
             Char('a') => match self.sheet {
                 SheetId::Peers | SheetId::Merger => self.mode = Mode::Pick(String::new(), 0),
                 _ => self.message = Some(Message::Info("On Peers, a adds a company. On Merger, it chooses the one to buy".into())),

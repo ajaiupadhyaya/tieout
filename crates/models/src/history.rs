@@ -111,8 +111,8 @@ impl Work<'_> {
             }
         }
         if let (Some(ic), Some(tax), Some(pre)) = (self.find("InvestedCapital", p), self.line(Line::IncomeTax, p), self.line(Line::PretaxIncome, p)) {
-            let rate = if_gt(pre, 0.0, tax / pre, 0.0);
-            self.formula("ReturnOnCapital", Some(p), "Return on invested capital", pct, "operating income after tax, over invested capital", if_gt(ic, 0.0, oi * (1.0 - rate) / ic, f64::NAN));
+            let rate = self.formula("TaxOnProfit", Some(p), "Tax ÷ pre-tax profit", pct, "nothing on a loss", if_gt(pre, 0.0, tax / pre, 0.0));
+            self.formula("ReturnOnCapital", Some(p), "Return on invested capital", pct, "operating income after tax, over invested capital", if_gt(ic, 0.0, oi * (1.0 - Expr::from(rate)) / ic, f64::NAN));
         }
         let cost = self.line(Line::CostOfRevenue, p).unwrap_or(rev);
         for (l, key, name, base) in [

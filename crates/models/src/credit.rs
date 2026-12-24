@@ -2,7 +2,7 @@
 //! few years would do to it, and who would be paid if it failed.
 
 use tieout_data::Line;
-use tieout_engine::{Expr, Unit, if_gt, max, min, sum};
+use tieout_engine::{CellId, Expr, Unit, if_gt, lookup, max, min, sum};
 
 use crate::capital::Capital;
 use crate::company::{CompanyModel, Work};
@@ -10,30 +10,39 @@ use crate::forecast::Plan;
 
 /// Altman's score for listed manufacturers (1968). Working capital, retained earnings and
 /// operating income over assets; market value of equity over liabilities; sales over assets.
-pub fn altman_z(x: [Expr; 5]) -> Expr {
-    let [a, b, c, d, e] = x;
-    a * 1.2 + b * 1.4 + c * 3.3 + d * 0.6 + e
-}
+pub const ALTMAN_Z: [f64; 5] = [1.2, 1.4, 3.3, 0.6, 1.0];
 
 /// Altman's score for other companies (1995): no sales, and equity at book value.
-pub fn altman_z2(x: [Expr; 4]) -> Expr {
-    let [a, b, c, d] = x;
-    a * 6.56 + b * 3.26 + c * 6.72 + d * 1.05
+pub const ALTMAN_Z2: [f64; 4] = [6.56, 3.26, 6.72, 1.05];
+
+/// Each part times its weight, added up.
+pub fn weighted<const N: usize>(parts: [Expr; N], weights: [Expr; N]) -> Expr {
+    sum(parts.into_iter().zip(weights).map(|(x, w)| x * w))
 }
 
 /// Earnings over interest. A profit with nothing to pay counts as the best there is; a loss
 /// with nothing to pay has no cover to speak of.
-const BEST: f64 = 100.0;
-pub fn cover(earned: impl Into<Expr> + Clone, interest: impl Into<Expr> + Clone) -> Expr {
-    if_gt(interest.clone(), 0.0, min(earned.clone().into() / interest.into(), BEST), if_gt(earned, 0.0, BEST, f64::NAN))
+pub fn cover(earned: impl Into<Expr>, interest: impl Into<Expr>, most: CellId) -> Expr {
+    let (e, i) = (earned.into(), interest.into());
+    if_gt(max(i.clone(), e.clone()), 0.0, e.clone() / max(i, e / most), f64::NAN)
+}
+
+/// Years a downturn takes to fade, in a straight line.
+pub(crate) const RECOVERY: f64 = 3.0;
+
+/// The worst single year of the past ten, as a fall below plan. Each has the reason for its size.
+pub(crate) struct Downturn {
+    /// The forecast year it starts in, counted from zero.
+    pub begins: usize,
+    pub fall: (f64, String),
+    pub squeeze: (f64, String),
 }
 
 impl Work<'_> {
     /// The default spread that goes with a coverage ratio.
     pub fn spread_at(&self, coverage: impl Into<Expr>) -> Option<Expr> {
-        let rows = &self.market.spreads.as_ref()?.value.rows;
-        let coverage = coverage.into();
-        Some(rows[1..].iter().fold(Expr::Num(rows[0].2), |below, r| if_gt(coverage.clone(), r.0 - 1e-9, r.2, below)))
+        let (floors, spreads) = self.scale.clone()?;
+        Some(lookup(max(coverage, floors[0]), floors, spreads))
     }
 
     /// Returns the actual years shown beside the forecast, or `None` without EBITDA to lend against.
@@ -43,6 +52,7 @@ impl Work<'_> {
         let bs = self.label(self.balance);
         let last = self.label(self.s.last_annual());
         let actual: Vec<String> = self.recent(3).into_iter().map(|c| self.label(c)).collect();
+        let most = self.cells["CoverCap"];
 
         // Ratios, year by year.
         for p in actual.iter().chain(&plan.labels) {
@@ -52,8 +62,12 @@ impl Work<'_> {
             let debt = self.formula("Borrowings", here, "Borrowings", Money, "short and long-term debt, with any revolver", debt);
             self.formula("DebtToEbitda", here, "Debt ÷ EBITDA", Multiple, "", if_gt(e, 0.0, debt / e, f64::NAN));
             if let Some(i) = self.line(Line::InterestExpense, p) {
-                self.formula("EbitdaCoverage", here, "EBITDA ÷ interest", Multiple, "capped at 100", cover(e, i));
-                if let Some(spread) = self.line(Line::OperatingIncome, p).and_then(|oi| self.spread_at(cover(oi, i))) {
+                self.formula("EbitdaCoverage", here, "EBITDA ÷ interest", Multiple, "capped at 100", cover(e, i, most));
+                if let Some(oi) = self.line(Line::OperatingIncome, p)
+                    && self.scale.is_some()
+                {
+                    let covered = self.formula("RatedCoverage", here, "Operating income ÷ interest, capped", Multiple, "what the rating scale is read at", cover(oi, i, most));
+                    let spread = self.spread_at(covered).expect("there is a scale");
                     self.formula("ImpliedSpread", here, "Spread implied by coverage", Percent, "from the rating that goes with operating income over interest", spread);
                 }
                 if let Some(t) = self.line(Line::IncomeTax, p) {
@@ -83,9 +97,20 @@ impl Work<'_> {
             let market = part("AltmanMarket", "Market equity ÷ liabilities", market_cap / tl);
             let sales = part("AltmanSales", "Sales ÷ assets", rev / ta);
             let book = part("AltmanBook", "Book equity ÷ liabilities", eq / tl);
+            let mut weight = |set: &str, what: &str, x: f64| Expr::from(self.given(&format!("Weight{what}{set}"), None, &format!("Altman Z{}, weight on {}", if set == "2" { "″" } else { "" }, match what {
+                "Working" => "working capital",
+                "Retained" => "retained earnings",
+                "Profit" => "operating income",
+                "Sales" => "sales",
+                _ => "equity",
+            }), Number, if set == "2" { "Altman 1995" } else { "Altman 1968" }, x));
+            let [a, b, c, d, e] = ALTMAN_Z;
+            let old = [weight("", "Working", a), weight("", "Retained", b), weight("", "Profit", c), weight("", "Equity", d), weight("", "Sales", e)];
+            let [a, b, c, d] = ALTMAN_Z2;
+            let new = [weight("2", "Working", a), weight("2", "Retained", b), weight("2", "Profit", c), weight("2", "Equity", d)];
             let read = |yes: bool| if yes { "the one to read for this company" } else { "for comparison" };
-            self.formula("AltmanZ", None, "Altman Z, manufacturers", Number, &format!("Altman 1968; {}: below 1.81 is distress, above 2.99 is safe", read(maker)), altman_z([working.clone(), retained.clone(), profit.clone(), market, sales]));
-            self.formula("AltmanZ2", None, "Altman Z″, other companies", Number, &format!("Altman 1995; {}: below 1.10 is distress, above 2.60 is safe", read(!maker)), altman_z2([working, retained, profit, book]));
+            self.formula("AltmanZ", None, "Altman Z, manufacturers", Number, &format!("Altman 1968; {}: below 1.81 is distress, above 2.99 is safe", read(maker)), weighted([working.clone(), retained.clone(), profit.clone(), market, sales], old));
+            self.formula("AltmanZ2", None, "Altman Z″, other companies", Number, &format!("Altman 1995; {}: below 1.10 is distress, above 2.60 is safe", read(!maker)), weighted([working, retained, profit, book], new));
         }
 
         // How much debt it could carry.
@@ -104,32 +129,39 @@ impl Work<'_> {
         Some(actual)
     }
 
-    /// The plan again after a shock that fades: what it does to profit, cash and cover.
-    fn downside(&mut self, cap: &Capital, plan: &Plan, last: &str) {
-        use Unit::*;
-        // The worst single year of the past ten, by name.
+    /// The worst single year of the past ten, by name, and when the like of it could come.
+    pub fn downturn(&self, labels: &[String]) -> Downturn {
         let years = self.recent(10);
+        let profit = if self.s.template == tieout_data::Template::Bank { Line::PretaxIncome } else { Line::OperatingIncome };
         let worst = |of: &dyn Fn(&Self, usize) -> Option<f64>| {
             (1..years.len()).filter_map(|i| Some((of(self, i)?, self.label(years[i])))).filter(|x| x.0.is_finite()).max_by(|a, b| a.0.total_cmp(&b.0))
         };
         let revenue = |w: &Self, i: usize| w.past(Line::Revenue, years[i]);
-        let margin = |w: &Self, i: usize| Some(w.past(Line::OperatingIncome, years[i])? / revenue(w, i)?);
+        let margin = |w: &Self, i: usize| Some(w.past(profit, years[i])? / revenue(w, i)?);
         let fall = worst(&|w, i| Some(1.0 - revenue(w, i)? / revenue(w, i - 1)?));
         let squeeze = worst(&|w, i| Some(margin(w, i - 1)? - margin(w, i)?));
         // A year already half over can no longer turn out that badly.
-        let begins = usize::from(self.s.year_to_date().is_some_and(|c| (self.s.column(c).end - self.s.column(c).start).num_days() > 170));
-        let when = format!("in {}", plan.labels[begins]);
+        let begins = usize::from(labels.len() > 1 && self.s.year_to_date().is_some_and(|c| (self.s.column(c).end - self.s.column(c).start).num_days() > 170));
         let pick = |x: Option<(f64, String)>, least: f64, most: f64, unit: &str| match x {
-            Some((v, p)) if v > most => (most, format!("{when}; default: {:.0}{unit}, a severe recession; {p} was worse still, by {:.0}{unit}", 100.0 * most, 100.0 * v)),
-            Some((v, p)) if v > least => (v, format!("{when}; default: as in {p}, the worst of the past ten years")),
-            _ => (least, format!("{when}; default: {:.0}{unit}, because no year of the past ten was that bad", 100.0 * least)),
+            Some((v, p)) if v > most => (most, format!("{:.0}{unit}, a severe recession; {p} was worse still, by {:.0}{unit}", 100.0 * most, 100.0 * v)),
+            Some((v, p)) if v > least => (v, format!("as in {p}, the worst of the past ten years")),
+            _ => (least, format!("{:.0}{unit}, because no year of the past ten was that bad", 100.0 * least)),
         };
-        let (a, note) = pick(fall, 0.10, 0.30, "%");
-        let fall = self.input("DownsideRevenue", None, "Revenue below plan", Percent, &note, a);
-        let (a, note) = pick(squeeze, 0.03, 0.15, " points");
-        let squeeze = self.input("DownsideMargin", None, "Margin below plan", Percent, &note, a);
+        Downturn { begins, fall: pick(fall, 0.10, 0.30, "%"), squeeze: pick(squeeze, 0.03, 0.15, " points") }
+    }
+
+    /// The plan again after a shock that fades: what it does to profit, cash and cover.
+    fn downside(&mut self, cap: &Capital, plan: &Plan, last: &str) {
+        use Unit::*;
+        let Downturn { begins, fall, squeeze } = self.downturn(&plan.labels);
+        let when = format!("in {}", plan.labels[begins]);
+        let fall = self.input("DownsideRevenue", None, "Revenue below plan", Percent, &format!("{when}; default: {}", fall.1), fall.0);
+        let squeeze = self.input("DownsideMargin", None, "Margin below plan", Percent, &format!("{when}; default: {}", squeeze.1), squeeze.0);
         let cut = self.input("DownsideCapex", None, "Investment put off", Percent, &format!("{when}; default: a quarter, a judgement"), 0.25);
-        let span = self.input("DownsideYears", None, "Years to recover", Number, "default: three, in a straight line", 3.0);
+        let span = self.input("DownsideYears", None, "Years to recover", Number, "default: three, in a straight line", RECOVERY);
+
+        let starts = self.given("StressStart", None, "Forecast year the downturn starts in", Number, "the first one, or the second when the first is mostly over", (begins + 1) as f64);
+        let most = self.cells["CoverCap"];
 
         let floor = self.cells["MinimumCash"];
         // Each line as last reported. When the first year is mostly over, the downturn starts there.
@@ -159,7 +191,7 @@ impl Work<'_> {
         for (i, p) in plan.labels.iter().enumerate().skip(begins) {
             let here = Some(p.as_str());
             let of = |w: &Self, k: &str| w.find(k, p).unwrap_or_else(|| panic!("the plan has {k}"));
-            let left = self.formula("StressLeft", here, "Shock left", Percent, "", max(1.0 - Expr::Num((i - begins) as f64) / span, 0.0));
+            let left = self.formula("StressLeft", here, "Shock left", Percent, "", max(1.0 - (of(self, "YearCount") - starts) / span, 0.0));
             let plan_revenue = of(self, "Revenue");
             let revenue = self.formula("StressRevenue", here, "Revenue", Money, "", plan_revenue * (1.0 - fall * left));
             let ebitda = self.formula("StressEbitda", here, "EBITDA", Money, "the plan's margin less the squeeze, on lower revenue", revenue * (of(self, "Ebitda") / plan_revenue - squeeze * left));
@@ -186,7 +218,7 @@ impl Work<'_> {
             let after = self.formula("StressCash", here, "Cash", Money, "", rest + borrowed);
             let debt = owed.clone() + borrowed;
             let turns = self.formula("StressLeverage", here, "Debt ÷ EBITDA", Multiple, "", if_gt(ebitda, 0.0, debt / ebitda, f64::NAN));
-            let covered = self.formula("StressCoverage", here, "Operating income ÷ interest", Multiple, "capped at 100", cover(profit, interest));
+            let covered = self.formula("StressCoverage", here, "Operating income ÷ interest", Multiple, "capped at 100", cover(profit, interest, most));
             if let Some(e) = self.spread_at(covered) {
                 self.formula("StressSpread", here, "Spread implied by coverage", Percent, "", e);
             }
@@ -210,7 +242,8 @@ impl Work<'_> {
         use rust_decimal::prelude::ToPrimitive;
         let capex = self.line(Line::Capex, &plan.labels[0]).expect("the plan has it");
         let interest = self.cells["CoverageInterest"];
-        let ebitda = self.formula("DistressEbitda", None, "EBITDA on failing", Money, "a company fails when EBITDA no longer pays its interest and the investment it cannot put off, taken as three quarters of the plan's", interest - 0.75 * capex);
+        let needed = self.input("DistressCapex", None, "Investment it cannot put off", Percent, "of the plan's; default: three quarters, a judgement", 0.75);
+        let ebitda = self.formula("DistressEbitda", None, "EBITDA on failing", Money, "a company fails when EBITDA no longer pays its interest and the investment it cannot put off", interest - needed * capex);
         let times = self.input("DistressMultiple", None, "Multiple a buyer would pay", Multiple, "EV ÷ EBITDA; default: 5 times, a usual starting point for lenders", 5.0);
         let value = self.formula("DistressValue", None, "Value on failing", Money, "", ebitda * times);
         let share = self.input("AdminShare", None, "Cost of bankruptcy", Percent, "paid before anyone else; default: 5%", 0.05);
@@ -242,7 +275,7 @@ impl Work<'_> {
 impl CompanyModel {
     /// The rating that goes with a coverage ratio.
     pub fn rating(&self, coverage: f64) -> Option<&str> {
-        let i = self.ratings.partition_point(|r| r.0 - 1e-9 < coverage);
+        let i = self.ratings.partition_point(|r| r.0 <= coverage);
         (!coverage.is_nan() && !self.ratings.is_empty()).then(|| self.ratings[i.saturating_sub(1)].1.as_str())
     }
 }

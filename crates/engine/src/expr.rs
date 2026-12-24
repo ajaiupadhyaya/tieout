@@ -23,7 +23,7 @@ pub enum BinOp {
 
 /// A formula. NaN is the error value: it always propagates and is never hidden
 /// by `min`, `max` or a comparison. Dividing by zero gives NaN. Only `IfErr` and
-/// `Quantile` look past an error, for statistics over figures that may be missing.
+/// the statistics look past an error, for statistics over figures that may be missing.
 #[derive(Clone, Debug)]
 pub enum Expr {
     Num(f64),
@@ -39,6 +39,13 @@ pub enum Expr {
     /// The share of the way from the lowest to the highest of the cells that are not
     /// errors, interpolated as spreadsheets do (PERCENTILE.INC).
     Quantile(f64, Vec<CellId>),
+    /// The mean of the cells that are not errors.
+    Mean(Vec<CellId>),
+    /// Two runs of cells multiplied pair by pair, and added up.
+    SumProduct(Vec<CellId>, Vec<CellId>),
+    /// The value beside the last key that the first formula reaches. The keys rise, and
+    /// anything below the first of them counts as the first.
+    Lookup(Box<Expr>, Vec<CellId>, Vec<CellId>),
 }
 
 impl Expr {
@@ -54,7 +61,12 @@ impl Expr {
             }
             Expr::Sum(v) => v.iter().for_each(|e| e.for_each_cell(f)),
             Expr::IfGt(v) => v.iter().for_each(|e| e.for_each_cell(f)),
-            Expr::Quantile(_, v) => v.iter().for_each(|c| f(*c)),
+            Expr::Quantile(_, v) | Expr::Mean(v) => v.iter().for_each(|c| f(*c)),
+            Expr::SumProduct(a, b) => a.iter().chain(b).for_each(|c| f(*c)),
+            Expr::Lookup(x, keys, values) => {
+                x.for_each_cell(f);
+                keys.iter().chain(values).for_each(|c| f(*c));
+            }
         }
     }
 }
@@ -135,4 +147,26 @@ pub fn if_err(a: impl Into<Expr>, b: impl Into<Expr>) -> Expr {
 /// The `q` quantile, from 0 to 1, of the cells that are not errors.
 pub fn quantile(q: f64, of: impl IntoIterator<Item = CellId>) -> Expr {
     Expr::Quantile(q, of.into_iter().collect())
+}
+/// The mean of the cells that are not errors.
+pub fn mean(of: impl IntoIterator<Item = CellId>) -> Expr {
+    Expr::Mean(of.into_iter().collect())
+}
+/// `a₁ × b₁ + a₂ × b₂ + …`
+///
+/// # Panics
+/// If the two are not as long as each other.
+pub fn sum_product(a: impl IntoIterator<Item = CellId>, b: impl IntoIterator<Item = CellId>) -> Expr {
+    let (a, b): (Vec<_>, Vec<_>) = (a.into_iter().collect(), b.into_iter().collect());
+    assert_eq!(a.len(), b.len());
+    Expr::SumProduct(a, b)
+}
+/// The value beside the last of the rising `keys` that `x` reaches, or the first value.
+///
+/// # Panics
+/// If there are no keys, or not a value for each.
+pub fn lookup(x: impl Into<Expr>, keys: impl IntoIterator<Item = CellId>, values: impl IntoIterator<Item = CellId>) -> Expr {
+    let (keys, values): (Vec<_>, Vec<_>) = (keys.into_iter().collect(), values.into_iter().collect());
+    assert!(!keys.is_empty() && keys.len() == values.len());
+    Expr::Lookup(Box::new(x.into()), keys, values)
 }

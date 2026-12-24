@@ -121,8 +121,9 @@ impl Work<'_> {
         (shock("GrowthShock", "Added to growth"), shock("MarginShock", "Added to margin"))
     }
 
-    /// The simulation's assumptions. Returns the standard deviations of growth and margin as they were.
-    pub fn risk(&mut self, price: CellId) -> (f64, f64) {
+    /// The simulation's assumptions. Returns the standard deviations of growth and margin as they were,
+    /// and what they were measured from.
+    pub fn risk(&mut self, price: CellId) -> ((f64, f64), String) {
         use Unit::*;
         let years = self.recent(10);
         let profit = if self.s.template == tieout_data::Template::Bank { Line::PretaxIncome } else { Line::OperatingIncome };
@@ -131,9 +132,10 @@ impl Work<'_> {
         let fit = spread_of(&growth, &margin);
         let r = fit.unwrap_or(Spread { growth: 0.02, margin: 0.02, keep: 0.5, link: 0.0 });
         let from = match fit {
-            Some(_) => format!("default: from the {} years to {}", margin.len(), self.label(self.s.last_annual())),
-            None => "default: a guess; too few years to measure".to_string(),
+            Some(_) => format!("from the {} years to {}", margin.len(), self.label(self.s.last_annual())),
+            None => "a guess; too few years to measure".to_string(),
         };
+        let (measured, from) = (from.clone(), format!("default: {from}"));
         let capped = |x: f64, top: f64, what: &str| if x > top { format!("{from}, which give {:.0} points, held at {what} because one-off years should not repeat", 100.0 * x) } else { from.clone() };
         self.input("RiskGrowth", None, "Growth, yearly spread", Percent, &format!("one standard deviation; {}", capped(r.growth, 0.15, "15")), r.growth.min(0.15));
         self.input("RiskMargin", None, "Margin, spread", Percent, &format!("one standard deviation; {}", capped(r.margin, 0.10, "10")), r.margin.min(0.10));
@@ -168,7 +170,7 @@ impl Work<'_> {
         );
         self.input("RiskRate", None, "Discount rate, spread", Percent, &note, wide.or(error).unwrap_or(0.20) * premium * share);
         self.input("RiskTerminal", None, "Terminal growth, spread", Percent, "one standard deviation; default: half a point, a judgement", 0.005);
-        (r.growth, r.margin)
+        ((r.growth, r.margin), measured)
     }
 
     /// Equity's share of capital at market value, before the graph exists.

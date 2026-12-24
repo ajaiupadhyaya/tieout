@@ -71,18 +71,23 @@ impl CompanyModel {
     /// Value per share for each pair of changes to the discount rate (rows) and to
     /// terminal growth (columns).
     pub fn grid(&self, s: &State, rates: &[f64], growths: &[f64]) -> Vec<Vec<f64>> {
+        self.across(s, (self.keys.wacc_shift, rates), (self.keys.terminal_growth, growths), &[self.keys.value]).remove(0)
+    }
+
+    /// Some figures for each pair of changes to two assumptions: by figure, then by row, then by column.
+    pub fn across(&self, s: &State, (down, rows): (CellId, &[f64]), (over, cols): (CellId, &[f64]), of: &[CellId]) -> Vec<Vec<Vec<f64>>> {
         let mut t = s.clone();
-        let at = |c| self.model.get(s, c);
-        let (r, g) = (at(self.keys.wacc_shift), at(self.keys.terminal_growth));
-        rates
-            .iter()
-            .map(|dr| {
-                growths
-                    .iter()
-                    .map(|dg| self.value_with(&mut t, s, &[(self.keys.wacc_shift, r + dr), (self.keys.terminal_growth, g + dg)]))
-                    .collect()
-            })
-            .collect()
+        let (a, b) = (self.model.get(s, down), self.model.get(s, over));
+        let mut out = vec![vec![vec![f64::NAN; cols.len()]; rows.len()]; of.len()];
+        for (i, x) in rows.iter().enumerate() {
+            for (j, y) in cols.iter().enumerate() {
+                self.model.set(&mut t, &[(down, a + x), (over, b + y)]);
+                for (k, &c) in of.iter().enumerate() {
+                    out[k][i][j] = self.model.get(&t, c);
+                }
+            }
+        }
+        out
     }
 
     /// The yearly growth, or margin, change that would make the shares worth today's price.
@@ -90,17 +95,5 @@ impl CompanyModel {
         let price = self.model.get(s, self.keys.price);
         let seek = |c, lo, hi| self.model.goal_seek(s, c, self.keys.value, price, lo, hi).ok();
         Implied { growth: seek(self.keys.growth_shift, -0.4, 0.6), margin: seek(self.keys.margin_shift, -0.6, 0.8) }
-    }
-
-    /// Upside and downside: growth and margin moved by one standard deviation of the
-    /// company's own history, at most ten and five points.
-    pub fn default_cases(&self, s: &State) -> (Vec<(CellId, f64)>, Vec<(CellId, f64)>) {
-        let (g, m) = (self.volatility.0.min(0.10), self.volatility.1.min(0.05));
-        let shift = |sign: f64| {
-            [(self.keys.growth_shift, g), (self.keys.margin_shift, m)]
-                .map(|(c, d)| (c, self.model.get(s, c) + sign * d))
-                .to_vec()
-        };
-        (shift(1.0), shift(-1.0))
     }
 }

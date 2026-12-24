@@ -1,5 +1,7 @@
 //! A formula of the model as spreadsheet text, with brackets only where they are needed.
 
+use std::cell::Cell;
+
 use tieout_engine::{BinOp, CellId, Expr};
 
 /// Where a cell is: which tab, and row and column counted from zero.
@@ -23,6 +25,37 @@ impl Spot {
     pub fn cell(self) -> String {
         format!("{}{}", letters(self.col), self.row + 1)
     }
+
+    /// The cell with a dollar before its column and its row, so that a copy of the formula still reads it.
+    pub fn fixed(self) -> String {
+        format!("${}${}", letters(self.col), self.row + 1)
+    }
+}
+
+/// How the cells a formula reads are written.
+#[derive(Clone, Copy)]
+pub enum Refs<'a> {
+    /// All of them relative.
+    Plain,
+    /// The first cell the formula reads is held in place if the first of these says so, and so on.
+    Held(&'a [bool]),
+    /// By their distance from this cell unless held. Two formulas are the same when this text is.
+    From(Spot, &'a [bool]),
+}
+
+/// The formula with its cells left out: two formulas of one shape differ only in what they read.
+pub fn shape(e: &Expr) -> String {
+    let text = format!("{e:?}");
+    let mut parts = text.split("CellId(");
+    let first = parts.next().unwrap_or_default().to_string();
+    first + &parts.map(|p| p.split_once(')').map_or(p, |x| x.1)).collect::<Vec<_>>().join("#")
+}
+
+/// Every cell a formula reads, as often as it is written, in the order it is written.
+pub fn reads(e: &Expr) -> Vec<CellId> {
+    let mut out = vec![];
+    e.for_each_cell(&mut |c| out.push(c));
+    out
 }
 
 /// How tightly each kind of formula holds together. A spreadsheet binds a leading minus
@@ -38,8 +71,11 @@ pub struct Writer<'a> {
     pub names: &'a [&'a str],
     /// The tab the formula is on. Its own cells need no tab name.
     pub here: usize,
-    /// A cell to add wherever a formula uses this one.
-    pub plus: &'a dyn Fn(CellId) -> Option<Spot>,
+    /// The cells to add wherever a formula uses this one.
+    pub plus: &'a dyn Fn(CellId) -> Vec<Spot>,
+    pub refs: Refs<'a>,
+    /// How many cells have been written so far.
+    pub seen: Cell<usize>,
 }
 
 impl Writer<'_> {
@@ -47,17 +83,39 @@ impl Writer<'_> {
         self.part(e, 0)
     }
 
-    pub fn cell(&self, c: CellId) -> String {
-        self.spot((self.at)(c))
+    /// Whether the next `n` cells are held in place: all of them, or none.
+    fn next(&self, n: usize) -> bool {
+        let from = self.seen.replace(self.seen.get() + n);
+        match self.refs {
+            Refs::Plain => false,
+            Refs::Held(h) | Refs::From(_, h) => n > 0 && h[from..from + n].iter().all(|x| *x),
+        }
     }
 
-    fn spot(&self, s: Spot) -> String {
-        if s.sheet == self.here { s.cell() } else { format!("{}!{}", self.names[s.sheet], s.cell()) }
+    pub fn cell(&self, c: CellId) -> String {
+        let held = self.next(1);
+        self.spot((self.at)(c), held)
+    }
+
+    fn spot(&self, s: Spot, held: bool) -> String {
+        format!("{}{}", self.tab(s), self.local(s, held))
+    }
+
+    fn tab(&self, s: Spot) -> String {
+        if s.sheet == self.here { String::new() } else { format!("{}!", self.names[s.sheet]) }
+    }
+
+    fn local(&self, s: Spot, held: bool) -> String {
+        match self.refs {
+            _ if held => s.fixed(),
+            Refs::From(o, _) => format!("R[{}]C[{}]", i64::from(s.row) - i64::from(o.row), i32::from(s.col) - i32::from(o.col)),
+            _ => s.cell(),
+        }
     }
 
     /// `a:b` when the cells are neighbours in one row or column.
-    fn range(&self, cells: &[CellId]) -> Option<String> {
-        if cells.iter().any(|&c| (self.plus)(c).is_some()) {
+    pub fn range(&self, cells: &[CellId]) -> Option<String> {
+        if cells.iter().any(|&c| !(self.plus)(c).is_empty()) {
             return None;
         }
         let mut at: Vec<Spot> = cells.iter().map(|&c| (self.at)(c)).collect();
@@ -67,8 +125,13 @@ impl Writer<'_> {
             return None;
         }
         let (a, b) = (at.first()?, at.last()?);
-        let tab = if a.sheet == self.here { String::new() } else { format!("{}!", self.names[a.sheet]) };
-        Some(format!("{tab}{}:{}", a.cell(), b.cell()))
+        let held = self.next(cells.len());
+        Some(format!("{}{}:{}", self.tab(*a), self.local(*a, held), self.local(*b, held)))
+    }
+
+    /// One range, or the cells one by one.
+    fn list(&self, cells: &[CellId]) -> String {
+        self.range(cells).unwrap_or_else(|| cells.iter().map(|&c| self.cell(c)).collect::<Vec<_>>().join(","))
     }
 
     /// The formula, in brackets unless it holds together at least as tightly as `need`.
@@ -77,10 +140,13 @@ impl Writer<'_> {
             Expr::Num(x) if !x.is_finite() => ("NA()".into(), ATOM),
             Expr::Num(x) if *x < 0.0 => (number(*x), MINUS),
             Expr::Num(x) => (number(*x), ATOM),
-            Expr::Cell(c) => match (self.plus)(*c) {
-                Some(more) => (format!("{}+{}", self.cell(*c), self.spot(more)), SUM),
-                None => (self.cell(*c), ATOM),
-            },
+            Expr::Cell(c) => {
+                let more = (self.plus)(*c);
+                let holds = if more.is_empty() { ATOM } else { SUM };
+                // What the tables vary is one cell for the whole model, so it is held.
+                let more = more.into_iter().map(|s| format!("+{}", self.spot(s, !matches!(self.refs, Refs::Plain))));
+                (self.cell(*c) + &more.collect::<String>(), holds)
+            }
             Expr::Neg(a) => (format!("-{}", self.part(a, ATOM)), MINUS),
             Expr::Exp(a) => (format!("EXP({})", self.text(a)), ATOM),
             Expr::Sum(v) => self.sum(v),
@@ -92,6 +158,24 @@ impl Writer<'_> {
                 (format!("_xlfn.AGGREGATE(16,6,{range},{})", number(*q)), ATOM)
             }
             Expr::Quantile(..) => ("NA()".into(), ATOM),
+            Expr::Mean(v) if v.is_empty() => ("NA()".into(), ATOM),
+            // Function 1 is AVERAGE.
+            Expr::Mean(v) => (format!("_xlfn.AGGREGATE(1,6,{})", self.list(v)), ATOM),
+            Expr::SumProduct(a, b) => {
+                let ranges = (self.range(a), self.range(b));
+                let (Some(a), Some(b)) = ranges else { panic!("pairs are multiplied over neighbouring cells") };
+                (format!("SUMPRODUCT({a},{b})"), ATOM)
+            }
+            Expr::Lookup(x, keys, values) => {
+                let x = self.text(x);
+                let ranges = (self.range(keys), self.range(values));
+                let (Some(keys), Some(values)) = ranges else { panic!("a table is read from neighbouring cells") };
+                (format!("LOOKUP({x},{keys},{values})"), ATOM)
+            }
+            // Nothing added is nothing to read.
+            Expr::Bin(BinOp::Add | BinOp::Sub, a, b) if nothing(b) => return self.part(a, need),
+            Expr::Bin(BinOp::Add, a, b) if nothing(a) => return self.part(b, need),
+            Expr::Bin(BinOp::Sub, a, b) if nothing(a) => return self.part(&Expr::Neg(b.clone()), need),
             Expr::Bin(op, a, b) => match op {
                 BinOp::Add => (format!("{}{}", self.part(a, SUM), self.plus(b)), SUM),
                 BinOp::Sub => (format!("{}-{}", self.part(a, SUM), self.tight(b, PRODUCT)), SUM),
@@ -119,16 +203,26 @@ impl Writer<'_> {
         }
     }
 
-    fn sum(&self, v: &[Expr]) -> (String, u8) {
-        let cells: Option<Vec<CellId>> = v.iter().map(|e| if let Expr::Cell(c) = e { Some(*c) } else { None }).collect();
+    fn sum(&self, all: &[Expr]) -> (String, u8) {
+        let v: Vec<&Expr> = all.iter().filter(|e| !nothing(e)).collect();
+        let cells: Option<Vec<CellId>> = v.iter().map(|e| if let Expr::Cell(c) = *e { Some(*c) } else { None }).collect();
         if let Some(range) = cells.filter(|c| c.len() > 2).and_then(|c| self.range(&c)) {
             return (format!("SUM({range})"), ATOM);
         }
-        match v {
+        match v.as_slice() {
             [] => ("0".into(), ATOM),
             [e] => (self.part(e, SUM), SUM),
             [first, rest @ ..] => (self.part(first, SUM) + &rest.iter().map(|e| self.plus(e)).collect::<String>(), SUM),
         }
+    }
+}
+
+fn nothing(e: &Expr) -> bool {
+    match e {
+        Expr::Num(x) => *x == 0.0,
+        Expr::Sum(v) => v.iter().all(nothing),
+        Expr::Bin(BinOp::Add | BinOp::Sub, a, b) => nothing(a) && nothing(b),
+        _ => false,
     }
 }
 
@@ -149,7 +243,7 @@ mod tests {
         let c = ["a", "b", "c", "d"].map(&mut cell);
         let [x, y, z, w] = c.map(Expr::from);
         let at = |id: CellId| Spot { sheet: usize::from(id == c[3]), row: id.index() as u32, col: 1 };
-        let out = Writer { at: &at, names: &["Here", "There"], here: 0, plus: &|_| None };
+        let out = Writer { at: &at, names: &["Here", "There"], here: 0, plus: &|_| vec![], refs: Refs::Plain, seen: Cell::new(0) };
         for (e, want) in [
             (x.clone() * (Expr::Num(1.0) + y.clone()), "B1*(1+B2)"),
             (x.clone() - (y.clone() - z.clone()), "B1-(B2-B3)"),
@@ -167,16 +261,46 @@ mod tests {
             (x.clone() - Expr::Sum(vec![y.clone(), -z.clone()]), "B1-(B2-B3)"),
             (w.clone() * x.clone(), "There!B4*B1"),
             (Expr::Num(1e-9), "1E-9"),
+            (x.clone() + Expr::Num(0.0) - Expr::Num(0.0), "B1"),
+            (Expr::Sum(vec![x.clone(), Expr::Num(0.0), y.clone()]), "B1+B2"),
+            (Expr::Num(0.0) - x.clone(), "-B1"),
+            (x.clone() + (Expr::Num(0.0) + Expr::Num(0.0)), "B1"),
             (Expr::Num(f64::NAN), "NA()"),
+            (Expr::Mean(vec![c[0], c[1], c[2]]), "_xlfn.AGGREGATE(1,6,B1:B3)"),
+            (Expr::Mean(vec![c[0], c[2]]), "_xlfn.AGGREGATE(1,6,B1,B3)"),
+            (Expr::SumProduct(vec![c[0], c[1]], vec![c[1], c[2]]), "SUMPRODUCT(B1:B2,B2:B3)"),
+            (Expr::Lookup(Box::new(w.clone()), vec![c[0], c[1]], vec![c[1], c[2]]), "LOOKUP(There!B4,B1:B2,B2:B3)"),
         ] {
             assert_eq!(out.text(&e), want);
         }
         // What the sensitivity tables vary goes with the cell it is added to.
-        let more = |id: CellId| (id == c[1]).then_some(Spot { sheet: 0, row: 8, col: 1 });
-        let out = Writer { plus: &more, ..out };
+        let more = |id: CellId| if id == c[1] { vec![Spot { sheet: 0, row: 8, col: 1 }] } else { vec![] };
+        let out = Writer { plus: &more, seen: Cell::new(0), ..out };
         assert_eq!(out.text(&(x.clone() * y.clone())), "B1*(B2+B9)");
         assert_eq!(out.text(&(x.clone() - y.clone())), "B1-(B2+B9)");
-        assert_eq!(out.text(&Expr::Sum(vec![x, y, z])), "B1+B2+B9+B3");
+        assert_eq!(out.text(&Expr::Sum(vec![x, y.clone(), z.clone()])), "B1+B2+B9+B3");
+        // Tables on two tabs may vary the same one.
+        let both = |id: CellId| if id == c[1] { vec![Spot { sheet: 0, row: 8, col: 1 }, Spot { sheet: 1, row: 4, col: 1 }] } else { vec![] };
+        assert_eq!(Writer { plus: &both, seen: Cell::new(0), ..out }.text(&(z * y)), "B3*(B2+B9+There!B5)");
+    }
+
+    #[test]
+    fn a_held_cell_has_dollars_and_two_copies_of_a_formula_read_the_same() {
+        let mut b = Builder::new();
+        let mut cell = |k: &str| b.input(Meta::new(k, k, Unit::Number), 1.0);
+        let c = ["a", "b", "c", "d", "e"].map(&mut cell);
+        // a is on its own in B1. The others stand side by side in row 2, from C on.
+        let at = |id: CellId| if id == c[0] { Spot { sheet: 0, row: 0, col: 1 } } else { Spot { sheet: 0, row: 1, col: 1 + id.index() as u16 } };
+        let write = |e: &Expr, refs: Refs| Writer { at: &at, names: &["Here"], here: 0, plus: &|_| vec![], refs, seen: Cell::new(0) }.text(e);
+        let (one, two) = (c[1] * (1.0 + Expr::from(c[0])), c[2] * (1.0 + Expr::from(c[0])));
+        assert_eq!(write(&one, Refs::Held(&[false, true])), "C2*(1+$B$1)");
+        let from = |col: u16| Spot { sheet: 0, row: 4, col };
+        assert_eq!(write(&one, Refs::From(from(2), &[false, true])), write(&two, Refs::From(from(3), &[false, true])));
+        assert_ne!(write(&one, Refs::From(from(2), &[false, false])), write(&two, Refs::From(from(3), &[false, false])));
+        assert_eq!((shape(&one), reads(&one)), (shape(&two), vec![c[1], c[0]]));
+        assert_ne!(shape(&one), shape(&(c[1] * (2.0 + Expr::from(c[0])))));
+        let total = Expr::Sum(vec![c[1].into(), c[2].into(), c[3].into()]) * Expr::from(c[0]);
+        assert_eq!(write(&total, Refs::Held(&[true, true, true, false])), "SUM($C$2:$E$2)*B1");
     }
 
     #[test]

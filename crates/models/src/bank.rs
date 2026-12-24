@@ -10,7 +10,7 @@ use crate::company::{Keys, Options, Work, dated};
 use crate::dcf::{discount, terminal_value};
 
 /// Profit beyond what shareholders ask for the use of `open` over `years`.
-pub fn excess_income(income: impl Into<Expr>, open: impl Into<Expr>, rate: impl Into<Expr>, years: f64) -> Expr {
+pub fn excess_income(income: impl Into<Expr>, open: impl Into<Expr>, rate: impl Into<Expr>, years: impl Into<Expr>) -> Expr {
     income.into() - open.into() * (pow(1.0 + rate.into(), years) - 1.0)
 }
 
@@ -27,7 +27,6 @@ pub(crate) struct BankPlan {
     growth_shift: CellId,
     margin_shift: CellId,
     terminal_growth: CellId,
-    left: f64,
     opening: CellId,
     tangible: CellId,
 }
@@ -137,7 +136,6 @@ impl Work<'_> {
         let bs = self.label(self.balance);
         let year_end = self.s.column(last_col).end;
         let bs_date = self.s.column(self.balance).end;
-        let left = 1.0 - ((bs_date - year_end).num_days() as f64 / 365.0).clamp(0.0, 0.99);
         let first_year = self.s.column(last_col).fiscal_year + 1;
         let n = o.years.unwrap_or(5).clamp(3, 15);
         let labels: Vec<String> = (0..n as i32).map(|i| format!("FY{:02}E", (first_year + i).rem_euclid(100))).collect();
@@ -214,6 +212,8 @@ impl Work<'_> {
         let minority = or_zero(self, Line::MinorityEquity) + or_zero(self, Line::TemporaryEquity);
         let has_minority = self.opening(Line::MinorityEquity, &bs).or(self.opening(Line::TemporaryEquity, &bs)).is_some();
 
+        self.timing(&labels);
+        let reported = self.line(Line::NetIncome, &bs).filter(|_| ytd.is_some());
         let mut open = last.clone();
         for (i, p) in labels.iter().enumerate() {
             let here = Some(p.as_str());
@@ -257,19 +257,23 @@ impl Work<'_> {
             let common = self.formula("CommonIncome", here, "Net income to common", Money, "", net - pd);
 
             // Of the first year, only what falls after the latest balance sheet is still to come.
-            let (earned, equity, start) = if first {
-                let done = self.line(Line::NetIncome, &bs).filter(|_| ytd.is_some());
-                let ahead = match done {
-                    Some(d) => {
+            let earned = match reported {
+                Some(d) => {
+                    let (key, label) = ("IncomeReported", "Net income already reported");
+                    let done = if first {
                         let already = self.line(Line::PreferredDividends, &bs).map_or(Expr::Num(0.0), Expr::from);
-                        self.formula("IncomeAhead", here, "Net income still to come", Money, "the full year less what the latest quarterly report shows", common - (d - already))
-                    }
-                    None => self.formula("IncomeAhead", here, "Net income still to come", Money, if left < 1.0 { "a share of the year by days" } else { "the whole year" }, common * left),
-                };
-                (ahead, opening, assets0.clone())
-            } else {
-                (common, self.find("CommonEquity", &open).unwrap(), Expr::from(before))
+                        self.formula(key, here, label, Money, "to common, from the latest quarterly report", d - already)
+                    } else {
+                        self.given(key, here, label, Money, "from the latest quarterly report, which covers part of the first year only", 0.0)
+                    };
+                    self.formula("IncomeAhead", here, "Net income still to come", Money, "the full year less what has been reported", common - done)
+                }
+                None => {
+                    let part = self.find("YearPart", p).unwrap();
+                    self.formula("IncomeAhead", here, "Net income still to come", Money, "by days, where the first year is part reported", common * part)
+                }
             };
+            let (equity, start) = if first { (opening, assets0.clone()) } else { (self.find("CommonEquity", &open).unwrap(), Expr::from(before)) };
             // Equity follows from the assets it has to stand behind; the rest is paid out.
             let close = self.formula("CommonEquity", here, "Common equity", Money, "what the capital ratio needs, plus goodwill and intangibles", target * (assets - held) + held);
             let out = self.formula("Distributions", here, "Paid out to shareholders", Money, "dividends and buybacks, less new shares: profit not needed to keep the capital ratio", equity + earned - close);
@@ -288,29 +292,27 @@ impl Work<'_> {
             self.bank_ratios(p, Some(&open));
             open = p.clone();
         }
-        BankPlan { labels, growth_shift, margin_shift, terminal_growth, left, opening, tangible }
+        BankPlan { labels, growth_shift, margin_shift, terminal_growth, opening, tangible }
     }
 
     pub fn bank_value(&mut self, cap: &BankCapital, plan: &BankPlan) -> Keys {
         use Unit::*;
         let bs_date = self.s.column(self.balance).end;
         let rate = cap.rate;
-        let n = plan.labels.len();
         let (mut worth, mut handed) = (vec![], vec![]);
         let mut open = plan.opening;
-        for (i, p) in plan.labels.iter().enumerate() {
+        for p in &plan.labels {
             let here = Some(p.as_str());
-            let (span, key) = if i == 0 { (plan.left, "IncomeAhead") } else { (1.0, "CommonIncome") };
-            let when = plan.left + i as f64;
-            let earned = self.find(key, p).unwrap();
+            let (earned, span, when) = (self.find("IncomeAhead", p).unwrap(), self.find("YearPart", p).unwrap(), self.years_to_end(p));
             let x = self.formula("ExcessReturn", here, "Excess return", Money, "net income beyond the cost of equity on opening book value", excess_income(earned, open, rate, span));
-            let note = format!("counted at the year end, {when:.2} years after the {} balance sheet", bs_date.format("%-d %b %Y"));
+            let note = format!("counted at the year end, back to the {} balance sheet date", bs_date.format("%-d %b %Y"));
             worth.push(Expr::from(self.formula("PresentValue", here, "Present value", Money, &note, x * discount(rate, when))));
-            handed.push(self.find("Distributions", p).unwrap() * discount(rate, when));
+            let out = self.find("Distributions", p).unwrap();
+            handed.push(Expr::from(self.formula("DistributionNow", here, "Present value of what is paid out", Money, "", out * discount(rate, when))));
             open = self.find("CommonEquity", p).unwrap();
         }
-        let end = plan.left + n as f64 - 1.0;
         let final_year = plan.labels.last().unwrap().clone();
+        let end = self.years_to_end(&final_year);
         let final_income = self.find("CommonIncome", &final_year).unwrap();
         let near = self.formula("ValueOfForecast", None, "Excess returns, forecast years", Money, "", sum(worth));
 
@@ -318,7 +320,9 @@ impl Work<'_> {
         let extra = self.input("NewReturnSpread", None, "Return on new equity, over its cost", Percent, "default: nothing; growth after the forecast then adds no value", 0.0);
         let kept = self.input("ReturnKept", None, "Excess return kept after the forecast", Percent, "default: all of the final year's; at 0% returns fall to the cost of equity at once", 1.0);
         let g = plan.terminal_growth;
-        let later = self.formula("TerminalValue", None, "Equity value at the end", Money, "final-year profit grown for ever, less what growth needs kept back", terminal_value(final_income.into(), g.into(), rate + extra, rate.into()));
+        let growth = self.formula("LongRunGrowth", None, "Long-run growth used", Percent, "", g);
+        let gap = self.least_gap();
+        let later = self.formula("TerminalValue", None, "Equity value at the end", Money, "final-year profit grown for ever, less what growth needs kept back", terminal_value(final_income.into(), growth.into(), rate + extra, rate.into(), gap.into()));
         let beyond = self.formula("TerminalExcess", None, "Excess value at the end", Money, "equity value above book value, times the share kept", (later - open) * kept);
         let far = self.formula("ValueOfTerminal", None, "Excess returns afterwards", Money, "", beyond * discount(rate, end));
         let equity = self.formula("EquityAtBalance", None, "Equity value at balance sheet date", Money, "book value plus every excess return", plan.opening + near + far);
@@ -329,13 +333,13 @@ impl Work<'_> {
         self.formula("ValueCheck", None, "Difference between the two", Money, "zero when they agree", equity - paid);
 
         // To today.
-        let elapsed = (self.price_date - bs_date).num_days().max(0) as f64 / 365.0;
+        let elapsed = self.cells["Elapsed"];
         let last = self.s.last_annual();
         let total = self.s.get(Line::Dividends, last).is_some_and(|x| x.facts.iter().any(|f| &*f.tag == "PaymentsOfDividends"));
         let dividends = -self.past(Line::Dividends, last).unwrap_or(0.0) - if total { self.past(Line::PreferredDividends, last).unwrap_or(0.0) } else { 0.0 };
         let dividends = self.input("DividendsPaid", None, "Common dividends, a year", Money, "default: last year's; paid out since the balance sheet, so no longer in the shares", dividends.max(0.0));
         let to_date = |e: Expr| e * pow(1.0 + Expr::from(rate), elapsed) - dividends * elapsed;
-        let note = format!("rolled forward {elapsed:.2} years to {} at the cost of equity, less dividends over that time", self.price_date.format("%-d %b %Y"));
+        let note = format!("rolled forward to {} at the cost of equity, less dividends over that time", self.price_date.format("%-d %b %Y"));
         let now = self.formula("EquityValue", None, "Equity value", Money, &note, to_date(equity.into()));
         let value = self.per_share(cap.market.shares, now);
         let diluted = self.cells["DilutedCount"];

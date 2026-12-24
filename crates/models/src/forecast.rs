@@ -4,6 +4,7 @@ use tieout_engine::{CellId, Expr, Unit, max, min, sum};
 use crate::capital::Capital;
 use crate::company::{Options, Work};
 use crate::history::{OPERATING_ASSETS, OPERATING_LIABILITIES};
+use crate::timing::over_the_year;
 
 pub(crate) struct Plan {
     pub labels: Vec<String>,
@@ -162,6 +163,20 @@ impl Work<'_> {
         let terminal_tax = self.input("TerminalTax", None, "Tax rate after the forecast", Percent, "default: the full marginal rate; credits and low-tax profit abroad are not assumed to last for ever", 0.25);
         let min_cash = self.input("MinimumCash", None, "Minimum cash", Money, "default: 2% of revenue, or cash on hand if lower", floor);
 
+        let average_interest = self.input("AverageInterest", None, "Interest on average balances", Switch, "1: on the average of the opening and closing balance; 0: on the opening balance alone", 1.0);
+        let loss_limit = self.input("LossLimit", None, "Profit that old losses can shelter", Percent, "default: 80% of taxable profit, the federal limit", 0.80);
+        self.timing(&labels);
+        // What the first forecast year opens with, where no filing shows a line for it.
+        for c in self.recent(3) {
+            let p = self.label(c);
+            self.given("Revolver", Some(&p), "Revolver", Money, "whatever is drawn is in short-term debt", 0.0);
+        }
+        for l in [Line::Cash, Line::ParentEquity] {
+            if self.line(l, &last).is_none() {
+                self.given(l.key(), Some(&last), l.label(), Money, "not reported", 0.0);
+            }
+        }
+
         let mut open = last.clone();
         for (i, p) in labels.iter().enumerate() {
             let here = Some(p.as_str());
@@ -217,12 +232,12 @@ impl Work<'_> {
             }
             let oi = self.formula(Line::OperatingIncome.key(), here, Line::OperatingIncome.label(), Money, "", e);
 
-            let interest = self.tear(Line::InterestExpense.key(), here, Line::InterestExpense.label(), Money, "on average debt over the year; solved together with cash");
-            let earned = self.tear("InterestIncome", here, "Interest income", Money, "on average cash and investments over the year; solved together with cash");
+            let interest = self.tear(Line::InterestExpense.key(), here, Line::InterestExpense.label(), Money, "on debt over the year; solved together with cash");
+            let earned = self.tear("InterestIncome", here, "Interest income", Money, "on cash and investments over the year; solved together with cash");
             let other = self.input(Line::OtherNonOperating.key(), here, "Other income", Money, affiliates_note, affiliates);
             let pretax = self.formula(Line::PretaxIncome.key(), here, Line::PretaxIncome.label(), Money, "", oi - interest + earned + other);
 
-            // Losses carry forward and shelter up to 80% of later profit.
+            // Losses carry forward and shelter part of later profit.
             let losses = if i == 0 {
                 self.input("LossesBroughtForward", here, "Losses brought forward", Money, "default: none; enter any usable federal losses from the tax note", 0.0)
             } else {
@@ -231,15 +246,13 @@ impl Work<'_> {
             };
             // Free cash flow needs its own count: the tax that interest saves is already in the
             // cost of capital, so losses caused by interest must not shelter operating income.
-            let losses_op = if i == 0 {
-                losses
-            } else {
-                let before = self.find("OperatingLosses", &open).or_else(|| self.find("LossesBroughtForward", &open)).unwrap();
-                let (u, o) = (self.find("OperatingLossesUsed", &open).unwrap(), self.line(Line::OperatingIncome, &open).unwrap());
-                self.formula("OperatingLosses", here, "Operating losses brought forward", Money, "losses before interest, for the tax in free cash flow", before - u + max(-o, 0.0))
+            let losses_op = match (self.find("OperatingLosses", &open), self.find("OperatingLossesUsed", &open)) {
+                (Some(before), Some(u)) => before - u + max(-self.line(Line::OperatingIncome, &open).unwrap(), 0.0),
+                _ => losses.into(),
             };
-            self.formula("OperatingLossesUsed", here, "Operating losses used", Money, "at most 80% of operating income", min(losses_op, 0.8 * max(oi, 0.0)));
-            let used = self.formula("LossesUsed", here, "Losses used", Money, "at most 80% of taxable profit", min(losses, 0.8 * max(pretax, 0.0)));
+            let losses_op = self.formula("OperatingLosses", here, "Operating losses brought forward", Money, "losses before interest, for the tax in free cash flow", losses_op);
+            self.formula("OperatingLossesUsed", here, "Operating losses used", Money, "within the limit on operating income", min(losses_op, loss_limit * max(oi, 0.0)));
+            let used = self.formula("LossesUsed", here, "Losses used", Money, "within the limit on taxable profit", min(losses, loss_limit * max(pretax, 0.0)));
             let rate = self.input("TaxRate", here, "Tax rate", Percent, "default: tax over pre-tax profit in the profitable years of the last three, kept between 5% and 35%", tax);
             let t = self.formula(Line::IncomeTax.key(), here, Line::IncomeTax.label(), Money, "no refund is booked for a loss", rate * (max(pretax, 0.0) - used));
             let all = self.formula(Line::NetIncomeAll.key(), here, Line::NetIncomeAll.label(), Money, "", pretax - t);
@@ -270,9 +283,9 @@ impl Work<'_> {
 
             // Fixed assets.
             let rate = self.input("CapexRate", here, "Capital expenditure ÷ revenue", Percent, rate_note(i), -rate_for(self, Line::Capex, i));
-            let settle = i_f / n as f64;
+            let settle = self.input("CapexFade", here, "Shift to long-run spending", Percent, "how far capital expenditure has moved from its past share of revenue to what long-run growth needs; default: an equal step each year", i_f / n as f64);
             let need = depreciation.clone() + terminal_growth * ppe0.map_or(Expr::Num(0.0), Expr::from);
-            let spend = (1.0 - settle) * (rev * rate) + settle * need;
+            let spend = (1.0 - Expr::from(settle)) * (rev * rate) + settle * need;
             let capex = self.formula(Line::Capex.key(), here, Line::Capex.label(), Money, "moves year by year from the historical share of revenue to what terminal growth needs", -spend);
             if let Some(x) = ppe0 {
                 self.formula(Line::Ppe.key(), here, Line::Ppe.label(), Money, "", x - capex - depreciation);
@@ -316,14 +329,14 @@ impl Work<'_> {
             let net = self.formula(Line::NetCashChange.key(), here, Line::NetCashChange.label(), Money, "", cfo + cfi + cff);
             let cash = self.formula(Line::Cash.key(), here, Line::Cash.label(), Money, "", cash0.clone() + net);
 
-            // Interest, on average balances: this closes the loop.
+            // Interest on average balances closes the loop.
             let idle = |w: &Self, q: &str| w.or_zero(Line::ShortInvestments, q);
             let r = self.input("CashYield", here, "Yield on cash", Percent, yield_note, yield_now);
-            let average_cash = (cash0 + idle(self, &open) + cash + idle(self, p)) / 2.0;
-            self.b.define(earned, r * max(average_cash, 0.0));
+            let held = over_the_year(cash0 + idle(self, &open), cash + idle(self, p), average_interest);
+            self.b.define(earned, r * max(held, 0.0));
             let owed = |w: &Self, q: &str| w.debt(q).unwrap_or(Expr::Num(0.0));
             let r = self.input("DebtRate", here, "Interest ÷ average debt", Percent, "default: average of the last three years, kept between 0.5% and 12%", debt_rate);
-            self.b.define(interest, r * (owed(self, &open) + revolver0 + owed(self, p) + revolver) / 2.0);
+            self.b.define(interest, r * over_the_year(owed(self, &open) + revolver0, owed(self, p) + revolver, average_interest));
 
             // Equity and totals.
             let e0 = self.line(Line::ParentEquity, &open).map_or(Expr::Num(0.0), Expr::from);

@@ -2072,6 +2072,7 @@ dependencies = [
 name = "tieout-tui"
 version = "0.1.0"
 dependencies = [
+ "calamine 0.40.0",
  "chrono",
  "flate2",
  "ratatui",

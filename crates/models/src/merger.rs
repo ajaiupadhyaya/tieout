@@ -37,7 +37,7 @@ impl Work<'_> {
         if let Some((n, strike)) = t.options {
             let n = self.about(t, "Options", None, "Options outstanding", Shares, "from the last annual report", Some(n));
             let strike = self.about(t, "Strike", None, "Average strike of options", PerShare, "from the last annual report", Some(strike));
-            count.push(if_gt(offer, strike, n * (1.0 - strike / offer), 0.0));
+            count.push(n * max(1.0 - strike / offer, 0.0));
         }
         let count = self.formula("DealShares", None, &format!("{target} shares bought"), Shares, "outstanding, unvested awards and in-the-money options, at the price offered", sum(count));
         let equity = self.formula("DealEquity", None, "Price of all shares", Money, "", offer * count);
@@ -48,8 +48,8 @@ impl Work<'_> {
         let offered = self.input("CashUsed", None, "Cash used", Money, &format!("from {buyer}'s own balance; the rest is borrowed. default: none"), 0.0);
         let fee = self.input("DealFee", None, "Fees", Percent, "of the price; expensed at closing. default: 1%", 0.01);
         let spread = self.input("BorrowSpread", None, "Extra interest on the new debt", Percent, &format!("above {buyer}'s cost of debt"), 0.0);
-        let fees = self.formula("DealFees", None, "Fees, in dollars", Money, "", fee * equity);
-        let issued = self.formula("StockPaid", None, "New stock", Money, "", stock * equity);
+        let fees = self.formula("DealFees", None, "Fees paid", Money, "", fee * equity);
+        let issued = self.formula("StockPaid", None, "New stock", Money, "no answer below none or above all of the price", if_gt(0.0, stock * (Expr::Num(1.0) - stock), f64::NAN, stock * equity));
         let need = equity - issued + fees;
         let cash = self.formula("CashPaid", None, "Own cash", Money, &format!("never more than is needed, or than {buyer} has in cash and investments"), min(min(offered, need.clone()), max(self.cells["BridgeAssets"], 0.0)));
         let debt = self.formula("MergerDebt", None, "New debt", Money, "not repaid within the years shown", max(need - cash, 0.0));
@@ -73,12 +73,13 @@ impl Work<'_> {
 
         // Earnings.
         let synergies = self.input("Synergies", None, "Yearly savings, once complete", Money, "before tax. default: none, so any gain is one you put in", 0.0);
-        let integration = self.input("IntegrationCost", None, "Cost of integrating", Percent, "of a year's full savings, all in the first year. default: 100%", 1.0);
+        let integration = self.input("IntegrationCost", None, "Cost of integrating", Percent, "of a year's full savings. default: 100%", 1.0);
         let shift = self.input("TargetShift", None, &format!("{target}'s profit against forecast"), Percent, "", 0.0);
         let of_target = |w: &mut Self, under: &str, of: fn(&Figures) -> Option<f64>, i: usize| {
             let end = w.year_end_after(k + 1 + i);
-            w.about_year(t, under, of, end) * (1.0 + Expr::from(shift))
+            w.about_year(t, under, of, &years[i], end) * (1.0 + Expr::from(shift))
         };
+        let closed = self.given("DealClose", None, "Forecast year of closing", Number, "the deal closes at that year's end; year zero is the last one reported", k as f64);
         for (i, p) in years.iter().enumerate() {
             let here = Some(p.as_str());
             let alone = self.find("NetIncome", p).unwrap();
@@ -86,12 +87,14 @@ impl Work<'_> {
             let theirs = of_target(self, "NetIncome", |f| f.net_income, i);
             let theirs = self.formula("TargetNet", here, &format!("{target} net income"), Money, &format!("restated to {buyer}'s fiscal year; Tieout's own forecast, not an analyst estimate"), theirs);
             let phase = self.input("Phase", here, "Share of savings reached", Percent, "default: a third, two thirds, then all", [1.0 / 3.0, 2.0 / 3.0][..].get(i).copied().unwrap_or(1.0));
-            let net_phase = if i == 0 { phase - integration } else { phase.into() };
-            let saved = self.formula("Savings", here, "Savings, less cost of integrating", Money, "before tax", synergies * net_phase.clone());
+            let timing = self.input("IntegrationTiming", here, "Integrating, share of its cost", Percent, "default: all in the first year", if i == 0 { 1.0 } else { 0.0 });
+            let net_phase = self.formula("NetPhase", here, "Savings less integrating, share of a year", Percent, "", phase - integration * timing);
+            let saved = self.formula("Savings", here, "Savings, less cost of integrating", Money, "before tax", synergies * net_phase);
             let interest = self.formula("MergerInterest", here, "Interest on new debt", Money, "", debt * rate);
             let cash_yield = self.find("CashYield", p).unwrap();
             let forgone = self.formula("ForgoneInterest", here, "Interest no longer earned", Money, "on the cash used", cash * cash_yield);
-            let wear = self.formula("MergerWear", here, "Write-off of intangibles", Money, "", if_gt(life, i as f64, write_up / life * min(life - i as f64, 1.0), 0.0));
+            let past = self.formula("DealYears", here, "Full years owned before", Number, "", self.find("YearCount", p).unwrap() - closed - 1.0);
+            let wear = self.formula("MergerWear", here, "Write-off of intangibles", Money, "", if_gt(life, past, write_up / life * min(life - past, 1.0), 0.0));
             let keep = 1.0 - Expr::from(tax);
             let costs = sum([interest, forgone, wear].map(Expr::from));
             let net = self.formula("PfNetIncome", here, "Combined net income", Money, "adjustments taxed at the marginal rate; the limit on interest deductions is not applied", alone + theirs + (saved - costs.clone()) * keep.clone());
@@ -100,7 +103,7 @@ impl Work<'_> {
             self.formula("Accretion", here, "Change in earnings per share", Percent, "accretion when positive, dilution when negative", against(together.into()));
             self.formula("CashAccretion", here, "without the write-off", Percent, "the same change with the write-off of intangibles left out", against((net + wear * keep.clone()) / all));
             let short = eps * all - alone - theirs + costs * keep.clone();
-            self.formula("BreakEven", here, "Yearly savings to break even", Money, "full yearly savings at which earnings per share do not change; negative when the deal adds without any", if_gt(net_phase.clone(), 0.0, short / keep.clone() / net_phase, f64::NAN));
+            self.formula("BreakEven", here, "Yearly savings to break even", Money, "full yearly savings at which earnings per share do not change; negative when the deal adds without any", if_gt(net_phase, 0.0, short / keep.clone() / net_phase, f64::NAN));
             let profit = of_target(self, "OperatingIncome", |f| f.ebit, i);
             self.formula("DealReturn", here, "Return on the price paid", Percent, &format!("{target}'s operating income and the savings, after tax, over enterprise value and fees; compare with the cost of capital"), (profit + saved) * keep / (whole + fees));
         }

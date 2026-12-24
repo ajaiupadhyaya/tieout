@@ -197,7 +197,7 @@ fn altmans_score_separates_his_own_two_groups() {
     let score = |x: [f64; 5]| {
         let mut b = Builder::new();
         let c = x.map(|v| Expr::from(b.input(Meta::new(format!("x{v}"), "x", Unit::Number), v)));
-        let z = b.formula(Meta::new("z", "z", Unit::Number), tieout_models::altman_z(c));
+        let z = b.formula(Meta::new("z", "z", Unit::Number), tieout_models::weighted(c, tieout_models::ALTMAN_Z.map(Expr::from)));
         let m = b.build().unwrap();
         m.get(&m.state(), z)
     };

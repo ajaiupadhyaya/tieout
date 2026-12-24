@@ -6,6 +6,7 @@ use tieout_data::market::MarketInputs;
 use tieout_data::{Col, Company, FactRef, How, Line, Sourced, Statements, Template};
 use tieout_engine::{BuildError, Builder, CellId, Expr, Meta, Model, State, Unit};
 
+use crate::credit::Downturn;
 use crate::layout::{self, Sheet};
 use crate::party::Party;
 
@@ -79,6 +80,12 @@ pub struct Book {
 }
 
 impl Book {
+    /// Whether a figure was read from this company's filings. One that is neither filed, assumed nor
+    /// worked out is given: a date, a published scale, an opening zero, or a peer's figure.
+    pub fn is_filed(&self, c: CellId) -> bool {
+        self.sources.get(&c).is_some_and(|s| !s.facts.is_empty())
+    }
+
     /// The filed figures alone.
     pub fn filings(c: &Company, s: &Statements) -> Result<Book, ModelError> {
         let market = MarketInputs::default();
@@ -121,6 +128,10 @@ pub struct CompanyModel {
     pub year_end: NaiveDate,
     /// Standard deviation of yearly growth and of operating margin.
     pub(crate) volatility: (f64, f64),
+    /// What those were measured from.
+    pub(crate) measured: String,
+    /// The downturn the credit screen and the stress case put it through.
+    pub(crate) downturn: Downturn,
     /// Unvested awards, and options with their average strike, where usable.
     pub(crate) awards: (Option<f64>, Option<(f64, f64)>),
     /// Interest cover, rating and default spread, lowest first.
@@ -165,10 +176,11 @@ impl CompanyModel {
         w.year_range();
         let buyout = w.buyout(&capital, &plan);
         let merger = o.target.as_ref().map(|t| w.merger(t, &plan)).unwrap_or_default();
-        let volatility = w.risk(capital.price);
+        let varied = w.risk(capital.price);
+        w.earnings(capital.price, "NetIncome", &plan.labels);
         w.options(&capital, &plan.labels);
         let seen = (&o.peers[..], &buyout[..], &merger[..], credit.as_deref(), o.target.as_ref().map(|t| t.ticker.as_str()));
-        Self::done(w, c, keys, plan.labels, volatility, seen)
+        Self::done(w, c, keys, plan.labels, varied, seen)
     }
 
     fn bank(mut w: Work, c: &Company, o: &Options) -> Result<CompanyModel, ModelError> {
@@ -176,17 +188,19 @@ impl CompanyModel {
         let plan = w.bank_forecast(o);
         let keys = w.bank_value(&capital, &plan);
         w.year_range();
-        let volatility = w.risk(capital.market.price);
-        Self::done(w, c, keys, plan.labels, volatility, (&[], &[], &[], None, None))
+        let varied = w.risk(capital.market.price);
+        w.earnings(capital.market.price, "CommonIncome", &plan.labels);
+        Self::done(w, c, keys, plan.labels, varied, (&[], &[], &[], None, None))
     }
 
-    fn done(w: Work, c: &Company, keys: Keys, labels: Vec<String>, volatility: (f64, f64), (peers, buyout, merger, credit, target): Deals) -> Result<CompanyModel, ModelError> {
+    fn done(w: Work, c: &Company, keys: Keys, labels: Vec<String>, (volatility, measured): ((f64, f64), String), (peers, buyout, merger, credit, target): Deals) -> Result<CompanyModel, ModelError> {
         let (s, market) = (w.s, w.market);
         let (unvested, options) = w.awards();
         let past = |c: Option<CellId>| Some(c.and_then(|c| w.number(c))?);
         let awards = (past(unvested), options.and_then(|(n, k)| past(Some(n)).zip(past(Some(k)))));
         let balance = (w.label(w.balance), s.column(w.balance).end);
         let price_date = w.price_date;
+        let downturn = w.downturn(&labels);
         Ok(CompanyModel {
             book: Book::finish(w, c, &labels, peers, buyout, merger, credit, target)?,
             keys,
@@ -195,6 +209,8 @@ impl CompanyModel {
             balance,
             year_end: s.column(s.last_annual()).end,
             volatility,
+            measured,
+            downturn,
             awards,
             ratings: market.spreads.as_ref().map_or(vec![], |t| t.value.rows.clone()),
         })
@@ -239,6 +255,8 @@ pub(crate) struct Work<'a> {
     pub ticker: String,
     /// The balance sheet the valuation starts from.
     pub balance: Col,
+    /// The rating scale: the least interest cover for each rating, and its spread. Lowest first.
+    pub scale: Option<(Vec<CellId>, Vec<CellId>)>,
 }
 
 impl<'a> Work<'a> {
@@ -257,6 +275,7 @@ impl<'a> Work<'a> {
             price_date,
             ticker: c.tickers.first().cloned().unwrap_or_else(|| format!("CIK {}", c.cik)),
             balance,
+            scale: None,
         }
     }
 
@@ -287,6 +306,16 @@ impl<'a> Work<'a> {
             self.warnings.push("The latest annual statements do not fully tie. See the Filings screen.".into());
         }
         self.warnings.extend(self.market.problems.iter().cloned());
+    }
+
+    /// Profit a share in every forecast year, on the shares there are today.
+    fn earnings(&mut self, price: CellId, profit: &str, years: &[String]) {
+        let count = self.shares_at(price);
+        let count = self.formula("SharesNow", None, "Shares, at today's price", Unit::Shares, "outstanding, unvested awards and in-the-money options; held flat, so buybacks add nothing to earnings per share", count);
+        for p in years {
+            let e = self.find(profit, p).expect("every forecast year has a profit") / count;
+            self.formula("EarningsPerShare", Some(p), "Earnings per share", Unit::PerShare, "on today's shares, held flat", e);
+        }
     }
 
     fn year_range(&mut self) {
@@ -412,9 +441,9 @@ impl<'a> Work<'a> {
         self.sources.insert(c, Source { how, facts: x.facts.clone() });
         self.keep(c)
     }
-    /// A figure taken as given from outside this company's own filings.
-    pub fn known(&mut self, key: &str, period: &str, label: &str, unit: Unit, note: &str, v: f64) -> CellId {
-        let c = self.b.filed(Self::meta(key, Some(period), label, unit, note), v);
+    /// A figure taken as given: a date, a constant, or one from outside this company's own filings.
+    pub fn given(&mut self, key: &str, period: Option<&str>, label: &str, unit: Unit, note: &str, v: f64) -> CellId {
+        let c = self.b.filed(Self::meta(key, period, label, unit, note), v);
         self.keep(c)
     }
     /// An assumption taken from a dated outside source.

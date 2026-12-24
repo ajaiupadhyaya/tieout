@@ -146,7 +146,7 @@ fn unfiled(m: &Model, tickers: &[&str]) -> Vec<Row> {
     for id in m.ids() {
         let c = m.cell(id);
         let whose = c.period.as_deref().unwrap_or_default();
-        if c.kind == Kind::Input && c.key.starts_with("Other") && whose.split(' ').next().is_some_and(|t| tickers.contains(&t)) {
+        if c.kind == Kind::Input && c.key.starts_with("Other") && tickers.iter().any(|t| whose.strip_prefix(t).is_some_and(|rest| rest.is_empty() || rest.starts_with(' '))) {
             rows.push(Row { label: format!("{} {whose}", c.label), style: Plain, cells: vec![Some(id)] });
         }
     }
@@ -203,6 +203,7 @@ const CREDIT: &[(&str, Style)] = &[
     ("WorstCoverage", Ratio),
     ("WorstSpread", Ratio),
     ("If it failed", Heading),
+    ("DistressCapex", Plain),
     ("DistressEbitda", Plain),
     ("DistressMultiple", Plain),
     ("DistressValue", Total),
@@ -268,6 +269,8 @@ const BUYOUT: &[(&str, Style)] = &[
     ("RevolverTurns", Plain),
     ("RevolverFee", Plain),
     ("DebtFee", Plain),
+    ("FeeYears", Plain),
+    ("InterestLimit", Plain),
     ("AdviceFee", Plain),
     ("CovenantCushion", Plain),
     ("CoverageCovenant", Plain),
@@ -345,6 +348,7 @@ const COMBINED: &[(&str, Style)] = &[
     ("NetIncome", Plain),
     ("TargetNet", Plain),
     ("Phase", Plain),
+    ("IntegrationTiming", Plain),
     ("Savings", Plain),
     ("MergerInterest", Plain),
     ("ForgoneInterest", Plain),
@@ -430,7 +434,7 @@ const FIT: &[(&str, Style)] = &[
 ];
 
 const RATIOS: &[&str] = &[
-    "Growth", "GrossMargin", "OperatingMargin", "NetMargin", "AssetTurn", "EquityMultiplier", "ReturnOnEquity",
+    "Ebitda", "NetOperating", "InvestedCapital", "TaxOnProfit", "Growth", "GrossMargin", "OperatingMargin", "NetMargin", "AssetTurn", "EquityMultiplier", "ReturnOnEquity",
     "ReturnOnCapital", "NetInterestRate", "FeeRate", "CostRatio", "ProvisionRate", "ReturnOnAssets", "ReturnOnTangible", "TangibleRatio", "LoansToDeposits", "ReceivableDays", "InventoryDays", "PayableDays", "CashConversion", "Accruals", "Leverage", "Coverage",
 ];
 
@@ -443,6 +447,7 @@ const FORECAST: &[(&str, Style)] = &[
     ("OtherOperatingRate", Plain),
     ("TaxRate", Plain),
     ("CapexRate", Plain),
+    ("CapexFade", Plain),
     ("DepreciationRate", Plain),
     ("DepreciationInCosts", Plain),
     ("AmortizationYearly", Plain),
@@ -518,6 +523,7 @@ const FORECAST: &[(&str, Style)] = &[
     ("FreeCashFlow", Total),
     ("FlowReported", Plain),
     ("FlowAhead", Plain),
+    ("MidPoint", Ratio),
     ("PresentValue", Plain),
     ("Analysis", Heading),
     ("Ebitda", Ratio),
@@ -526,6 +532,7 @@ const FORECAST: &[(&str, Style)] = &[
     ("CashConversion", Ratio),
     ("Leverage", Ratio),
     ("Coverage", Ratio),
+    ("EarningsPerShare", Ratio),
 ];
 
 const CAPITAL: &[(&str, Style)] = &[
@@ -555,8 +562,10 @@ const CAPITAL: &[(&str, Style)] = &[
     ("EquityShare", Plain),
     ("WaccShift", Plain),
     ("Wacc", Total),
-    ("Funding", Heading),
+    ("Funding & tax losses", Heading),
     ("MinimumCash", Plain),
+    ("AverageInterest", Plain),
+    ("LossLimit", Plain),
 ];
 
 const VALUE: &[(&str, Style)] = &[
@@ -625,9 +634,11 @@ const BANK_FORECAST: &[(&str, Style)] = &[
     ("MinorityEquity", Plain),
     ("BalanceCheck", Ratio),
     ("Value", Heading),
+    ("IncomeReported", Plain),
     ("IncomeAhead", Plain),
     ("Distributions", Plain),
     ("ExcessReturn", Total),
+    ("YearsToEnd", Ratio),
     ("PresentValue", Plain),
     ("Analysis", Heading),
     ("ReturnOnEquity", Ratio),
@@ -635,6 +646,7 @@ const BANK_FORECAST: &[(&str, Style)] = &[
     ("ReturnOnAssets", Ratio),
     ("TangibleRatio", Ratio),
     ("LoansToDeposits", Ratio),
+    ("EarningsPerShare", Ratio),
 ];
 
 const BANK_CAPITAL: &[(&str, Style)] = &[
