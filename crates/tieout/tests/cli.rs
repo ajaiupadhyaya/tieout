@@ -134,3 +134,17 @@ fn deeper_models_print_and_agree_in_both_forms() {
     let v = parsed("deeper-hindcast", &["hindcast", "KO", "--json"]);
     assert!(v["horizons"].as_array().unwrap().len() == 5 && v["forecasts"].as_array().unwrap().len() > 10);
 }
+
+#[test]
+fn an_exported_workbook_has_the_peers_the_app_would_propose() {
+    use calamine::Reader;
+    let mut c = command("export-peers", &["export", "KO", "ko.xlsx"]);
+    let o = c.output().unwrap();
+    assert!(o.status.success(), "{}", text(&o.stderr));
+    let mut book: calamine::Xlsx<_> = calamine::open_workbook(c.get_current_dir().unwrap().join("ko.xlsx")).unwrap();
+    let peers = book.worksheet_range("Peers").unwrap();
+    let names: Vec<String> = peers.used_cells().filter(|c| c.1 == 0).map(|c| c.2.to_string()).collect();
+    assert!(names.iter().any(|n| n.contains("PEP")), "{names:?}");
+    // A bank has none, and is written all the same.
+    assert!(run("export-bank", &["export", "JPM"]).status.success());
+}

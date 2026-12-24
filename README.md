@@ -2,11 +2,21 @@
 
 Company valuation, deals, credit and risk in the terminal, where every figure traces back to an SEC filing.
 
-![Value screen](docs/images/value.png)
+![Tieout running: Coca-Cola valued, an assumption changed, a figure traced to its filing, then each screen in turn](docs/images/demo.gif)
 
 Open a company and Tieout reads its filings, checks that the statements agree with themselves, builds a linked
 forecast, works out a cost of capital from today's market, and values the shares. Change any assumption and
 everything follows at once. Press Enter on any figure to see its formula, then its inputs, then the filing.
+
+- **Real figures only.** Every reported figure comes from a company's own SEC filings and every market figure from a named
+  source, and says which. Every assumption says how its default was set.
+- **One linked model.** Forecast, valuation, peers, buyout, merger, credit and simulation run on one set of cells: 1,854
+  for Coca-Cola, 2,206 with six peers and a company to buy.
+- **Checked twice.** Separate Python code recalculates 47 exported workbooks and agrees to one part in a billion.
+- **Fast.** A new value 27 µs after an edit; 100,000 futures of the forecast and its value in 14 ms. [How that was measured](docs/benchmarks.md).
+- **Honest about its forecasts.** The app replays them against what happened, and shows how far off they were.
+
+No need to build it to judge it: [`docs/example/KO.xlsx`](docs/example/KO.xlsx) is the Coca-Cola workbook it exports.
 
 ## Run it
 
@@ -29,7 +39,7 @@ you can read and are sent only to sec.gov. `tieout contact --forget` deletes the
 | `Enter` | trace a figure to its filing |
 | `c` `n` `v` | next case, new case, compare cases |
 | `u` `U` | undo, redo |
-| `x` | export to Excel with live formulas |
+| `x` | export to Excel, every formula live |
 | `a` `d` | add a peer or choose a company to buy; drop a peer |
 | `/` | go to any company, screen, line or case |
 | `[` `]` | step through the screens; `1`–`9`, `0`, `O` and `H` open one |
@@ -72,18 +82,37 @@ The same models without the app: `tieout statements KO`, `tieout dcf KO --json`,
   shipped with the app, and margin for all seven. That is why the app treats them as a starting point. The hindcast measures
   error; it is not a trading signal.
 
+![Tracing a figure to its filing](docs/images/trace.png)
 ![Buyout screen](docs/images/lbo.png)
 ![Range screen](docs/images/range.png)
 ![Simulation screen](docs/images/risk.png)
 ![Hindcast screen](docs/images/hindcast.png)
 
+## The workbook
+
+`x` in the app, or `tieout export KO`, writes the model as a workbook laid out like the screens. The command adds the peers the
+app would propose.
+
+![Summary tab in Excel](docs/images/workbook.png)
+
+- A summary with the value, eight years at a glance, a chart and live checks, then a tab for each screen but the hindcast, and one for sources.
+- Every line of the model is a formula. Assumptions are blue on yellow; change one and the whole workbook follows.
+- The two sensitivity tables are real Excel data tables, so they follow too. So does the football field.
+- An assumption changed in the app before the export is marked, with what it was.
+- *Sources* lists every figure: where it is, how it is worked out, and for a filed one the tag, the form and a link to the filing.
+- The simulation and the option values cannot be formulas. They are copied from the app, and labelled as copies.
+
 ## How it is checked
 
-- `checks/verify.py` recalculates every formula in 46 exported workbooks (16 companies and 7 banks, base and stressed) with
-  separate Python code, and rebuilds each forecast, valuation, peer comparison, buyout, merger, credit view and bank by
+- `checks/verify.py` recalculates every formula and sensitivity table in 47 exported workbooks (16 companies and 7 banks,
+  base and stressed, and Ford without its debt figure) with separate Python code, and rebuilds each forecast, valuation, peer comparison, buyout, merger, credit view and bank by
   hand. It prices the options on its own lattice and repeats single trials of the simulation. All agree to one part in a
   billion. A second simulation, drawn with Python's own random numbers, has to agree within sampling error on the mean value
   and on the spread and correlation of what is drawn.
+- Excel itself agrees. Three workbooks were opened in Excel for Mac 16.118 and changed there: Coca-Cola with its peers and
+  JPMorgan got other growth and discount rates, and Ford the debt figure its filings leave out. The files Excel saved were
+  compared with the Python check. All 2,097, 954 and 2,008 cells, the links between tabs and the sensitivity tables match to
+  one part in a billion. This was done by hand, for those three companies.
 - Published worked examples are reproduced: Damodaran's two-stage value, his Goldman Sachs valuation of May 2011 and three
   of his real options, and an American put from Hull.
 - Tests run on real filings from 24 companies. For the first 18, in every year held, no company's net income disagrees
@@ -100,22 +129,14 @@ uv run --no-project --with openpyxl python checks/verify.py books
 
 ## Speed
 
-Measured on an Apple M2 Pro with `cargo run --release -p tieout-tui --example speed`. Coca-Cola's model has 1,854 cells,
-and 2,206 with six peers and a company to buy.
+Measured on an Apple M2 Pro. The targets were set before anything was built. [All the measurements, and the method](docs/benchmarks.md).
 
-| | Median | 99th percentile |
+| | Target | Median |
 |---|---|---|
-| Edit one assumption, value recomputed | 22 µs | 34 µs |
-| Edit growth in every year, value recomputed | 28 µs | 38 µs |
-| Value screen: key press to finished 140 × 40 frame | 5.3 ms | 5.5 ms |
-| Buyout screen: the same | 0.18 ms | 0.21 ms |
-| Simulation screen: the same, 20,000 futures | 6.6 ms | 6.8 ms |
-| 100,000 futures of the whole model | 14 ms | 14 ms |
-| Whole model rebuilt after adding a peer | 2.4 ms | 2.6 ms |
-| Hindcast: a model for each of 17 annual reports | 104 ms | 106 ms |
-
-The value screen's frame includes the sensitivity chart, the 25-cell grid and the reverse DCF, all recomputed on each key press.
-It excludes the time the terminal itself takes to paint.
+| Edit an assumption, new value | under 1 ms | 27 µs |
+| Key press to finished frame, value screen | under 16 ms | 5.3 ms |
+| Start the program and value a company from saved data | under 200 ms | 40 ms |
+| 100,000 futures of the forecast and its value | under 1 s | 14 ms |
 
 ## Limits
 
@@ -145,7 +166,8 @@ It excludes the time the terminal itself takes to paint.
 - Loan terms are common shapes and spreads by rating, not quotes. The base rate is read from the Treasury curve, because
   no free SOFR forward curve exists. New merger debt is not repaid in the years shown.
 - There are no separate quarterly columns yet, and no way to choose a past date from the app.
-- Exported workbooks have been recalculated in Python, not in Excel itself.
+- The workbook needs iterative calculation, because interest depends on cash and cash on interest. It is switched on in the file.
+  If an error ever gets into that loop, the summary has a switch that clears it.
 
 Tieout shows what assumptions imply. It is not investment advice.
 
@@ -153,5 +175,6 @@ Tieout shows what assumptions imply. It is not investment advice.
 
 `engine` compiles formulas to a flat list and recomputes only what changed. `data` fetches, caches and maps filings.
 `models` builds the company model and the workbook. `tui` is the interface. `tieout` is the program.
+`docs/record.py` makes the pictures on this page by running the program.
 
 Data: SEC EDGAR, US Treasury, Yahoo Finance, Aswath Damodaran (NYU Stern), Kenneth French (Dartmouth).

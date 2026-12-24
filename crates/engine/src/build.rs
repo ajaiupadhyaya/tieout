@@ -6,7 +6,7 @@ use crate::model::Model;
 use crate::tape::Compiler;
 
 /// What a number means, so that screens and exports can format it.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Unit {
     Money,
     Percent,
@@ -61,6 +61,13 @@ pub struct Cell {
     pub kind: Kind,
     pub expr: Expr,
     pub(crate) tear: Option<f64>,
+}
+
+impl Cell {
+    /// Where a loop through this cell starts, if it is the one that closes a loop.
+    pub fn loop_start(&self) -> Option<f64> {
+        self.tear
+    }
 }
 
 #[derive(Clone, PartialEq, Debug)]

@@ -68,8 +68,8 @@ fn main() -> ExitCode {
     let result = match words[..] {
         ["statements", t] => open(&library, t).and_then(|o| statements(&o, json)),
         ["dcf", t] => open(&library, t).and_then(|o| dcf(&o, json)),
-        ["export", t] => open(&library, t).and_then(|o| export(&o, None)),
-        ["export", t, file] => open(&library, t).and_then(|o| export(&o, Some(file.into()))),
+        ["export", t] => open(&library, t).and_then(|o| export(&library, &o, None)),
+        ["export", t, file] => open(&library, t).and_then(|o| export(&library, &o, Some(file.into()))),
         ["comps", t, ref peers @ ..] => open(&library, t).and_then(|o| deal(&library, o, SheetId::Peers, peers, json)),
         ["lbo", t] => open(&library, t).and_then(|o| deal(&library, o, SheetId::Buyout, &[], json)),
         ["merger", t] => open(&library, t).and_then(|o| deal(&library, o, SheetId::Merger, &[], json)),
@@ -265,6 +265,12 @@ fn dcf(o: &Opened, as_json: bool) -> Result<(), String> {
     say(&out)
 }
 
+/// The peers the app would start with.
+fn proposed(library: &Library, o: &Opened, m: &CompanyModel) -> Vec<String> {
+    let revenue = ["Revenue.LTM".to_string(), format!("Revenue.{}", m.last_actual)].iter().find_map(|k| m.model.find(k)).map_or(f64::NAN, |c| m.model.get(&m.start, c));
+    library.suggest(&o.company, revenue)
+}
+
 /// Builds the model again with the companies a screen needs, and prints that screen.
 fn deal(library: &Library, o: Opened, id: SheetId, others: &[&str], as_json: bool) -> Result<(), String> {
     let first = match &o.subject {
@@ -281,8 +287,7 @@ fn deal(library: &Library, o: Opened, id: SheetId, others: &[&str], as_json: boo
         return Err(format!("{} cannot be compared with itself", first.ticker));
     }
     if names.is_empty() && matches!(id, SheetId::Peers | SheetId::Merger | SheetId::Range) {
-        let revenue = ["Revenue.LTM".to_string(), format!("Revenue.{}", first.last_actual)].iter().find_map(|k| first.model.find(k)).map_or(f64::NAN, |c| first.model.get(&first.start, c));
-        names = library.suggest(&o.company, revenue);
+        names = proposed(library, &o, first);
         if names.is_empty() && id != SheetId::Range {
             return Err(format!("No large US company shares {}'s line of business. Name one yourself", first.ticker));
         }
@@ -392,12 +397,21 @@ fn deal(library: &Library, o: Opened, id: SheetId, others: &[&str], as_json: boo
     say(&out)
 }
 
-fn export(o: &Opened, file: Option<PathBuf>) -> Result<(), String> {
+fn export(library: &Library, o: &Opened, file: Option<PathBuf>) -> Result<(), String> {
     let Some(m) = o.subject.valued() else { return Err(format!("{} has no model to export", o.company.name)) };
     let path = file.unwrap_or_else(|| format!("{}-{}.xlsx", m.ticker.replace(|c: char| !c.is_ascii_alphanumeric(), "-"), m.price_date).into());
-    let bytes = m.to_xlsx(&m.start).map_err(|e| e.to_string())?;
+    let taken = || format!("{} already exists. Give another name: tieout export {} FILE", path.display(), m.ticker);
+    if path.exists() {
+        return Err(taken());
+    }
+    let (peers, failed) = library.parties(&proposed(library, o, m));
+    for e in failed {
+        eprintln!("tieout: left out a peer. {e}");
+    }
+    let full = CompanyModel::build(&o.company, &o.statements, &o.market, &Options { peers, ..Default::default() }).map_err(|e| e.to_string())?;
+    let bytes = full.to_xlsx(&full.start).map_err(|e| e.to_string())?;
     let mut f = std::fs::File::create_new(&path).map_err(|e| match e.kind() {
-        std::io::ErrorKind::AlreadyExists => format!("{} already exists. Give another name: tieout export {} FILE", path.display(), m.ticker),
+        std::io::ErrorKind::AlreadyExists => taken(),
         _ => format!("{}: {e}", path.display()),
     })?;
     f.write_all(&bytes).map_err(|e| e.to_string())?;

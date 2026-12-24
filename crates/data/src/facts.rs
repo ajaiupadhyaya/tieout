@@ -256,8 +256,12 @@ impl Company {
         c
     }
 
-    /// Web address of the filing index page for an accession number.
     pub fn filing_url(&self, accn: &str) -> String {
-        format!("https://www.sec.gov/Archives/edgar/data/{}/{}/{accn}-index.htm", self.cik, accn.replace('-', ""))
+        filing_url(self.cik, accn)
     }
+}
+
+/// Web address of the filing index page for a company and accession number.
+pub fn filing_url(cik: u64, accn: &str) -> String {
+    format!("https://www.sec.gov/Archives/edgar/data/{cik}/{}/{accn}-index.htm", accn.replace('-', ""))
 }
