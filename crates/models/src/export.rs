@@ -91,7 +91,15 @@ impl CompanyModel {
             ("Starting balance sheet date", day(self.balance.1)),
             ("Price date", day(self.price_date)),
             ("Forecast years", self.forecast_labels.join(" ")),
-            ("Calculation", "Interest depends on cash and cash on interest, so iterative calculation is switched on in this workbook.".into()),
+            (
+                "Calculation",
+                if self.is_bank() {
+                    "Every forecast and value is a live formula."
+                } else {
+                    "Interest depends on cash and cash on interest, so iterative calculation is switched on in this workbook."
+                }
+                .into(),
+            ),
             ("Colours", "Teal: assumption, change freely. Black: formula or filed figure.".into()),
         ];
         let mut row = 0;

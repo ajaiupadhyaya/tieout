@@ -151,3 +151,13 @@ fn splits_are_read_and_spin_offs_are_not_splits() {
     assert!(parse_splits(br#"{"chart":{"result":[{"meta":{}}]}}"#).unwrap().is_empty());
     assert!(parse_splits(b"<html>").is_err());
 }
+
+#[test]
+fn volatility_is_the_yearly_spread_of_daily_moves() {
+    // Up 1% and down 1% in turn, in logs: a daily standard deviation of 1%.
+    let day = |i: u64| d("2026-01-01") + chrono::Days::new(i);
+    let swing: Vec<_> = (0..101).map(|i| (day(i), 100.0 * f64::exp(if i % 2 == 0 { 0.0 } else { 0.01 }))).collect();
+    let v = tieout_data::market::volatility(&swing).unwrap();
+    assert!((v - 0.01 * (252.0f64 * 100.0 / 99.0).sqrt()).abs() < 1e-12, "{v}");
+    assert!(tieout_data::market::volatility(&swing[..50]).is_none());
+}

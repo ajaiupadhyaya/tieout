@@ -11,34 +11,34 @@ use crate::format::{alone, price_options};
 use crate::view::{Pen, body, lines, loud, scroll, unknown};
 use crate::words;
 
-type Hits = Vec<(Rect, Hit)>;
+pub(crate) type Hits = Vec<(Rect, Hit)>;
 
 /// The figures of the open company in the active case.
-struct Look<'a> {
-    d: &'a Desk,
-    m: &'a CompanyModel,
+pub(crate) struct Look<'a> {
+    pub d: &'a Desk,
+    pub m: &'a CompanyModel,
 }
 impl<'a> Look<'a> {
-    fn new(app: &'a App) -> Option<Look<'a>> {
+    pub fn new(app: &'a App) -> Option<Look<'a>> {
         let d = app.desk.as_ref()?;
         Some(Look { d, m: d.subject.valued()? })
     }
-    fn cell(&self, key: &str) -> Option<CellId> {
+    pub fn cell(&self, key: &str) -> Option<CellId> {
         self.m.model.find(key)
     }
-    fn get(&self, key: &str) -> f64 {
+    pub fn get(&self, key: &str) -> f64 {
         self.cell(key).map_or(f64::NAN, |c| self.d.get(c))
     }
-    fn say(&self, key: &str) -> String {
+    pub fn say(&self, key: &str) -> String {
         self.cell(key).map_or("n/a".into(), |c| alone(self.m.model.cell(c).unit, self.d.get(c)))
     }
-    fn case(&self) -> String {
+    pub fn case(&self) -> String {
         self.d.cases[self.d.active].name.to_lowercase()
     }
 }
 
 /// The loud figure with its caption, and a line under both across the screen.
-fn top(app: &App, p: &mut Pen, r: Rect, side: u16, options: &[String], cell: Option<CellId>, caption: &str, line: Result<String, String>) {
+pub(crate) fn top(app: &App, p: &mut Pen, r: Rect, side: u16, options: &[String], cell: Option<CellId>, caption: &str, line: Result<String, String>) {
     let t = p.t;
     loud(p, Rect { x: r.x + 1, y: r.y, width: side - 4, height: 5 }, options, t.glow(t.strong(), cell.map_or(0.0, |c| app.heat(c))));
     p.put(r.x + 1, r.y + 5, side - 3, caption, t.strong());
@@ -52,9 +52,9 @@ fn top(app: &App, p: &mut Pen, r: Rect, side: u16, options: &[String], cell: Opt
     p.rule(r.x, r.y + 7, r.width);
 }
 /// Width of the loud figure's column.
-const SIDE: u16 = 50;
+pub(crate) const SIDE: u16 = 50;
 /// Lines the top takes.
-const TOP: u16 = 8;
+pub(crate) const TOP: u16 = 8;
 
 /// A percentage for the loud figures, which have a minus sign but no typographic one.
 fn signed(v: f64) -> String {
@@ -211,19 +211,28 @@ fn scatter(k: &Look, p: &mut Pen, r: Rect, ahead: &str) {
 
 /// A list of single figures beside a table by year. A narrow window shows the one the
 /// cursor is in.
-fn split(app: &mut App, p: &mut Pen, r: Rect) -> Hits {
-    let t = p.t;
+pub(crate) fn split(app: &mut App, p: &mut Pen, r: Rect) -> Hits {
+    split_in(app, p, Rect { y: r.y + TOP, height: r.height - TOP, ..r })
+}
+
+pub(crate) fn split_in(app: &mut App, p: &mut Pen, area: Rect) -> Hits {
+    let (t, r) = (p.t, area);
     let Some(sheet) = app.current().cloned() else { return vec![] };
-    let cur = app.cursor();
+    let mut cur = app.cursor();
     let (rows, terms) = (&sheet.rows, sheet.terms);
-    let area = Rect { y: r.y + TOP, height: r.height - TOP, ..r };
     app.page = area.height.saturating_sub(3).max(1) as usize;
-    let app = &*app;
-    let d = app.desk.as_ref().unwrap();
-    let mut hits = vec![];
     let both = r.width >= 128;
     let in_terms = cur.row < terms;
     let list = Rect { width: if both { 52 } else { 46 }, ..area };
+    // Nine columns hold any figure in millions below a trillion dollars. Years that do not
+    // fit are reached by moving to them.
+    let n = sheet.columns.len().max(1);
+    let shown = (((r.width - if both { list.width + 2 } else { 0 }).saturating_sub(26) / 9) as usize).clamp(1, n);
+    cur.left = cur.left.min(cur.col).max((cur.col + 1).saturating_sub(shown)).min(n - shown);
+    app.cursors[place(app.sheet)] = cur;
+    let app = &*app;
+    let d = app.desk.as_ref().unwrap();
+    let mut hits = vec![];
     if both || in_terms {
         let from = scroll(cur.row.min(terms.saturating_sub(1)), terms, area.height as usize);
         lines(app, p, list, rows, from..terms, cur, &mut hits);
@@ -249,11 +258,15 @@ fn split(app: &mut App, p: &mut Pen, r: Rect) -> Hits {
             }
         }
         let right = Rect { x, width: r.right() - x, ..area };
-        let n = sheet.columns.len().max(1) as u16;
-        // Nine columns hold any figure in millions below a trillion dollars.
-        let label = right.width.saturating_sub(n * 9).clamp(26, 40);
-        let cw = ((right.width - label) / n).min(12);
-        let cols: Vec<_> = (0..n).map(|i| (i as usize, right.x + label + i * cw, cw)).collect();
+        let label = right.width.saturating_sub(shown as u16 * 9).clamp(26, 40);
+        let cw = ((right.width - label) / shown as u16).min(12);
+        let cols: Vec<_> = (0..shown).map(|i| (cur.left + i, right.x + label + i as u16 * cw, cw)).collect();
+        if cur.left > 0 {
+            p.put(right.x + label - 1, right.y, 1, "‹", t.accent());
+        }
+        if cur.left + shown < n {
+            p.put(right.right() - 1, right.y, 1, "›", t.accent());
+        }
         for &(i, x, w) in &cols {
             let style = if i == cur.col && !in_terms { t.accent().add_modifier(Modifier::BOLD) } else if i < sheet.actual { t.quiet() } else { t.strong() };
             p.right(x, right.y, w, &format!("{} ", sheet.columns[i]), style);
@@ -267,7 +280,7 @@ fn split(app: &mut App, p: &mut Pen, r: Rect) -> Hits {
 }
 
 /// Marks that a list goes on above or below.
-fn more(p: &mut Pen, r: Rect, from: usize, len: usize) {
+pub(crate) fn more(p: &mut Pen, r: Rect, from: usize, len: usize) {
     let s = p.t.accent();
     if from > 0 {
         p.put(r.right() - 1, r.y, 1, "↑", s);

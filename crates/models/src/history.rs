@@ -47,14 +47,19 @@ impl Work<'_> {
                     self.formula(l.key(), Some(&p), l.label(), unit_of(l), &note, e);
                 }
             }
-            if s.column(c).kind != ColumnKind::PriorYearToDate {
+            if s.column(c).kind != ColumnKind::PriorYearToDate && s.template != tieout_data::Template::Bank {
                 self.net_operating_assets(&p);
             }
             self.profit_measures(&p);
         }
         let years: Vec<String> = s.annual().map(|c| self.label(c)).collect();
         for (i, p) in years.iter().enumerate() {
-            self.ratios(p, i.checked_sub(1).map(|j| years[j].as_str()));
+            let before = i.checked_sub(1).map(|j| years[j].as_str());
+            if s.template == tieout_data::Template::Bank {
+                self.bank_ratios(p, before);
+            } else {
+                self.ratios(p, before);
+            }
         }
         self.last_twelve_months();
     }
@@ -173,20 +178,5 @@ impl Work<'_> {
 
     pub fn mean_share(&self, l: Line, of: Line) -> Option<f64> {
         self.mean(|w, c| Some(w.past(l, c)? / w.past(of, c)?))
-    }
-
-    /// Standard deviations of growth and operating margin over the reported years.
-    pub fn volatility(&self) -> (f64, f64) {
-        let years = self.recent(10);
-        let growth: Vec<f64> = years.windows(2).filter_map(|w| Some(self.past(Line::Revenue, w[1])? / self.past(Line::Revenue, w[0])? - 1.0)).collect();
-        let margin: Vec<f64> = years.iter().filter_map(|&c| Some(self.past(Line::OperatingIncome, c)? / self.past(Line::Revenue, c)?)).collect();
-        let sd = |v: &[f64]| {
-            if v.len() < 3 {
-                return 0.02;
-            }
-            let m = v.iter().sum::<f64>() / v.len() as f64;
-            (v.iter().map(|x| (x - m).powi(2)).sum::<f64>() / (v.len() - 1) as f64).sqrt()
-        };
-        (sd(&growth), sd(&margin))
     }
 }

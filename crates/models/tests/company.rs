@@ -292,8 +292,8 @@ fn missing_market_data_leaves_a_named_gap() {
 }
 
 #[test]
-fn banks_are_refused_with_a_reason_but_keep_their_filings() {
-    for t in ["JPM", "O"] {
+fn trusts_are_refused_with_a_reason_but_keep_their_filings() {
+    for t in ["O"] {
         let c = company(t);
         let s = tieout_data::Statements::from_company(&c, 10).unwrap();
         let e = CompanyModel::build(&c, &s, &market(100.0), &Options::default()).err().unwrap();

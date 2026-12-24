@@ -10,7 +10,7 @@ use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use tieout_data::Statements;
-use tieout_models::{CompanyModel, Options, Party};
+use tieout_models::{CompanyModel, Hindcast, Options, Party};
 use tieout_tui::{App, Failure, Opened, Settings, Source, Subject};
 
 struct Fixtures;
@@ -63,6 +63,16 @@ fn main() {
         assert!(f64::is_finite(sum));
         report(what, t);
     }
+    for n in [2_000, 100_000] {
+        let t = (0..20)
+            .map(|i| {
+                let t = Instant::now();
+                assert_eq!(m.simulate(&m.start, n, i).trials, n);
+                t.elapsed().as_secs_f64()
+            })
+            .collect();
+        report(&format!("{n} trials of the whole model"), t);
+    }
     for (w, h) in [(100, 30), (140, 40), (240, 70)] {
         let mut app = App::new(Arc::new(Fixtures), Settings { motion: true, ..Settings::plain() });
         app.open("KO");
@@ -102,6 +112,28 @@ fn main() {
             .collect();
         report(what, t);
     }
+    for (key, cell, what) in [('9', "DownsideRevenue", "credit: key press to finished frame"), ('0', "RiskGrowth", "risk, 20,000 futures: key press to finished frame"), ('O', "OptionYears", "options: key press to finished frame")] {
+        app.on_key(KeyEvent::new(KeyCode::Char(key), KeyModifiers::NONE));
+        assert!(app.select(cell));
+        let t = (0..200)
+            .map(|i| {
+                let t = Instant::now();
+                app.on_key(KeyEvent::new(if i % 2 == 0 { KeyCode::Right } else { KeyCode::Left }, KeyModifiers::NONE));
+                term.draw(|f| app.draw(f)).unwrap();
+                t.elapsed().as_secs_f64()
+            })
+            .collect();
+        report(what, t);
+    }
+    let past = common::company("KO");
+    let t = (0..5)
+        .map(|_| {
+            let t = Instant::now();
+            assert!(Hindcast::new(&past).is_ok());
+            t.elapsed().as_secs_f64()
+        })
+        .collect();
+    report("hindcast: a model for each of 17 annual reports", t);
     let parties: Vec<Party> = Fixtures.suggest(&common::company("KO"), 1.0).iter().map(|t| Party::from_model(&common::build(t, 60.0))).collect();
     let (company, o) = (common::company("KO"), Options { target: parties.first().cloned(), peers: parties, ..Default::default() });
     let statements = Statements::from_company(&company, 10).unwrap();

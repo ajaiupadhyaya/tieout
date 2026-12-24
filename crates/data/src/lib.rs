@@ -11,6 +11,7 @@ mod normalize;
 mod rules;
 mod store;
 mod tie;
+pub mod yields;
 
 pub use facts::{Company, Fact, FactRef, Facts, FilingRef, ParseError};
 pub use line::{Line, Section};

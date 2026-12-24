@@ -2,6 +2,7 @@
 
 mod app;
 mod deals;
+mod depth;
 mod desk;
 pub mod digits;
 pub mod format;

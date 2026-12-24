@@ -1,5 +1,6 @@
 //! `tieout`: the terminal app, and the same models from the command line.
 
+mod depth;
 mod index;
 mod load;
 
@@ -25,12 +26,16 @@ Tieout: company models that trace every figure to its filing.
   tieout lbo TICKER                print the leveraged buyout
   tieout merger BUYER [TARGET]     print what buying another company does to earnings
   tieout range TICKER              print every method's value side by side
+  tieout credit TICKER             print its rating, debt capacity, a downturn and a failure
+  tieout simulate TICKER [TRIALS]  print the spread of values over random futures
+  tieout options TICKER            print what being able to expand, close or wait is worth
+  tieout hindcast TICKER           print how far default forecasts made from past reports missed
   tieout export TICKER [FILE]      write an Excel workbook with live formulas
   tieout contact [NAME EMAIL]      show or set how you introduce yourself to SEC
   tieout contact --forget          delete it
 
   --json        print machine-readable output (all that print)
-  --offline     use only the cache and the six companies that ship with the app
+  --offline     use only the cache and the seven companies that ship with the app
   --no-motion   no animation
 
 A TICKER can also be an SEC company number, such as 21344.
@@ -70,7 +75,15 @@ fn main() -> ExitCode {
         ["merger", t] => open(&library, t).and_then(|o| deal(&library, o, SheetId::Merger, &[], json)),
         ["merger", t, target] => open(&library, t).and_then(|o| deal(&library, o, SheetId::Merger, &[target], json)),
         ["range", t] => open(&library, t).and_then(|o| deal(&library, o, SheetId::Range, &[], json)),
-        ["statements" | "dcf" | "export" | "comps" | "lbo" | "merger" | "range"] => Err(format!("Which company? For example: tieout {} KO", words[0])),
+        ["credit", t] => open(&library, t).and_then(|o| deal(&library, o, SheetId::Credit, &[], json)),
+        ["options", t] => open(&library, t).and_then(|o| deal(&library, o, SheetId::Options, &[], json)),
+        ["simulate", t] => open(&library, t).and_then(|o| depth::simulate(&o, 100_000, json)),
+        ["simulate", t, n] => match n.replace([',', '_'], "").parse() {
+            Ok(n @ 100..=10_000_000) => open(&library, t).and_then(|o| depth::simulate(&o, n, json)),
+            _ => Err(format!("{n} is not a number of trials from 100 to 10,000,000")),
+        },
+        ["hindcast", t] => open(&library, t).and_then(|o| depth::hindcast(&o, json)),
+        ["statements" | "dcf" | "export" | "comps" | "lbo" | "merger" | "range" | "credit" | "simulate" | "options" | "hindcast"] => Err(format!("Which company? For example: tieout {} KO", words[0])),
         ["contact", ref rest @ ..] => contact(&library, rest, forget),
         [] | [_] => app(library, words.first().copied(), motion),
         _ => Err("That is more than one company. Try tieout --help".into()),
@@ -183,7 +196,7 @@ fn statements(o: &Opened, as_json: bool) -> Result<(), String> {
         return say(&(serde_json::to_string_pretty(&json!({ "company": b.name, "ticker": b.ticker, "data": o.origin, "columns": columns, "lines": lines })).unwrap() + "\n"));
     }
     let sheet = &b.sheets[0];
-    let mut out = format!("{} ({}), US$ millions. {}\n\n{:36}", b.name, b.ticker, o.origin, "");
+    let mut out = format!("{} ({}), US$ millions. {}\n\n{:40}", b.name, b.ticker, o.origin, "");
     for c in &sheet.columns {
         out += &format!("{c:>11}");
     }
@@ -193,14 +206,14 @@ fn statements(o: &Opened, as_json: bool) -> Result<(), String> {
             out += &format!("\n{}\n", r.label.to_uppercase());
             continue;
         }
-        out += &format!("{:36}", r.label.chars().take(35).collect::<String>());
+        out += &format!("{:40}", r.label.chars().take(39).collect::<String>());
         for c in &r.cells {
             let v = c.map_or("·".into(), |c| format::grid(b.model.cell(c).unit, b.model.get(&b.start, c)));
             out += &format!("{v:>11}");
         }
         out.push('\n');
     }
-    out += &format!("\n{:36}", "Checks that tie");
+    out += &format!("\n{:40}", "Checks that tie");
     for c in s.columns() {
         let t = s.ties(c);
         let n = |x: fn(&TieStatus) -> bool| t.iter().filter(|t| x(&t.status)).count();
@@ -238,7 +251,7 @@ fn dcf(o: &Opened, as_json: bool) -> Result<(), String> {
         for r in &sheet.rows {
             match r.cells.first() {
                 None => out += &format!("\n{}\n", r.label.to_uppercase()),
-                Some(Some(c)) => out += &format!("  {:36}{:>12}\n", r.label, format::alone(m.model.cell(*c).unit, get(*c))),
+                Some(Some(c)) => out += &format!("  {:44}{:>12}\n", r.label, format::alone(m.model.cell(*c).unit, get(*c))),
                 Some(None) => {}
             }
         }
@@ -258,13 +271,16 @@ fn deal(library: &Library, o: Opened, id: SheetId, others: &[&str], as_json: boo
         Subject::Valued(m) => m,
         Subject::Filings(_, why) => return Err(format!("{}: {why}", o.company.name)),
     };
+    if first.is_bank() {
+        return Err(format!("{} is a bank, for which borrowing is the business itself, so this model does not apply. Try dcf, simulate or hindcast", first.name));
+    }
     let mut names: Vec<String> = others.iter().map(|t| t.to_uppercase().replace('.', "-")).collect();
     let mut seen = std::collections::HashSet::new();
     names.retain(|n| seen.insert(n.clone()));
     if names.contains(&first.ticker) {
         return Err(format!("{} cannot be compared with itself", first.ticker));
     }
-    if names.is_empty() && id != SheetId::Buyout {
+    if names.is_empty() && matches!(id, SheetId::Peers | SheetId::Merger | SheetId::Range) {
         let revenue = ["Revenue.LTM".to_string(), format!("Revenue.{}", first.last_actual)].iter().find_map(|k| first.model.find(k)).map_or(f64::NAN, |c| first.model.get(&first.start, c));
         names = library.suggest(&o.company, revenue);
         if names.is_empty() && id != SheetId::Range {
@@ -293,6 +309,7 @@ fn deal(library: &Library, o: Opened, id: SheetId, others: &[&str], as_json: boo
     let sheet = m.sheets.iter().find(|s| s.id == id).ok_or("There is nothing to show")?;
     let get = |c: tieout_engine::CellId| m.model.get(&m.start, c);
     let ranges = if id == SheetId::Range { m.ranges(&m.start) } else { vec![] };
+    let choices = if id == SheetId::Options { m.options(&m.start) } else { None };
     if as_json {
         let rows: Vec<Value> = if id == SheetId::Range {
             ranges.iter().map(|r| json!({ "method": r.label, "low": number(r.low), "middle": number(r.mid), "high": number(r.high), "ends": r.note })).collect()
@@ -304,11 +321,17 @@ fn deal(library: &Library, o: Opened, id: SheetId, others: &[&str], as_json: boo
             };
             sheet.rows.iter().filter(|r| r.style != Style::Heading).map(row).collect()
         };
-        let v = json!({
+        let mut v = json!({
             "company": m.name, "ticker": m.ticker, "data": o.origin, "price_date": m.price_date,
             "target": options.target.as_ref().map(|t| &t.ticker), "peers": options.peers.iter().map(|p| &p.ticker).collect::<Vec<_>>(),
             "columns": sheet.columns, "rows": rows, "not_read": failed, "notes": m.warnings,
         });
+        if id == SheetId::Credit {
+            v["rating"] = json!(m.rating(m.model.find("InterestCoverage").map_or(f64::NAN, get)));
+        }
+        if let Some(c) = &choices {
+            v["choices"] = depth::choices_json(c);
+        }
         return say(&(serde_json::to_string_pretty(&v).unwrap() + "\n"));
     }
     let mut out = format!("{} ({}). {}\n", m.name, m.ticker, o.origin);
@@ -332,19 +355,22 @@ fn deal(library: &Library, o: Opened, id: SheetId, others: &[&str], as_json: boo
             if i >= sheet.terms && r.cells.len() > 1 && !titled {
                 titled = true;
                 // Long headings are cut to their last word, the year or measure they differ by.
-                out += &format!("{:38}", "");
+                out += &format!("{:42}", "");
                 let short = ["Market", "EV", "Growth", "Margin", "EV/Rev", "EV/EBITDA", "EV/EBIT", "P/E", "EV/Rev", "EV/EBITDA", "EV/EBIT", "P/E"];
                 for (j, c) in sheet.columns.iter().enumerate() {
                     out += &format!("{:>11}", if id == SheetId::Peers { short[j] } else { c });
                 }
                 out.push('\n');
             }
-            out += &format!("  {:36}", r.label.chars().take(35).collect::<String>());
+            out += &format!("  {:40}", r.label.chars().take(39).collect::<String>());
             for c in &r.cells {
                 let v = c.map_or("·".into(), |c| if r.cells.len() == 1 { format::alone(m.model.cell(c).unit, get(c)) } else { format::grid(m.model.cell(c).unit, get(c)) });
                 out += &format!("{v:>11}");
             }
             out.push('\n');
+        }
+        if id == SheetId::Credit && m.model.find("LeftForOwners").is_some_and(|c| get(c) > 0.0) {
+            out += "\nEven on earnings that barely pay its way it would be worth more than it owes, so the last part\nshows who ranks where rather than a likely loss.\n";
         }
         if id == SheetId::Peers {
             out += &format!("\nMultiples: first the last twelve months, then {}.\n", sheet.columns[8].rsplit(", ").next().unwrap_or_default());
@@ -352,6 +378,13 @@ fn deal(library: &Library, o: Opened, id: SheetId, others: &[&str], as_json: boo
         if titled {
             out += "\nIn tables, dollars are in millions.\n";
         }
+    }
+    if id == SheetId::Credit {
+        let rating = m.rating(m.model.find("InterestCoverage").map_or(f64::NAN, get));
+        out += &format!("\nRating implied by interest coverage: {}\n", rating.unwrap_or("n/a"));
+    }
+    if let Some(c) = &choices {
+        out += &depth::choices_text(c);
     }
     for w in failed.iter().chain(&m.warnings) {
         out += &format!("\nNote: {w}\n");

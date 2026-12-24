@@ -83,10 +83,10 @@ impl Book {
         let mut w = Work::new(c, s, &market);
         w.warn_about(c);
         w.history();
-        Book::finish(w, c, &[], &[], &[], &[], None)
+        Book::finish(w, c, &[], &[], &[], &[], None, None)
     }
 
-    fn finish(w: Work, c: &Company, forecast: &[String], peers: &[Party], buyout: &[String], merger: &[String], target: Option<&str>) -> Result<Book, ModelError> {
+    fn finish(w: Work, c: &Company, forecast: &[String], peers: &[Party], buyout: &[String], merger: &[String], credit: Option<&[String]>, target: Option<&str>) -> Result<Book, ModelError> {
         let s = w.s;
         let model = w.b.build().map_err(ModelError::Build)?;
         let actual: Vec<String> = s.annual().map(|c| s.column(c).label.clone()).collect();
@@ -98,12 +98,15 @@ impl Book {
             ticker: w.ticker.clone(),
             last_actual: actual.last().unwrap().clone(),
             sources: w.sources,
-            sheets: layout::sheets(&model, &actual, &interim, forecast, &w.ticker, peers, buyout, merger, target),
+            sheets: layout::sheets(&model, &actual, &interim, forecast, &w.ticker, peers, buyout, merger, credit, target),
             warnings: w.warnings,
             model,
         })
     }
 }
+
+/// What the deal screens show: peers, buyout and merger years, credit years, the target.
+type Deals<'a> = (&'a [Party], &'a [String], &'a [String], Option<&'a [String]>, Option<&'a str>);
 
 pub struct CompanyModel {
     pub book: Book,
@@ -117,6 +120,8 @@ pub struct CompanyModel {
     pub(crate) volatility: (f64, f64),
     /// Unvested awards, and options with their average strike, where usable.
     pub(crate) awards: (Option<f64>, Option<(f64, f64)>),
+    /// Interest cover, rating and default spread, lowest first.
+    pub(crate) ratings: Vec<(f64, String, f64)>,
 }
 
 impl std::ops::Deref for CompanyModel {
@@ -133,45 +138,68 @@ impl CompanyModel {
         if let Some(why) = s.template.unsupported() {
             return Err(ModelError::Unsupported(why));
         }
-        debug_assert_eq!(s.template, Template::Industrial);
         let last = s.last_annual();
         if s.value(Line::Revenue, last).is_none_or(|v| v <= 0.into()) {
-            return Err(ModelError::NoRevenue);
+            // The same industry codes cover brokers, exchanges and fund managers.
+            return Err(if s.template == Template::Bank {
+                ModelError::Unsupported("It files under a bank or broker code but reports no net interest income, which the bank model starts from")
+            } else {
+                ModelError::NoRevenue
+            });
         }
         let mut w = Work::new(c, s, market);
         w.warn_about(c);
         w.history();
         w.carry_forward();
+        if s.template == Template::Bank {
+            return Self::bank(w, c, o);
+        }
         let capital = w.capital();
         let plan = w.forecast(o, &capital);
         let keys = w.valuation(&capital, &plan);
         w.comparables(&o.peers, &plan);
-        if let Some(q) = &market.quote
-            && let Some((low, high)) = q.value.range
-        {
-            for (key, label, x) in [("YearLow", "Lowest close of the past year", low), ("YearHigh", "Highest close of the past year", high)] {
-                let c = w.b.filed(Work::meta(key, None, label, Unit::PerShare, &format!("{}; adjusted for splits", dated(&q.source, q.as_of, q.stale))), x);
-                w.keep(c);
-            }
-        }
+        let credit = w.credit(&capital, &plan, c.sic);
+        w.year_range();
         let buyout = w.buyout(&capital, &plan);
         let merger = o.target.as_ref().map(|t| w.merger(t, &plan)).unwrap_or_default();
-        let volatility = w.volatility();
+        let volatility = w.risk(capital.price);
+        w.options(&capital, &plan.labels);
+        let seen = (&o.peers[..], &buyout[..], &merger[..], credit.as_deref(), o.target.as_ref().map(|t| t.ticker.as_str()));
+        Self::done(w, c, keys, plan.labels, volatility, seen)
+    }
+
+    fn bank(mut w: Work, c: &Company, o: &Options) -> Result<CompanyModel, ModelError> {
+        let capital = w.bank_capital();
+        let plan = w.bank_forecast(o);
+        let keys = w.bank_value(&capital, &plan);
+        w.year_range();
+        let volatility = w.risk(capital.market.price);
+        Self::done(w, c, keys, plan.labels, volatility, (&[], &[], &[], None, None))
+    }
+
+    fn done(w: Work, c: &Company, keys: Keys, labels: Vec<String>, volatility: (f64, f64), (peers, buyout, merger, credit, target): Deals) -> Result<CompanyModel, ModelError> {
+        let (s, market) = (w.s, w.market);
         let (unvested, options) = w.awards();
         let past = |c: Option<CellId>| Some(c.and_then(|c| w.number(c))?);
         let awards = (past(unvested), options.and_then(|(n, k)| past(Some(n)).zip(past(Some(k)))));
         let balance = (w.label(w.balance), s.column(w.balance).end);
         let price_date = w.price_date;
         Ok(CompanyModel {
-            book: Book::finish(w, c, &plan.labels, &o.peers, &buyout, &merger, o.target.as_ref().map(|t| t.ticker.as_str()))?,
+            book: Book::finish(w, c, &labels, peers, buyout, merger, credit, target)?,
             keys,
-            forecast_labels: plan.labels,
+            forecast_labels: labels,
             price_date,
             balance,
-            year_end: s.column(last).end,
+            year_end: s.column(s.last_annual()).end,
             volatility,
             awards,
+            ratings: market.spreads.as_ref().map_or(vec![], |t| t.value.rows.clone()),
         })
+    }
+
+    /// Whether this is a bank, valued by what its equity earns.
+    pub fn is_bank(&self) -> bool {
+        self.model.find("OpeningCommon").is_some()
     }
 
     /// Inputs still without a value that the valuation needs: figures no source gave.
@@ -237,7 +265,7 @@ impl<'a> Work<'a> {
                 "The latest figures are {age} days old ({latest}). The company may now report under another SEC number."
             ));
         }
-        if c.facts.tag("ProceedsFromCollectionOfFinanceReceivables").iter().any(|f| (latest - f.end).num_days() < 800) {
+        if self.s.template != Template::Bank && c.facts.tag("ProceedsFromCollectionOfFinanceReceivables").iter().any(|f| (latest - f.end).num_days() < 800) {
             self.warnings.push(
                 "It has a finance arm whose loans and debt are mixed with the industrial business. Treat its debt, coverage and equity value with care.".into(),
             );
@@ -258,6 +286,15 @@ impl<'a> Work<'a> {
         self.warnings.extend(self.market.problems.iter().cloned());
     }
 
+    fn year_range(&mut self) {
+        let Some(q) = &self.market.quote else { return };
+        let Some((low, high)) = q.value.range else { return };
+        for (key, label, x) in [("YearLow", "Lowest close of the past year", low), ("YearHigh", "Highest close of the past year", high)] {
+            let c = self.b.filed(Self::meta(key, None, label, Unit::PerShare, &format!("{}; adjusted for splits", dated(&q.source, q.as_of, q.stale))), x);
+            self.keep(c);
+        }
+    }
+
     /// Quarterly reports leave out lines that the annual report gives. Left out is not zero,
     /// so the valuation takes the annual figure for those, and says so.
     fn carry_forward(&mut self) {
@@ -269,7 +306,12 @@ impl<'a> Work<'a> {
         let (bs, year) = (self.label(self.balance), self.label(annual));
         let assets = self.past(TotalAssets, annual).unwrap_or(f64::INFINITY);
         let mut names = vec![];
-        for l in [Cash, ShortInvestments, LongInvestments, ShortDebt, LongDebt, FinanceLeases, TemporaryEquity, MinorityEquity] {
+        let lines: &[Line] = if self.s.template == Template::Bank {
+            &[Goodwill, Intangibles, Loans, Deposits, PreferredEquity, TemporaryEquity, MinorityEquity]
+        } else {
+            &[Cash, ShortInvestments, LongInvestments, ShortDebt, LongDebt, FinanceLeases, TemporaryEquity, MinorityEquity]
+        };
+        for &l in lines {
             let Some(old) = self.line(l, &year).filter(|_| self.line(l, &bs).is_none()) else { continue };
             let v = self.past(l, annual).unwrap_or(0.0);
             if v == 0.0 {
@@ -386,6 +428,10 @@ fn starting_balance(s: &Statements, warnings: &mut Vec<String>) -> Col {
         let v: Vec<f64> = lines.iter().filter_map(|&l| s.value(l, c)?.to_f64()).collect();
         (!v.is_empty()).then(|| v.iter().sum())
     };
+    if s.template == Template::Bank {
+        let whole = [Line::TotalAssets, Line::ParentEquity].iter().all(|&l| s.value(l, latest).is_some());
+        return if whole { latest } else { annual };
+    }
     let assets = total(&[Line::TotalAssets], annual).unwrap_or(f64::INFINITY);
     for (lines, name) in [
         (&[Line::Cash][..], "cash"),

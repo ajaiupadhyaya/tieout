@@ -4,8 +4,8 @@ use crate::build::{Cell, Kind, Loop, Step};
 use crate::expr::CellId;
 use crate::tape::Ins;
 
-const LOOP_LIMIT: usize = 400;
-const LOOP_TOLERANCE: f64 = 1e-14;
+pub(crate) const LOOP_LIMIT: usize = 400;
+pub(crate) const LOOP_TOLERANCE: f64 = 1e-14;
 
 /// The compiled, immutable model. Values live in [`State`], so many scenarios
 /// can share one model.

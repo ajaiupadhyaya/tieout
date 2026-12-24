@@ -19,7 +19,10 @@ impl Source for Fixtures {
             "ZZZ" => return Err(Failure::NeedsContact),
             _ => {}
         }
-        let c = common::company(query);
+        let c = match query {
+            "YOUNG" => common::company("KO").as_of("2011-06-30".parse().unwrap()),
+            _ => common::company(query),
+        };
         let s = Statements::from_company(&c, 10).unwrap();
         let subject = match CompanyModel::build(&c, &s, &common::market(93.59), &Options::default()) {
             Ok(m) => Subject::Valued(m),
@@ -218,12 +221,26 @@ fn asks_for_contact_before_a_ticker_lookup() {
 }
 
 #[test]
-fn bank_shows_filings_and_says_why_there_is_no_value() {
+fn a_bank_opens_on_its_own_value_and_offers_only_its_own_screens() {
     let mut r = Rig::new(140, 40, Some("JPM"));
     let s = r.screen();
+    assert_eq!(r.app.sheet(), SheetId::Value);
+    assert!(s.contains("Excess returns, forecast years") && !s.contains("Enterprise value"), "{s}");
+    assert!(!s.contains("Buyout") && !s.contains("Merger"), "{s}");
+    r.keys("6");
+    assert_eq!(r.app.sheet(), SheetId::Value);
+    let before = r.value();
+    r.app.select("CapitalShift");
+    r.key(KeyCode::Right);
+    assert!(r.value() != before);
+}
+
+#[test]
+fn a_trust_shows_filings_and_says_why_there_is_no_value() {
+    let mut r = Rig::new(140, 40, Some("O"));
+    let s = r.screen();
     assert_eq!(r.app.sheet(), SheetId::Filings);
-    assert!(s.contains("Total assets") && s.to_lowercase().contains("bank"), "{s}");
-    assert!(!s.contains("4 Value"), "{s}");
+    assert!(s.contains("Total assets") && !s.contains("4 Value"), "{s}");
 }
 
 #[test]
@@ -635,4 +652,150 @@ fn a_figure_missing_for_the_target_is_named_and_can_be_typed() {
     r.keys("e1000000000\n");
     assert!(r.app.figure("Accretion.FY27E").unwrap().is_finite(), "{}", r.screen());
     assert_eq!(r.app.figure("DealPremium"), Some(0.30));
+}
+
+/// No word may be cut off on the screens that go deeper, apart from the notes beside figures.
+#[test]
+fn the_deeper_screens_fit_both_windows() {
+    std::thread::scope(|s| {
+        for t in ["KO", "DAL", "JPM"] {
+            for (w, h) in [(100, 30), (140, 40), (240, 70)] {
+                s.spawn(move || {
+                    let mut r = Rig::new(w, h, Some(t));
+                    for key in ["9", "0", "O", "H"] {
+                        let s = r.keys(key).screen();
+                        let head = s.lines().take(9).collect::<Vec<_>>().join("\n");
+                        assert!(!head.contains('…'), "{t} {key} {w}×{h}\n{s}");
+                        assert!(s.lines().last().unwrap().contains("? help"), "{s}");
+                    }
+                });
+            }
+        }
+    });
+}
+
+#[test]
+fn credit_shows_a_rating_and_what_lenders_would_get_back() {
+    let mut r = Rig::new(140, 40, Some("KO"));
+    let s = r.keys("9").screen();
+    for want in ["rating implied by interest cover", "could carry", "Altman score", "would repay", "in a downturn"] {
+        assert!(s.contains(want), "no {want:?} in\n{s}");
+    }
+    // Every year of the table can be reached, though not all fit at once.
+    assert!(!s.contains("FY30E   FY"), "{s}");
+    r.app.select("StressEbitda.FY30E");
+    let s = r.screen();
+    assert!(s.lines().any(|l| l.contains("FY29E") && l.contains("FY30E") && l.contains('‹')), "{s}");
+}
+
+#[test]
+fn risk_follows_the_assumptions_and_repeats_itself() {
+    let mut r = Rig::new(140, 40, Some("KO"));
+    let first = r.keys("0").screen();
+    for want in ["median of 20,000 futures", "Worth more than today's", "worth less", "Growth, yearly spread", "What moves it"] {
+        assert!(first.to_lowercase().contains(&want.to_lowercase()), "no {want:?} in\n{first}");
+    }
+    assert!(r.app.select("RiskGrowth"));
+    let wider = r.key(KeyCode::Right).screen();
+    assert_ne!(first, wider);
+    assert_eq!(r.keys("u").screen().lines().take(30).collect::<Vec<_>>(), first.lines().take(30).collect::<Vec<_>>());
+}
+
+#[test]
+fn a_company_that_owes_less_than_it_is_worth_even_then_is_not_said_to_fail() {
+    let mut r = Rig::new(140, 40, Some("MSFT"));
+    let s = r.keys("9").screen();
+    assert!(s.contains("Recovery test does not apply") && !s.contains("A failure would repay"), "{s}");
+    let s = Rig::new(100, 30, Some("MSFT")).keys("9").screen();
+    assert!(!s.lines().take(9).any(|l| l.contains('…')), "{s}");
+}
+
+#[test]
+fn futures_worth_nothing_are_counted_but_do_not_flatten_the_chart() {
+    let mut r = Rig::new(140, 40, Some("DAL"));
+    let s = r.keys("0").screen();
+    assert!(s.contains("Worthless in") && s.contains("worth nothing are not drawn"), "{s}");
+    // More than a third of the chart's lines are filled past its first bar.
+    let tall = s.lines().skip(10).take(18).filter(|l| l.chars().skip(6).take(40).any(|c| c == '█')).count();
+    assert!(tall > 6, "{tall} lines\n{s}");
+}
+
+#[test]
+fn the_label_of_todays_price_never_runs_into_its_neighbours() {
+    for t in ["DAL", "KO", "NUE", "HD", "JPM", "WMT", "XOM"] {
+        for w in [100, 120, 140, 180] {
+            let mut r = Rig::new(w, 40, Some(t));
+            let s = r.keys("0").screen();
+            let line = s.lines().find(|l| l.contains("$93.59") && !l.contains("Worth more than") && !l.contains('%')).unwrap_or_else(|| panic!("{t} {w}\n{s}"));
+            let rest = line.replacen("today $93.59", "", 1).replacen("worth less ", "", 1).replacen("worth more", "", 1);
+            assert!(rest.trim().is_empty(), "{t} at {w}: {line}");
+        }
+    }
+}
+
+#[test]
+fn options_price_flexibility_and_say_what_is_missing() {
+    let mut r = Rig::new(140, 40, Some("KO"));
+    let s = r.keys("O").screen();
+    for want in ["a share for being able to expand or close", "Either of the two", "When to act", "On top of the plan's"] {
+        assert!(s.to_lowercase().contains(&want.to_lowercase()), "no {want:?} in\n{s}");
+    }
+    // A sale worth more than the business: closing it at once is best, and the screen says so.
+    for (key, share) in [("SellReceivables", "3000"), ("SellInventory", "3000"), ("SellFixed", "3000")] {
+        assert!(r.app.select(key));
+        r.keys("e").keys(share).key(KeyCode::Enter);
+    }
+    let s = r.screen();
+    assert!(s.contains("Closing today is worth more"), "{s}");
+}
+
+#[test]
+fn the_hindcast_compares_old_forecasts_with_what_happened() {
+    let mut r = Rig::new(140, 40, Some("KO"));
+    let s = r.keys("H").screen();
+    for want in ["typical miss on revenue, one year ahead", "guess of no change", "From the FY20 report", "as reported", "not a trading signal", "should hold 90%"] {
+        assert!(s.to_lowercase().contains(&want.to_lowercase()), "no {want:?} in\n{s}");
+    }
+    let s = r.key(KeyCode::Left).screen();
+    assert!(s.to_lowercase().contains("from the fy19 report"), "{s}");
+    let s = r.key(KeyCode::Down).key(KeyCode::End).screen();
+    assert!(s.contains("No later annual report"), "{s}");
+}
+
+#[test]
+fn a_company_too_young_for_a_hindcast_says_so() {
+    // Coca-Cola as of mid-2011, when two of its annual reports carried tagged figures.
+    let mut r = Rig::new(140, 40, Some("YOUNG"));
+    let s = r.keys("H").screen();
+    assert!(s.contains("say little") && !s.contains("typical miss"), "{s}");
+}
+
+#[test]
+fn brackets_step_through_every_screen_and_back() {
+    use tieout_models::SheetId::*;
+    let mut r = Rig::new(140, 40, Some("KO"));
+    let mut seen = vec![r.app.sheet()];
+    for _ in 0..12 {
+        r.keys("]");
+        seen.push(r.app.sheet());
+    }
+    assert_eq!(seen, [Value, Peers, Buyout, Merger, Range, Credit, Risk, Options, Hindcast, Filings, Forecast, Capital, Value]);
+    r.keys("[");
+    assert_eq!(r.app.sheet(), Capital);
+    let mut b = Rig::new(140, 40, Some("JPM"));
+    b.keys("9O5");
+    assert_eq!(b.app.sheet(), Value);
+    b.keys("]");
+    assert_eq!(b.app.sheet(), Risk);
+}
+
+#[test]
+fn a_banks_screens_speak_of_equity() {
+    let mut r = Rig::new(140, 40, Some("JPM"));
+    let s = r.keys("3").screen();
+    assert!(s.contains("cost of equity, the discount rate") && s.contains("for a beta of") && !s.contains("EBITDA"), "{s}");
+    let s = r.keys("4").screen();
+    assert!(s.contains("book value instead") && !s.contains("EBITDA"), "{s}");
+    let s = r.keys("v").screen();
+    assert!(s.contains("Return on common equity") && !s.contains("Operating margin"), "{s}");
 }

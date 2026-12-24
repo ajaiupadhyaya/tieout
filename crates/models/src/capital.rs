@@ -18,11 +18,23 @@ pub(crate) struct Capital {
     pub rough_wacc: f64,
 }
 
+pub(crate) struct Traded {
+    pub price: CellId,
+    pub risk_free: CellId,
+    pub premium: CellId,
+    pub regression: Option<CellId>,
+    pub shares: CellId,
+    /// Market value of the shares.
+    pub equity: CellId,
+}
+
+pub(crate) const GAP: &str = "no source available; type a value";
+
 impl Work<'_> {
-    pub fn capital(&mut self) -> Capital {
+    /// What the market says, and how many shares there are.
+    pub fn traded(&mut self) -> Traded {
         use Unit::*;
         let m = self.market;
-        const GAP: &str = "no source available; type a value";
         let price = self.observed(
             "Price", "Share price", PerShare, m.quote.as_ref().map(|q| q.value.price),
             m.quote.as_ref().map_or(GAP.into(), |q| dated(&q.source, q.as_of, q.stale)),
@@ -36,12 +48,6 @@ impl Work<'_> {
             "EquityPremium", "Equity risk premium", Percent, m.equity_premium.as_ref().map(|e| e.value),
             m.equity_premium.as_ref().map_or(GAP.into(), |e| dated(&e.source, e.as_of, e.stale)),
         );
-        let unlevered = self.observed(
-            "UnleveredBeta", "Industry beta, unlevered", Number, m.industry.as_ref().map(|i| i.value.unlevered_beta),
-            m.industry.as_ref().map_or(GAP.into(), |i| {
-                format!("{}, {} firms, {}", i.value.name, i.value.firms, dated(&i.source, i.as_of, i.stale))
-            }),
-        );
         let regression = m.beta.as_ref().map(|b| {
             let note = format!(
                 "{}; raw {:.2} ± {:.2}, moved one third of the way to 1",
@@ -49,17 +55,31 @@ impl Work<'_> {
             );
             self.observed("RegressionBeta", "Beta from share prices", Number, Some(b.value.adjusted), note)
         });
-        let marginal_tax = self.input("MarginalTax", None, "Marginal tax rate", Percent, "21% federal plus about 4% state", 0.25);
-
-        let latest = self.label(self.balance);
-        let year = self.label(self.s.last_annual());
-        let interest = self.line(Line::InterestExpense, "LTM").or_else(|| self.line(Line::InterestExpense, &year));
         let count = self.s.shares_outstanding();
         let shares = match &count {
             Some(x) => self.filed("BasicShares", None, "Shares outstanding", Shares, x),
             None => self.input("BasicShares", None, "Shares outstanding", Shares, GAP, f64::NAN),
         };
         let equity = self.formula("MarketCap", None, "Market value of equity", Money, "", price * shares);
+        Traded { price, risk_free, premium, regression, shares, equity }
+    }
+
+    pub fn capital(&mut self) -> Capital {
+        use Unit::*;
+        let m = self.market;
+        let Traded { price, risk_free, premium, regression, shares, equity } = self.traded();
+        let rf = m.curve.as_ref().map(|c| c.value.at(10.0));
+        let unlevered = self.observed(
+            "UnleveredBeta", "Industry beta, unlevered", Number, m.industry.as_ref().map(|i| i.value.unlevered_beta),
+            m.industry.as_ref().map_or(GAP.into(), |i| {
+                format!("{}, {} firms, {}", i.value.name, i.value.firms, dated(&i.source, i.as_of, i.stale))
+            }),
+        );
+        let marginal_tax = self.input("MarginalTax", None, "Marginal tax rate", Percent, "21% federal plus about 4% state", 0.25);
+
+        let latest = self.label(self.balance);
+        let year = self.label(self.s.last_annual());
+        let interest = self.line(Line::InterestExpense, "LTM").or_else(|| self.line(Line::InterestExpense, &year));
         // Some filers bundle finance leases into debt; count them once.
         let bundled = [Line::ShortDebt, Line::LongDebt]
             .iter()
@@ -97,15 +117,7 @@ impl Work<'_> {
             None => self.formula("Beta", None, "Beta", Number, "industry only; no price history for a regression", relevered),
         };
         let cost_of_equity = self.formula("CostOfEquity", None, "Cost of equity", Percent, "capital asset pricing model", risk_free + beta * premium);
-        if let Some(f) = &m.factors {
-            let [mk, size, value, profit, invest] = f.value.regression.slopes[..] else { unreachable!() };
-            let note = format!(
-                "cross-check only; {}: market {mk:.2}, size {size:.2}, value {value:.2}, profitability {profit:.2}, investment {invest:.2}, each priced at its average since 1963; {} days",
-                dated(&f.source, f.as_of, f.stale), f.value.days
-            );
-            let p = self.observed("FactorPremium", "Five-factor premium", Percent, Some(f.value.premium), note);
-            self.formula("FactorCostOfEquity", None, "Cost of equity, five factors", Percent, "cross-check only; not used in the valuation", risk_free + p);
-        }
+        self.five_factors(risk_free);
 
         // Rating from interest coverage.
         let ebit = self.line(Line::OperatingIncome, "LTM");
@@ -115,18 +127,24 @@ impl Work<'_> {
             None => "interest is not reported, so it is estimated as debt × the risk-free rate",
         };
         let interest = interest.map_or(debt * risk_free, Expr::from);
+        let mut known = None;
         let coverage = match ebit {
             Some(e) => {
                 let i = self.formula("CoverageInterest", None, "Interest for coverage", Money, note, interest);
-                // A company without interest to pay has the best rating, not an error.
-                self.formula("InterestCoverage", None, "Interest coverage", Multiple, "operating income over interest, last twelve months; capped at 100", if_gt(i, 0.0, tieout_engine::min(e / i, 100.0), 100.0))
+                known = Some((i, e));
+                self.formula("InterestCoverage", None, "Interest coverage", Multiple, "operating income over interest, last twelve months; capped at 100, and n/a on a loss with no interest to pay", crate::credit::cover(e, i))
             }
             None => self.input("InterestCoverage", None, "Interest coverage", Multiple, GAP, f64::NAN),
         };
         let spread = match &m.spreads {
             Some(t) => {
                 let rows = &t.value.rows;
-                let e = rows[1..].iter().fold(Expr::Num(rows[0].2), |below, r| if_gt(coverage, r.0 - 1e-9, r.2, below));
+                // Without a ratio, which means a loss and no debt, the lowest rating. It weighs nothing then.
+                let known = match known {
+                    Some((i, e)) => if_gt(i, 0.0, coverage, if_gt(e, 0.0, coverage, rows[0].0)),
+                    None => coverage.into(),
+                };
+                let e = rows[1..].iter().fold(Expr::Num(rows[0].2), |below, r| if_gt(known.clone(), r.0 - 1e-9, r.2, below));
                 let note = format!("rating implied by coverage, {}", dated(&t.source, t.as_of, t.stale));
                 self.formula("DebtSpread", None, "Default spread", Percent, &note, e)
             }
@@ -152,6 +170,21 @@ impl Work<'_> {
             debt,
             debt_rate_guess: base + 0.01,
             rough_wacc: base + m.equity_premium.as_ref().map_or(0.045, |e| e.value) * m.industry.as_ref().map_or(1.0, |i| i.value.unlevered_beta),
+        }
+    }
+
+    /// Another estimate of the cost of equity, for comparison.
+    pub fn five_factors(&mut self, risk_free: CellId) {
+        use Unit::Percent;
+        let m = self.market;
+        if let Some(f) = &m.factors {
+            let [mk, size, value, profit, invest] = f.value.regression.slopes[..] else { unreachable!() };
+            let note = format!(
+                "cross-check only; {}: market {mk:.2}, size {size:.2}, value {value:.2}, profitability {profit:.2}, investment {invest:.2}, each priced at its average since 1963; {} days",
+                dated(&f.source, f.as_of, f.stale), f.value.days
+            );
+            let p = self.observed("FactorPremium", "Five-factor premium", Percent, Some(f.value.premium), note);
+            self.formula("FactorCostOfEquity", None, "Cost of equity, five factors", Percent, "cross-check only; not used in the valuation", risk_free + p);
         }
     }
 }

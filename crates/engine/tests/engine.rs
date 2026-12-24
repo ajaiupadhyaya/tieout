@@ -226,3 +226,70 @@ fn quantiles_skip_errors_and_match_the_spreadsheet_definition() {
     m.set(&mut s, &xs.iter().map(|&c| (c, f64::NAN)).collect::<Vec<_>>());
     assert!(get(&s).iter().all(|x| x.is_nan()));
 }
+
+/// Loops, conditions, statistics and errors, with a tail that nothing swept reaches.
+fn swept_model() -> (Model, [CellId; 3], Vec<CellId>) {
+    let mut b = Builder::new();
+    let rate = input(&mut b, "rate", 0.05);
+    let sales = input(&mut b, "sales", 100.0);
+    let floor = input(&mut b, "floor", 10.0);
+    let fixed = input(&mut b, "fixed", 3.0);
+    let still = formula(&mut b, "still", fixed * 2.0);
+    let interest = b.tear(Meta::new("interest", "interest", Unit::Number), 0.0);
+    let cash = formula(&mut b, "cash", sales * 0.2 - interest);
+    let debt = formula(&mut b, "debt", 80.0 - Expr::from(cash));
+    b.define(interest, debt * rate);
+    let held = formula(&mut b, "held", if_gt(cash, floor, cash, floor));
+    let share = formula(&mut b, "share", Expr::from(cash) / (Expr::from(sales) - 50.0));
+    let middle = formula(&mut b, "middle", quantile(0.3, [held, share, debt, still]));
+    let safe = formula(&mut b, "safe", if_err(share, -1.0));
+    let power = formula(&mut b, "power", pow(Expr::from(rate) + 1.0, 3.0) * exp(-Expr::from(rate)) + still);
+    let unread = formula(&mut b, "unread", max(min(power, middle), safe));
+    let m = b.build().unwrap();
+    (m, [rate, sales, floor], vec![interest, held, share, middle, safe, power, still, unread])
+}
+
+#[test]
+fn a_sweep_gives_every_trial_what_an_edit_gives() {
+    let (m, inputs, outputs) = swept_model();
+    let sweep = m.sweep(&inputs, &outputs);
+    let draw = |trial: usize, x: &mut [f64]| {
+        let mut r = Rng(trial as u64 * 7919 + 1);
+        r.next();
+        // Rates beyond one never settle, and sales of 50 divide by zero.
+        x[0] = r.next() * 1.6 - 0.2;
+        x[1] = if trial % 11 == 3 { 50.0 } else { r.next() * 200.0 };
+        x[2] = r.next() * 30.0;
+    };
+    for trials in [1, 7, 8, 9, 1000] {
+        let found = sweep.run(&m.state(), trials, draw);
+        assert_eq!(found.len(), trials * outputs.len());
+        let mut failed = 0;
+        for (t, row) in found.chunks(outputs.len()).enumerate() {
+            let mut x = [0.0; 3];
+            draw(t, &mut x);
+            let mut s = m.state();
+            m.set(&mut s, &[(inputs[0], x[0]), (inputs[1], x[1]), (inputs[2], x[2])]);
+            failed += usize::from(m.get(&s, outputs[0]).is_nan());
+            for (&o, v) in outputs.iter().zip(row) {
+                let want = m.get(&s, o);
+                assert!(v.to_bits() == want.to_bits() || (v.is_nan() && want.is_nan()), "trial {t} of {trials}, {}: {v} against {want}", m.cell(o).key);
+            }
+        }
+        assert!(trials < 1000 || (failed > 50 && failed < 500), "{failed} loops failed");
+    }
+    assert_eq!(sweep.run_on(1, &m.state(), 500, draw).iter().map(|v| v.to_bits()).collect::<Vec<_>>(), sweep.run_on(5, &m.state(), 500, draw).iter().map(|v| v.to_bits()).collect::<Vec<_>>());
+}
+
+#[test]
+fn a_sweep_starts_from_the_state_it_is_given() {
+    let (m, inputs, outputs) = swept_model();
+    let mut s = m.state();
+    m.set(&mut s, &[(m.find("fixed").unwrap(), 9.0)]);
+    let found = m.sweep(&inputs[..1], &outputs).run(&s, 3, |_, x| x[0] = 0.05);
+    for row in found.chunks(outputs.len()) {
+        for (&o, v) in outputs.iter().zip(row) {
+            assert_eq!(m.get(&s, o), *v, "{}", m.cell(o).key);
+        }
+    }
+}
