@@ -2,8 +2,9 @@ use tieout_data::Line;
 use tieout_engine::{CellId, Expr, Unit, max, mean, min, sum};
 
 use crate::capital::Capital;
-use crate::company::{Options, Work};
+use crate::company::{Defaults, Options, Work};
 use crate::history::{OPERATING_ASSETS, OPERATING_LIABILITIES};
+use crate::learned::{self, Report};
 use crate::rest::Rest;
 use crate::timing::over_the_year;
 
@@ -20,6 +21,8 @@ pub(crate) struct Plan {
     pub rest: Option<Rest>,
 }
 
+const LEARNED_GROWTH: &str = "default: how sales grew after reports like the latest one, learned from about 1,500 companies";
+const LEARNED_COST: &str = "default: average of the last three years, scaled with the other costs to the margin that followed reports like the latest one";
 const AVERAGE: &str = "default: average of the last three years";
 
 impl Work<'_> {
@@ -50,6 +53,17 @@ impl Work<'_> {
         let n = o.years.unwrap_or(if average > 0.10 { 10 } else { 5 }).clamp(3, 15);
         let label = |i: i32| format!("FY{:02}E", (first_year + i).rem_euclid(100));
         let labels: Vec<String> = (0..n as i32).map(label).collect();
+
+        // What was learned by the day the latest annual report was filed, and nothing later.
+        let filed_on = self.s.get(Line::Revenue, last_col).and_then(|x| x.facts.iter().map(|f| f.filed).max());
+        let learned = match o.defaults {
+            Defaults::Averages => vec![],
+            Defaults::Learned => filed_on.and_then(learned::known).zip(Report::read(self.s)).and_then(|(l, r)| l.forecast(&r)).unwrap_or_default(),
+        };
+
+        if o.defaults == Defaults::Learned && learned.is_empty() {
+            self.warnings.push("The learned forecast needs three years of sales and operating profit, so growth and margins are at the usual defaults".into());
+        }
 
         let rest = self.rest_of(&labels[0]);
         if let Some(r) = &rest {
@@ -104,9 +118,15 @@ impl Work<'_> {
             Some(so_far.map_or(average, |x| x * known + average * (1.0 - known)))
         };
         let split_so_far = ytd.and_then(|c| split(self, c));
+        // A learned margin moves every cost by the same share. Months left of a part-reported year keep the
+        // average: the learning was tested on whole years only.
+        let part_reported = self.s.year_to_date().is_some();
+        let usual_costs: f64 = (0..=named.len()).map(mean_split).sum();
+        let learned_margin = |i: usize| learned.get(i).or(learned.last()).filter(|_| i > 0 || !part_reported).map(|a| a.margin);
+        let to_learned = |i: usize| learned_margin(i).filter(|_| usual_costs > 0.0).map_or(1.0, |m| (1.0 - m) / usual_costs);
         let cost_rate = |n: usize, i: usize| match &split_so_far {
             Some(s) if i == 0 => s[n] * known + mean_split(n) * (1.0 - known),
-            _ => mean_split(n),
+            _ => mean_split(n) * to_learned(i),
         };
         let rate_for = |w: &Self, l: Line, i: usize| if i == 0 { first_share(w, l) } else { share(w, l) }.unwrap_or(0.0);
         let rate_note = |i: usize| if i == 0 && ytd.is_some() { "default: the months already reported as they are, and the three-year average for the rest" } else { AVERAGE };
@@ -196,6 +216,7 @@ impl Work<'_> {
             }
         }
 
+        let last_learned = learned.last().map_or(0.0, |a| (a.growth - learned.len().checked_sub(2).map_or(0.0, |j| learned[j].growth)).exp_m1());
         let mut open = last.clone();
         for (i, p) in labels.iter().enumerate() {
             let here = Some(p.as_str());
@@ -214,6 +235,11 @@ impl Work<'_> {
             // Income.
             let (g, note) = match pace {
                 Some(x) if i == 0 => (x.clamp(-0.5, 1.0), if part.is_some() { "default: this year's growth so far, for the months left" } else { "default: this year's growth so far" }),
+                _ if i < learned.len() => {
+                    let before = i.checked_sub(1).map_or(0.0, |j| learned[j].growth);
+                    ((learned[i].growth - before).exp_m1().clamp(-0.5, 1.0), LEARNED_GROWTH)
+                }
+                _ if !learned.is_empty() => (last_learned + (long_run - last_learned) * (i + 1 - learned.len()) as f64 / (n - learned.len()) as f64, "default: the last year learned, fading in a straight line to terminal growth"),
                 _ => (average + (long_run - average) * i_f / (n - 1) as f64, "default: the three-year average, fading in a straight line to terminal growth"),
             };
             let g = self.input("GrowthRate", here, "Revenue growth", Percent, note, g);
@@ -240,7 +266,7 @@ impl Work<'_> {
             let mut named_so_far = vec![];
             for &(n, l) in &costs {
                 let key = format!("{}Rate", l.key());
-                let r = self.input(&key, here, &format!("{} ÷ revenue", l.label()), Percent, if i == 0 && split_so_far.is_some() && !splits.is_empty() { rate_note(0) } else { &cost_note }, cost_rate(n, i));
+                let r = self.input(&key, here, &format!("{} ÷ revenue", l.label()), Percent, if i == 0 && split_so_far.is_some() && !splits.is_empty() { rate_note(0) } else if learned_margin(i).is_some() { LEARNED_COST } else { &cost_note }, cost_rate(n, i));
                 let e = if l == Line::OtherOperating { rev * (r - squeeze.clone()) } else { rev * r };
                 let c = self.formula(l.key(), ahead, l.label(), Money, "", e);
                 spent.push(c);

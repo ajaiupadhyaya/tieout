@@ -12,7 +12,7 @@ everything follows at once. Press Enter on any figure to see its formula, then i
   source, and says which. Every assumption says how its default was set.
 - **One linked model.** Forecast, valuation, peers, buyout, merger, credit and simulation run on one set of cells: 2,348
   for Coca-Cola, 3,020 with six peers and a company to buy.
-- **Checked twice.** Separate Python code recalculates 72 exported workbooks and agrees to one part in a billion.
+- **Checked twice.** Separate Python code recalculates 74 exported workbooks and agrees to one part in a billion.
 - **Fast.** A new value 32 µs after an edit; 100,000 futures of the forecast and its value in 13 ms. [How that was measured](docs/benchmarks.md).
 - **Honest about its forecasts.** The app replays them against what happened, and shows how far off they were.
 
@@ -49,8 +49,9 @@ you can read and are sent only to sec.gov. `tieout contact --forget` deletes the
 
 The same models without the app: `tieout statements KO`, `tieout dcf KO --json`, `tieout comps KO PEP KDP`,
 `tieout lbo DAL`, `tieout merger DAL UAL`, `tieout range KO`, `tieout credit DAL`, `tieout simulate KO 1000000`,
-`tieout options KO`, `tieout hindcast KO` and `tieout export KO`. For a workbook that came back: `tieout check FILE.xlsx`,
-`tieout refresh FILE.xlsx` and `tieout FILE.xlsx`. [What they do](#edits-that-come-back).
+`tieout options KO`, `tieout hindcast KO` and `tieout export KO`. Add `--learned` to any of them, or to the app, for growth and margins
+learned from other companies. For a workbook that came back: `tieout check FILE.xlsx`, `tieout refresh FILE.xlsx` and `tieout FILE.xlsx`.
+[What they do](#edits-that-come-back).
 
 ## What is modelled
 
@@ -87,6 +88,9 @@ The same models without the app: `tieout statements KO`, `tieout dcf KO --json`,
   did, through the linked forecast and its valuation, not the peers or deals. The discount rate and long-run growth are
   drawn separately: the first from how far estimates of beta disagree, the second from a judgement. Months already filed
   are not drawn. The screen shows 20,000 futures and what drives their spread.
+- **Learned growth and margins**, with `--learned`. Straight lines fitted to 13,458 annual reports of 1,496 companies, each as filed at the time.
+  On reports filed after 2018 it came closer than the usual defaults, by 3.1% on sales and 1.1 points on margin, and closer than a guess of no
+  change. On the companies in the test data it did worse than the defaults, so it is a switch and not the default. [What was tried and what it showed](docs/forecaster.md).
 - **Real options.** What it is worth to be able to expand, close or delay, on a 500-step lattice fed by the model's own
   value, cash flow and assets.
 - **Checks in three groups.** Does the model add up, what do the filings prove, and could it happen: negative sales, margins no year has shown,
@@ -154,8 +158,8 @@ Change the workbook in Excel, save it, and Tieout reads it back. It never writes
 
 ## How it is checked
 
-- `checks/verify.py` recalculates every formula, sensitivity table and comparison in 72 exported workbooks (16 companies and 7 banks,
-  base and stressed, four with interest on opening balances, 16 with other cases on show, changed by hand or added, five with every new deal term in use, and Ford without its debt figure) with separate Python code, and rebuilds each forecast, valuation, peer comparison, buyout, merger, credit view and bank by
+- `checks/verify.py` recalculates every formula, sensitivity table and comparison in 74 exported workbooks (16 companies and 7 banks,
+  base and stressed, four with interest on opening balances, 16 with other cases on show, changed by hand or added, two with learned growth and margins, five with every new deal term in use, and Ford without its debt figure) with separate Python code, and rebuilds each forecast, valuation, peer comparison, buyout, merger, credit view and bank by
   hand. It prices the options on its own lattice and repeats single trials of the simulation. All agree to one part in a
   billion. A second simulation, drawn with Python's own random numbers, has to agree within sampling error on the mean value
   and on the spread and correlation of what is drawn.
@@ -165,7 +169,7 @@ Change the workbook in Excel, save it, and Tieout reads it back. It never writes
 - `checks/structure.py` audits how each workbook is built: circular references, rows that stop copying across without a mark, missing `$`,
   numbers buried in formulas, long formulas, nested `IF`s, hidden rows and tabs, and years out of line. `checks/plant.py` then
   plants 57 faults, one at a time, to prove that the checkers catch each, and tries an untouched copy to prove that they pass it.
-- Each of the 72 workbooks is also read back as it is written, and has to give the same cases with nothing to report. Tests change copies and expect every change
+- Each of the 74 workbooks is also read back as it is written, and has to give the same cases with nothing to report. Tests change copies and expect every change
   back, every refusal with its reason, and every planted fault at the cell where it starts.
 - Excel itself agrees. Coca-Cola, Delta and JPMorgan were opened in Excel for Mac, changed there and saved: Coca-Cola on Stress
   with a higher discount rate and a larger loan; Delta on Downside with slower terminal growth, a lower buyout premium and more stock in the

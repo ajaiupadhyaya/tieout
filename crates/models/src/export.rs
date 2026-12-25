@@ -20,7 +20,7 @@ use tieout_engine::{CellId, Expr, Kind, State, Unit};
 
 use crate::cases::Case;
 use crate::checks::{Area, Check, LIMITS, Outcome, Test};
-use crate::company::CompanyModel;
+use crate::company::{CompanyModel, Defaults};
 use crate::grids::Down;
 use crate::layout::{SheetId, Style};
 use crate::limits::limits;
@@ -169,6 +169,9 @@ pub(crate) const NUMBER: &str = "SEC number";
 pub(crate) const PEERS: &str = "Peers";
 pub(crate) const BUYS: &str = "Buys";
 pub(crate) const ON_SHOW: &str = "Case in use";
+/// Where default growth and margins come from, said only where they are the learned ones.
+pub(crate) const DEFAULTS: &str = "Growth, margins";
+pub(crate) const LEARNED: &str = "learned";
 /// In place of a figure that no source gave.
 pub(crate) const NONE: &str = "none";
 
@@ -1353,6 +1356,10 @@ impl Export<'_> {
         for (row, col, label, text) in [(0, ABOUT, COMPANY, m.ticker.clone()), (0, ABOUT + 2, NUMBER, m.cik.to_string()), (1, ABOUT, PEERS, m.peers.join(" ")), (2, ABOUT, BUYS, m.bought.clone().unwrap_or_default())] {
             w.write_with_format(row, col, label, &name)?;
             w.write_with_format(row, col + 1, if text.is_empty() { NONE } else { &text }, &words)?;
+        }
+        if m.defaults == Defaults::Learned {
+            w.write_with_format(HEAD - 1, ABOUT, DEFAULTS, &name)?;
+            w.write_with_format(HEAD - 1, ABOUT + 1, LEARNED, &words)?;
         }
         w.write_with_format(2, ABOUT + 2, ON_SHOW, &name)?;
         let green = plain().set_font_color(color(GREEN));

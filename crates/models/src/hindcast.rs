@@ -7,7 +7,7 @@ use chrono::NaiveDate;
 use tieout_data::market::{Curve, MarketInputs, Observed};
 use tieout_data::{Company, Line, Statements, Template, yields};
 
-use crate::company::{CompanyModel, Options};
+use crate::company::{CompanyModel, Defaults, Options};
 
 /// A forecast, a guess of no change, and what was first reported.
 #[derive(Clone, Copy, Debug)]
@@ -112,7 +112,7 @@ pub fn fiscal_year(known: i32, its_end: NaiveDate, end: NaiveDate) -> i32 {
     known - ((its_end - end).num_days() as f64 / 365.25).round() as i32
 }
 
-fn look_back(c: &Company, filed: NaiveDate) -> Option<Old> {
+fn look_back(c: &Company, filed: NaiveDate, defaults: Defaults) -> Option<Old> {
     let then = c.as_of(filed);
     let s = Statements::from_company(&then, 10).ok()?;
     let profit = profit_line(&s);
@@ -122,7 +122,7 @@ fn look_back(c: &Company, filed: NaiveDate) -> Option<Old> {
     let (date, y) = yields::ten_year(filed)?;
     let curve = Curve { date, points: vec![(10.0, y)] };
     let market = MarketInputs { curve: Some(Observed { value: curve, source: "US Treasury daily par yields".into(), as_of: Some(date), stale: false }), ..Default::default() };
-    let m = CompanyModel::build(&then, &s, &market, &Options::default()).ok()?;
+    let m = CompanyModel::build(&then, &s, &market, &Options { defaults, ..Default::default() }).ok()?;
     let cells: Vec<_> = m.forecast_labels.iter().take(FURTHEST).flat_map(|p| [Line::Revenue, profit].map(|l| m.model.find(&format!("{}.{p}", l.key())))).collect::<Option<_>>()?;
     let drawn = m.simulate_cells(&m.start, &cells, TRIALS, 1);
     let band = |f: &dyn Fn(&[f64]) -> f64| {
@@ -146,6 +146,11 @@ fn profit_line(s: &Statements) -> Line {
 impl Hindcast {
     /// Needs at least three forecasts that can be checked.
     pub fn new(c: &Company) -> Result<Hindcast, String> {
+        Self::with(c, Defaults::default())
+    }
+
+    /// The same for forecasts whose growth and margins are set in a given way.
+    pub fn with(c: &Company, defaults: Defaults) -> Result<Hindcast, String> {
         let s = Statements::from_company(c, 10).map_err(|e| e.to_string())?;
         if let Some(why) = s.template.unsupported() {
             return Err(why.to_string());
@@ -161,7 +166,7 @@ impl Hindcast {
                     scope.spawn(|| {
                         let mut mine = vec![];
                         while let Some(&d) = dates.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
-                            mine.push((dates.iter().position(|x| *x == d).unwrap(), look_back(c, d)));
+                            mine.push((dates.iter().position(|x| *x == d).unwrap(), look_back(c, d, defaults)));
                         }
                         mine
                     })
