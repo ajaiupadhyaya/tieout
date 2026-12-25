@@ -162,7 +162,7 @@ uv run --no-project --with openpyxl python checks/structure.py books
 uv run --no-project --with openpyxl python checks/plant.py books
 ```
 
-All five also run on every pull request, on the saved filings and with the network off.
+All five also run on every pull request. The tests and the export run there with the network off, on the saved filings.
 
 ## Speed
 

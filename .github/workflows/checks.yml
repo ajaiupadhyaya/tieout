@@ -1,5 +1,5 @@
 # The checks the README lists, on every pull request. All of it runs on saved filings and prices:
-# no secrets, no contact details for the SEC, and the network is off while the project's own code runs.
+# no secrets, no contact details for the SEC, and the network is off for the tests and the export.
 name: checks
 
 on:
