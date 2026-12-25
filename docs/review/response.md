@@ -64,7 +64,6 @@ fell short of its first nine months in 13 of 14 years. The default stays. [Every
 - A date for each saved market figure, sources for the steps behind peers' figures, and a mode that ignores the user's cache.
 - Edits kept across a refresh. The Excel plan's fifth stage reads them back from a workbook.
 - A fuller Summary, with the case selector on it. This is the fourth stage.
-- Tests on every pull request.
 
 ## In Excel
 
