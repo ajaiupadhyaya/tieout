@@ -1976,6 +1976,7 @@ dependencies = [
  "tieout-engine",
  "tieout-models",
  "tieout-tui",
+ "zip",
 ]
 
 [[package]]

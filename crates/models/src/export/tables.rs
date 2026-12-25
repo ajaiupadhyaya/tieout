@@ -9,7 +9,7 @@ use tieout_engine::{CellId, Unit};
 
 use super::formula::{Spot, letters};
 use super::place::FIRST;
-use super::{AMBER, BAND, BLUE, DataTable, Export, ExportError, color, held, live, plain, quiet, strong};
+use super::{AMBER, BAND, BLUE, DataTable, Export, ExportError, Setting, color, held, live, plain, quiet, strong};
 use crate::grids::{Axis, Down, Grid};
 
 /// Rows a table takes up, with its headings and a gap.
@@ -80,20 +80,22 @@ impl Export<'_> {
         let mut steps: Vec<(Spot, CellId)> = self.steps.iter().flat_map(|(&c, v)| v.iter().map(move |&s| (s, c))).filter(|x| x.0.sheet == sheet).collect();
         steps.sort_by_key(|x| x.0.row); // the same model gives the same file
         for (spot, lever) in steps {
-            self.zero(w, spot, &self.m.model.cell(lever).label)?;
+            let label = self.m.model.cell(lever).label.clone();
+            self.zero(w, spot, &label)?;
         }
         self.grids = all;
         Ok(())
     }
 
     /// A cell for Excel alone.
-    pub(super) fn zero(&self, w: &mut Worksheet, at: Spot, label: &str) -> Result<(), ExportError> {
+    pub(super) fn zero(&mut self, w: &mut Worksheet, at: Spot, label: &str) -> Result<(), ExportError> {
         let rule = DataValidation::new()
             .allow_decimal_number(DataValidationRule::EqualTo(0.0))
             .set_error_title("Leave this at zero")?
             .set_error_message("The tables on this tab use this cell. To change the assumption, change it where it is marked in yellow.")?;
         w.write_with_format(at.row, 0, label, &quiet().set_indent(1))?;
         w.write_with_format(at.row, at.col, 0.0, &quiet().set_num_format("0"))?;
+        self.settings.push(Setting { at, about: "a cell that only Excel uses, to fill its tables".into() });
         w.add_data_validation(at.row, at.col, at.row, at.col, &rule)?;
         Ok(())
     }
@@ -112,7 +114,9 @@ impl Export<'_> {
         let unit = m.model.cell(*lever).unit;
         w.write_with_format(top + 1, left, if left == 0 { m.model.cell(level).label.as_str() } else { "" }, &right(quiet()))?;
         let axis = |f: &str| right(strong().set_font_color(color(BLUE)).set_num_format(f));
+        let step = |row, col| Setting { at: Spot { sheet: here, row, col }, about: format!("a step of the table {}", g.title) };
         for (k, d) in (left + 1..).zip(steps) {
+            self.settings.push(step(top + 2, k));
             let home = self.places.home[&level];
             let tab = if home.sheet == here { String::new() } else { format!("{}!", self.names[home.sheet]) };
             let text = format!("{tab}{}+{}", home.fixed(), at(top + 2, k));
@@ -130,6 +134,7 @@ impl Export<'_> {
                 let unit = m.model.cell(a.lever).unit;
                 let f = axis(&change(unit, if left == 0 { noun } else { "" }));
                 for (row, d) in (first..).zip(a.steps) {
+                    self.settings.push(step(row, left));
                     w.write_with_format(row, left, held(unit, d), &f)?;
                 }
                 format!("dt2D=\"1\" dtr=\"1\" r1=\"{over}\" r2=\"{}\"", self.step(a.lever, here).cell())

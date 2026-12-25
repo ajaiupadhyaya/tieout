@@ -8,8 +8,8 @@ use std::time::Duration;
 use serde::Deserialize;
 use tieout_data::market::{Beta, Curve, IndustryBeta, MarketInputs, Observed, Quote, Split, SpreadTable};
 use tieout_data::{Company, Facts, Statements, Store, StoreError};
-use tieout_models::{Book, CompanyModel, ModelError, Options, Party};
-use tieout_tui::{Failure, Opened, Source, Subject};
+use tieout_models::{Book, CompanyModel, ModelError, Options, Party, Returned, Taken};
+use tieout_tui::{Failure, Opened, Plan, Source, Subject};
 
 use crate::index;
 
@@ -296,7 +296,7 @@ impl Library {
             let splits = company.tickers.first().and_then(|t| tieout_data::market::splits(&store, t).ok());
             let restated = statements.clone().restated(splits.as_ref().map_or(&[], |x| &x.value));
             let book = Book::filings(&company, &restated).map_err(refuse)?;
-            return Ok(Opened { subject: Subject::Filings(book, why.to_string()), company, statements, market: MarketInputs::default(), origin });
+            return Ok(Opened { subject: Subject::Filings(book, why.to_string()), company, statements, market: MarketInputs::default(), origin, plan: None });
         }
         let mut market = match company.tickers.first() {
             // Offline with nothing cached, the saved figures stand alone and need no list of failures.
@@ -314,13 +314,68 @@ impl Library {
             Ok(m) => Subject::Valued(m),
             Err(e) => Subject::Filings(Book::filings(&company, &statements.clone().restated(market.splits.as_ref().map_or(&[], |x| &x.value))).map_err(refuse)?, e.to_string()),
         };
-        Ok(Opened { subject, company, statements, market, origin })
+        Ok(Opened { subject, company, statements, market, origin, plan: None })
+    }
+}
+
+/// A workbook that was read back, and the model its changes were taken into.
+pub struct Reopened {
+    pub opened: Opened,
+    pub model: CompanyModel,
+    pub options: Options,
+    pub returned: Returned,
+    pub taken: Taken,
+    /// Companies it uses that could not be read.
+    pub failed: Vec<String>,
+}
+
+/// Whether what a person typed names a workbook and not a company.
+pub fn is_workbook(query: &str) -> bool {
+    Path::new(query).extension().is_some_and(|e| e.eq_ignore_ascii_case("xlsx"))
+}
+
+impl Library {
+    /// Reads a workbook back into a model of its company as it is now, with the same peers.
+    pub fn reopen(&self, path: &Path) -> Result<Reopened, Failure> {
+        let say = |e: String| Failure::Other(format!("{}: {e}", path.display()));
+        let bytes = std::fs::read(path).map_err(|e| say(e.to_string()))?;
+        let returned = Returned::read(&bytes).map_err(|e| say(e.to_string()))?;
+        let opened = match self.load(&returned.ticker) {
+            // The number is always enough to find it.
+            Err(Failure::NeedsContact) => self.load(&returned.cik.to_string()),
+            x => x,
+        }?;
+        if opened.company.cik != returned.cik {
+            return Err(say(format!("it is about another company than {}: SEC number {}, not {}", returned.ticker, returned.cik, opened.company.cik)));
+        }
+        if let Subject::Filings(_, why) = &opened.subject {
+            return Err(Failure::Other(format!("{}: {why}", opened.company.name)));
+        }
+        let mut names = returned.peers.clone();
+        names.extend(returned.buys.iter().filter(|t| !returned.peers.contains(t)).cloned());
+        let (found, failed) = self.parties(&names);
+        let target = returned.buys.as_ref().and_then(|t| found.iter().find(|p| p.ticker == *t)).cloned();
+        let peers = found.into_iter().filter(|p| returned.peers.contains(&p.ticker)).collect();
+        let options = Options { peers, target, ..Default::default() };
+        let model = CompanyModel::build(&opened.company, &opened.statements, &opened.market, &options).map_err(|e| Failure::Other(e.to_string()))?;
+        let taken = model.take(&returned);
+        Ok(Reopened { opened, model, options, returned, taken, failed })
     }
 }
 
 impl Source for Library {
     fn open(&self, query: &str) -> Result<Opened, Failure> {
-        self.load(query)
+        if !is_workbook(query) {
+            return self.load(query);
+        }
+        let r = self.reopen(Path::new(query))?;
+        let count = |n: usize, what: &str| if n == 1 { format!("1 {what}") } else { format!("{n} {what}s") };
+        let mut said = format!("{} read from {query}", count(r.taken.kept.len(), "change"));
+        if !r.taken.refused.is_empty() {
+            said += &format!("; {} not. To see why: tieout check {query}", r.taken.refused.len());
+        }
+        let plan = Plan { cases: r.taken.cases, live: r.taken.live, peers: r.options.peers, target: r.options.target, said };
+        Ok(Opened { subject: Subject::Valued(r.model), plan: Some(plan), ..r.opened })
     }
 
     fn suggest(&self, company: &Company, revenue: f64) -> Vec<String> {

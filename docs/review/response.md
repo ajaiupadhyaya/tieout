@@ -62,9 +62,12 @@ fell short of its first nine months in 13 of 14 years. The default stays. [Every
 
 - A bootstrapped curve for loan rates in place of par yields, and pivoted QR for the five-factor regression. The first is labelled an approximation.
 - A date for each saved market figure, sources for the steps behind peers' figures, and a mode that ignores the user's cache.
-- Edits kept across a refresh. The Excel plan's fifth stage reads them back from a workbook.
 - A fuller Summary, with the case selector on it. This is the fourth stage.
 - Tests on every pull request.
+
+## Closed since
+
+- Edits kept across a refresh. `tieout refresh FILE.xlsx` reads them back from a workbook and `tieout check FILE.xlsx` says what else was changed: the Excel plan's fifth stage.
 
 ## In Excel
 

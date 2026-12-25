@@ -8,8 +8,8 @@ use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use tieout_data::Statements;
-use tieout_models::{Book, CompanyModel, Options, Party, SheetId};
-use tieout_tui::{App, Failure, Opened, Settings, Source, Subject};
+use tieout_models::{Book, CompanyModel, Options, Party, Returned, SheetId};
+use tieout_tui::{App, Failure, Opened, Plan, Settings, Source, Subject};
 
 struct Fixtures;
 impl Source for Fixtures {
@@ -17,6 +17,7 @@ impl Source for Fixtures {
         match query {
             "NOPE" => return Err(Failure::Other("SEC has no company with that ticker".into())),
             "ZZZ" => return Err(Failure::NeedsContact),
+            "ko.xlsx" => return Ok(reopened()),
             _ => {}
         }
         let c = match query {
@@ -28,7 +29,7 @@ impl Source for Fixtures {
             Ok(m) => Subject::Valued(m),
             Err(e) => Subject::Filings(Book::filings(&c, &s).unwrap(), e.to_string()),
         };
-        Ok(Opened { subject, company: c, statements: s, market: common::market(93.59), origin: "test data".into() })
+        Ok(Opened { subject, company: c, statements: s, market: common::market(93.59), origin: "test data".into(), plan: None })
     }
     fn suggest(&self, c: &tieout_data::Company, revenue: f64) -> Vec<String> {
         assert!(revenue > 1e9);
@@ -48,6 +49,21 @@ impl Source for Fixtures {
     fn set_contact(&self, _: &str) -> Result<(), String> {
         Ok(())
     }
+}
+
+/// A workbook with one peer, a changed base and Upside on show.
+fn reopened() -> Opened {
+    let company = common::company("KO");
+    let statements = Statements::from_company(&company, 10).unwrap();
+    let peers = vec![Party::from_model(&common::build("NUE", 60.0))];
+    let m = CompanyModel::build(&company, &statements, &common::market(93.59), &Options { peers: peers.clone(), ..Default::default() }).unwrap();
+    let mut s = m.start.clone();
+    m.model.set(&mut s, &[(m.keys.terminal_growth, 0.031)]);
+    let bytes = m.workbook(&m.cases(&s), 1).unwrap();
+    let taken = m.take(&Returned::read(&bytes).unwrap());
+    assert!(taken.refused.is_empty());
+    let plan = Plan { cases: taken.cases, live: taken.live, peers, target: None, said: "1 change read from ko.xlsx".into() };
+    Opened { subject: Subject::Valued(m), company, statements, market: common::market(93.59), origin: "test data".into(), plan: Some(plan) }
 }
 
 struct Rig {
@@ -936,4 +952,23 @@ fn a_question_about_the_plan_is_asked_beside_its_value() {
     r.keys("e").keys("-60").key(KeyCode::Enter);
     let s = r.screen().to_lowercase();
     assert!(s.contains("worth a look") && s.contains("covenant"), "{s}");
+}
+
+#[test]
+fn a_workbook_opens_with_its_own_cases_and_peers() {
+    let mut r = Rig::new(140, 40, Some("ko.xlsx"));
+    let s = r.screen();
+    assert!(s.contains("1 change read from ko.xlsx") && s.contains("Upside"), "{s}");
+    assert_eq!(r.app.figure("TerminalGrowth"), Some(0.031));
+    // Its peers are not replaced by those the app would propose.
+    r.keys("5");
+    let s = r.screen();
+    assert!(s.contains("NUE") && !s.contains("UNP"), "{s}");
+    assert_eq!(r.app.figure("TerminalGrowth"), Some(0.031));
+    // Back to what Tieout would use, and undone.
+    assert!(r.app.select("TerminalGrowth"));
+    r.keys("r");
+    assert_ne!(r.app.figure("TerminalGrowth"), Some(0.031));
+    r.keys("u");
+    assert_eq!(r.app.figure("TerminalGrowth"), Some(0.031));
 }

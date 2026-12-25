@@ -57,6 +57,9 @@ fn mistakes_get_one_clear_line_and_a_failing_status() {
         (&["simulate", "KO", "many"], "number of trials"),
         (&["simulate", "KO", "5"], "number of trials"),
         (&["hindcast"], "Which company"),
+        (&["check"], "Which workbook"),
+        (&["check", "none.xlsx"], "none.xlsx"),
+        (&["refresh", "none.xlsx"], "none.xlsx"),
     ] {
         let o = run("mistakes", args);
         let e = text(&o.stderr);
@@ -147,4 +150,62 @@ fn an_exported_workbook_has_the_peers_the_app_would_propose() {
     assert!(names.iter().any(|n| n.contains("PEP")), "{names:?}");
     // A bank has none, and is written all the same.
     assert!(run("export-bank", &["export", "JPM"]).status.success());
+}
+
+/// The file with one cell of a tab changed to a number, as text in its XML.
+fn retyped(from: &std::path::Path, to: &std::path::Path, key: &str, x: f64) {
+    use calamine::Reader;
+    use std::io::{Read, Write};
+    let mut book: calamine::Xlsx<_> = calamine::open_workbook(from).unwrap();
+    let place = book.worksheet_range("Sources").unwrap().rows().find(|r| r[0].to_string() == key).unwrap()[4].to_string();
+    let (tab, cell) = place.split_once('!').unwrap();
+    let part = format!("xl/worksheets/sheet{}.xml", book.sheet_names().iter().position(|n| n == tab).unwrap() + 1);
+    let mut zip = zip::ZipArchive::new(std::fs::File::open(from).unwrap()).unwrap();
+    let mut out = zip::ZipWriter::new(std::fs::File::create_new(to).unwrap());
+    for i in 0..zip.len() {
+        let mut f = zip.by_index(i).unwrap();
+        let name = f.name().unwrap().into_owned();
+        let mut text = vec![];
+        f.read_to_end(&mut text).unwrap();
+        if name == part {
+            let mut xml = String::from_utf8(text).unwrap();
+            let start = xml.find(&format!("<c r=\"{cell}\"")).unwrap();
+            let (a, b) = (start + xml[start..].find("<v>").unwrap() + 3, start + xml[start..].find("</v>").unwrap());
+            xml.replace_range(a..b, &x.to_string());
+            text = xml.into_bytes();
+        }
+        out.start_file(name, zip::write::SimpleFileOptions::default()).unwrap();
+        out.write_all(&text).unwrap();
+    }
+    out.finish().unwrap();
+}
+
+#[test]
+fn a_workbook_is_checked_and_refreshed_without_being_touched() {
+    let d = dir("readback");
+    let go = |args: &[&str]| Command::new(env!("CARGO_BIN_EXE_tieout")).args(args).arg("--offline").current_dir(&d).env("TIEOUT_HOME", d.join("home")).output().unwrap();
+    assert!(go(&["export", "KO", "ko.xlsx"]).status.success());
+    let o = go(&["check", "ko.xlsx"]);
+    assert!(o.status.success() && !text(&o.stdout).contains("KEPT"), "{}{}", text(&o.stdout), text(&o.stderr));
+
+    retyped(&d.join("ko.xlsx"), &d.join("good.xlsx"), "TaxRate.FY28E", 0.25);
+    retyped(&d.join("ko.xlsx"), &d.join("bad.xlsx"), "TaxRate.FY28E", 1.25);
+    let before = std::fs::read(d.join("good.xlsx")).unwrap();
+    let o = go(&["refresh", "good.xlsx", "new.xlsx"]);
+    assert!(o.status.success() && text(&o.stdout).contains("Tax rate, FY28E: 25.0%"), "{}{}", text(&o.stdout), text(&o.stderr));
+    assert!(before == std::fs::read(d.join("good.xlsx")).unwrap(), "the file was changed");
+    let again = go(&["refresh", "good.xlsx", "good.xlsx"]);
+    assert!(!again.status.success() && text(&again.stderr).contains("already exists"));
+
+    // The new one is sound and still says what was changed.
+    let o = go(&["check", "new.xlsx", "--json"]);
+    assert!(o.status.success(), "{}{}", text(&o.stdout), text(&o.stderr));
+    let v: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert!(v["sound"] == true && v["kept"][0]["key"] == "TaxRate.FY28E" && v["kept"][0]["now"] == 0.25, "{v}");
+
+    let o = go(&["check", "bad.xlsx"]);
+    assert!(!o.status.success() && text(&o.stdout).contains("NOT KEPT") && text(&o.stdout).contains("from 0.0% to 100.0%"), "{}", text(&o.stdout));
+    // It is still refreshed, and says again what was left behind.
+    let o = go(&["refresh", "bad.xlsx", "new2.xlsx"]);
+    assert!(o.status.success() && text(&o.stdout).contains("NOT KEPT"));
 }
