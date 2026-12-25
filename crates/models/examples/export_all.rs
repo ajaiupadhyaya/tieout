@@ -10,7 +10,7 @@
 mod common;
 
 use tieout_engine::State;
-use tieout_models::{Case, Choice, CompanyModel, Options, Party, Returned, SheetId};
+use tieout_models::{Case, Choice, CompanyModel, Defaults, Options, Party, Returned, SheetId};
 
 /// The workbook, and beside it what the model works out outside its cells.
 fn save(dir: &std::path::Path, name: &str, m: &CompanyModel, s: &State) {
@@ -143,6 +143,10 @@ fn main() {
                     m.model.set(&mut base, &[(find("Debt"), 150e9)]);
                 }
                 save(dir, &format!("{t}.base"), &m, &base);
+                if matches!(t, "KO" | "MSFT") {
+                    let learned = common::build_with(t, 100.0, &Options { defaults: Defaults::Learned, ..o.clone() });
+                    save(dir, &format!("{t}.learned"), &learned, &learned.start);
+                }
                 if i % 3 == 0 || t == "KO" {
                     // What the tables vary differs by case as well.
                     let single = [("OfferPremium", 0.35), ("TermTurns", 0.6), ("StockShare", 0.8), ("DealPremium", 0.2), ("WaccShift", -0.01), ("Synergies", 5e8)];

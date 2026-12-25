@@ -19,6 +19,18 @@ pub struct Options {
     pub peers: Vec<Party>,
     /// A company to buy, for the merger model.
     pub target: Option<Party>,
+    /// Where default growth and margins come from.
+    pub defaults: Defaults,
+}
+
+/// How growth and margins are set until someone changes them.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Defaults {
+    /// The company's own last three years, with growth fading to the long-run rate.
+    #[default]
+    Averages,
+    /// What reports like its latest one were followed by, in [`crate::learned`].
+    Learned,
 }
 
 #[derive(Debug)]
@@ -124,6 +136,8 @@ type Deals<'a> = (&'a [Party], &'a [String], &'a [String], Option<&'a [String]>,
 
 pub struct CompanyModel {
     pub book: Book,
+    /// Where its default growth and margins come from.
+    pub defaults: Defaults,
     pub keys: Keys,
     pub forecast_labels: Vec<String>,
     pub price_date: NaiveDate,
@@ -176,6 +190,9 @@ impl CompanyModel {
         w.history();
         w.carry_forward();
         if s.template == Template::Bank {
+            if o.defaults == Defaults::Learned {
+                w.warnings.push("The learned forecast does not cover banks, so growth and margins are at the usual defaults".into());
+            }
             return Self::bank(w, c, o);
         }
         let capital = w.capital();
@@ -190,7 +207,7 @@ impl CompanyModel {
         w.earnings("NetIncome", &plan.labels);
         w.options(&capital, &plan.labels);
         let seen = (&o.peers[..], &buyout[..], &merger[..], credit.as_deref(), o.target.as_ref().map(|t| t.ticker.as_str()));
-        Self::done(w, c, keys, (plan.labels, plan.rest), varied, seen)
+        Self::done(w, c, o, keys, (plan.labels, plan.rest), varied, seen)
     }
 
     fn bank(mut w: Work, c: &Company, o: &Options) -> Result<CompanyModel, ModelError> {
@@ -200,10 +217,10 @@ impl CompanyModel {
         w.year_range();
         let varied = w.risk(capital.market.price);
         w.earnings("CommonIncome", &plan.labels);
-        Self::done(w, c, keys, (plan.labels, plan.rest), varied, (&[], &[], &[], None, None))
+        Self::done(w, c, o, keys, (plan.labels, plan.rest), varied, (&[], &[], &[], None, None))
     }
 
-    fn done(w: Work, c: &Company, keys: Keys, (labels, rest): (Vec<String>, Option<Rest>), (volatility, measured): ((f64, f64), String), deals: Deals) -> Result<CompanyModel, ModelError> {
+    fn done(w: Work, c: &Company, o: &Options, keys: Keys, (labels, rest): (Vec<String>, Option<Rest>), (volatility, measured): ((f64, f64), String), deals: Deals) -> Result<CompanyModel, ModelError> {
         let (s, market) = (w.s, w.market);
         let (unvested, options) = w.awards();
         let past = |c: Option<CellId>| Some(c.and_then(|c| w.number(c))?);
@@ -214,6 +231,7 @@ impl CompanyModel {
         let proofs = crate::checks::proofs(&w);
         Ok(CompanyModel {
             book: Book::finish(w, c, &labels, deals, rest)?,
+            defaults: o.defaults,
             keys,
             forecast_labels: labels,
             price_date,

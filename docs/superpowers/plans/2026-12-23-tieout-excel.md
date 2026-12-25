@@ -3,7 +3,7 @@
 **Goal.** Someone in investment banking or private equity opens the file, presses `F2` on any cell, changes a case, prints
 a page, and finds nothing they would have done differently.
 
-**Status.** Stages 1 to 3 are built, and after each one KO, DAL and JPM were opened, edited, saved and compared in Excel itself. Stage 5 is built, and tried in LibreOffice but not yet in Excel. Stage 4 is proposed. The table below describes the workbook before stage 1.
+**Status.** Stages 1 to 3 are built, and after each one KO, DAL and JPM were opened, edited, saved and compared in Excel itself. Stage 5 is built, and KO made the round trip through Excel for Mac. Stage 4 is proposed. The table below describes the workbook before stage 1.
 
 ## Where the workbook stands
 
@@ -168,7 +168,9 @@ What an ordinary template cannot do: the program reads a workbook back after som
 - It does not depend on stage 4. Nothing is found by its place on the *Summary*.
 - The new dependency is `calamine`, which the tests already used.
 - In LibreOffice: KO with rows inserted on four tabs, a tax rate, a loan and Upside's growth changed, recalculated and saved. All three came back and every figure agreed
-  with the engine. LibreOffice does not fill Excel's data tables, and the check said so. Excel itself has not been tried for this stage.
+  with the engine. LibreOffice does not fill Excel's data tables, and the check said so.
+- In Excel for Mac: Upside's growth and the term loan changed, a row inserted on LBO, and saved. Both changes came back, and every figure agreed with the engine, Excel's data
+  tables included. Then 100 was typed over the price per share on LBO: the check named that cell, its formula, and 103 figures that follow from it.
 
 ## The checker grows with it
 

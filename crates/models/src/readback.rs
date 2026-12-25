@@ -15,7 +15,7 @@ use calamine::{Data, DataType, Range, Reader, Xlsx};
 use tieout_engine::{CellId, Kind, State, Unit};
 
 use crate::cases::Case;
-use crate::company::CompanyModel;
+use crate::company::{CompanyModel, Defaults};
 use crate::export::formula::Spot;
 use crate::export::place::CASES;
 use crate::export::{self, taken};
@@ -267,6 +267,8 @@ pub struct Returned {
     /// The companies it was compared with, and the one it buys.
     pub peers: Vec<String>,
     pub buys: Option<String>,
+    /// Where its default growth and margins came from.
+    pub defaults: Defaults,
     /// The name of each case, and whether Tieout made it.
     cases: Vec<(Held, At, bool)>,
     in_use: Held,
@@ -412,6 +414,7 @@ impl Returned {
             cik,
             peers: answer(export::PEERS).map_or(vec![], |t| t.split_whitespace().map(String::from).collect()),
             buys: answer(export::BUYS),
+            defaults: if answer(export::DEFAULTS).is_some_and(|t| t == export::LEARNED) { Defaults::Learned } else { Defaults::Averages },
             cases: vec![],
             in_use: about(export::ON_SHOW).map_or(Held::Nothing, |at| sources.held(at)),
             figures: vec![],

@@ -398,8 +398,9 @@ impl App {
         }
         let (to, from) = mpsc::channel();
         let company = d.company.clone();
+        let defaults = d.subject.valued().map_or_else(Default::default, |m| m.defaults);
         std::thread::spawn(move || {
-            let h = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| Hindcast::new(&company)));
+            let h = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| Hindcast::with(&company, defaults)));
             let _ = to.send(h.unwrap_or_else(|_| Err("Its past reports have an unexpected form".into())));
         });
         self.checking = Some((round, from));

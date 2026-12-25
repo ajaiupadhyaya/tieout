@@ -169,7 +169,8 @@ impl Desk {
     /// Builds the model again with other companies in it. Every edit in every case stays,
     /// and so does the undo history, as long as the figure it is about still exists.
     pub fn rebuild(&mut self, peers: Vec<Party>, target: Option<Party>) -> Result<(), String> {
-        let options = Options { peers, target, ..Default::default() };
+        let defaults = self.subject.valued().map_or_else(Default::default, |m| m.defaults);
+        let options = Options { peers, target, defaults, ..Default::default() };
         let new = CompanyModel::build(&self.company, &self.statements, &self.market, &options).map_err(|e| e.to_string())?;
         {
             let (old, start) = (&self.subject.book().model, &self.subject.book().start);

@@ -135,6 +135,11 @@ fn deeper_models_print_and_agree_in_both_forms() {
     let of = |k: &str| v["choices"][k]["value"].as_f64().unwrap();
     assert!(of("either") >= of("expand").max(of("close")));
     let v = parsed("deeper-hindcast", &["hindcast", "KO", "--json"]);
+    let learned = parsed("learned-hindcast", &["hindcast", "KO", "--json", "--learned"]);
+    assert!(v["horizons"][0]["revenue"]["median_miss"] != learned["horizons"][0]["revenue"]["median_miss"]);
+    assert_eq!(v["horizons"][0]["revenue"]["median_miss_of_no_change"], learned["horizons"][0]["revenue"]["median_miss_of_no_change"]);
+    let bank = [&["dcf", "JPM", "--json"][..], &["dcf", "JPM", "--json", "--learned"]].map(|a| parsed("learned-bank", a));
+    assert_eq!(bank[0]["value_per_share"], bank[1]["value_per_share"], "banks are not covered");
     assert!(v["horizons"].as_array().unwrap().len() == 5 && v["forecasts"].as_array().unwrap().len() > 10);
 }
 
@@ -208,4 +213,25 @@ fn a_workbook_is_checked_and_refreshed_without_being_touched() {
     // It is still refreshed, and says again what was left behind.
     let o = go(&["refresh", "bad.xlsx", "new2.xlsx"]);
     assert!(o.status.success() && text(&o.stdout).contains("NOT KEPT"));
+}
+
+#[test]
+fn a_workbook_keeps_the_defaults_it_was_written_with() {
+    let d = dir("readback-learned");
+    let go = |args: &[&str]| Command::new(env!("CARGO_BIN_EXE_tieout")).args(args).arg("--offline").current_dir(&d).env("TIEOUT_HOME", d.join("home")).output().unwrap();
+    let value = |args: &[&str]| {
+        let o = go(args);
+        assert!(o.status.success(), "{args:?}: {}{}", text(&o.stdout), text(&o.stderr));
+        let v: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+        assert!(v["kept"].as_array().is_none_or(|k| k.is_empty()), "{v}");
+        v["value_per_share"].as_f64().unwrap()
+    };
+    assert!(go(&["export", "KO", "learned.xlsx", "--learned"]).status.success() && go(&["export", "KO", "usual.xlsx"]).status.success());
+    let (learned, usual) = (value(&["dcf", "KO", "--json", "--learned"]), value(&["dcf", "KO", "--json"]));
+    assert!((learned - usual).abs() > 1.0);
+    // Nobody has to say again which it was, and asking for the other does not change it.
+    assert_eq!(value(&["check", "learned.xlsx", "--json"]), learned);
+    assert_eq!(value(&["check", "usual.xlsx", "--json", "--learned"]), usual);
+    assert!(go(&["refresh", "learned.xlsx", "new.xlsx"]).status.success());
+    assert_eq!(value(&["check", "new.xlsx", "--json"]), learned);
 }
