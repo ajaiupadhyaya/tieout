@@ -1,0 +1,81 @@
+# The checks the README lists, on every pull request. All of it runs on saved filings and prices:
+# no secrets, no contact details for the SEC, and the network is off while the project's own code runs.
+name: checks
+
+on:
+  pull_request:
+  # A pull request can only reuse builds saved by its own branch or by the one it goes into.
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: checks-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  # Nobody attaches a debugger here, and leaving it out makes the build and its cache smaller.
+  CARGO_PROFILE_DEV_DEBUG: 0
+
+jobs:
+  rust:
+    name: Rust tests and workbooks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@2201cc584a476d1b508be977bbe4b7d1c7a52e9c # v2.9.3
+      - name: Build
+        run: |
+          cargo test --workspace --locked --no-run
+          cargo build --locked -p tieout-models --example export_all
+      - name: Test and export, with no network
+        run: |
+          mkdir books
+          # Some tests talk to a small server of their own, so this machine can still reach itself.
+          sudo unshare --net sh -c 'ip link set lo up && exec sudo -u "$SUDO_USER" env "$@"' sh \
+            "PATH=$PATH" "CARGO_PROFILE_DEV_DEBUG=$CARGO_PROFILE_DEV_DEBUG" "CARGO_INCREMENTAL=0" CARGO_NET_OFFLINE=true \
+            sh -ec 'cargo test --workspace --locked --no-fail-fast
+                    cargo run --locked -p tieout-models --example export_all -- books'
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: books
+          path: books
+          if-no-files-found: error
+          retention-days: 1
+
+  python:
+    name: ${{ matrix.name }}
+    needs: rust
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Recalculate every workbook
+            scripts: verify
+          - name: Workbook structure and planted faults
+            scripts: structure plant
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: books
+          path: books
+      - name: Check
+        run: |
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install --quiet openpyxl==3.1.5
+          failed=0
+          for script in ${{ matrix.scripts }}; do
+            "$RUNNER_TEMP/venv/bin/python" "checks/$script.py" books || failed=1
+          done
+          exit $failed

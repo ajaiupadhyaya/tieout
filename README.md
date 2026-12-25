@@ -162,6 +162,8 @@ uv run --no-project --with openpyxl python checks/structure.py books
 uv run --no-project --with openpyxl python checks/plant.py books
 ```
 
+All five also run on every pull request, on the saved filings and with the network off.
+
 ## Speed
 
 Measured on an Apple M2 Pro. The targets were set before anything was built. [All the measurements, and the method](docs/benchmarks.md).
