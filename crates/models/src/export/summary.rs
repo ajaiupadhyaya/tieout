@@ -77,7 +77,7 @@ impl Export<'_> {
                 words.push(format!("and {} more, marked where they are", edited.len() - 3));
             }
             let count = if edited.len() == 1 { "1 figure was".into() } else { format!("{} figures were", edited.len()) };
-            w.write_with_format(HEAD - 1, 1, format!("{count} changed in the app: {}", words.join(", ")), &quiet().set_font_color(color(AMBER)))?;
+            w.write_with_format(HEAD - 1, 1, format!("{count} changed by hand: {}", words.join(", ")), &quiet().set_font_color(color(AMBER)))?;
         }
         let Some(plan) = m.sheets.iter().find(|s| s.id == SheetId::Forecast) else { return Ok(()) };
         self.selector(w)?;

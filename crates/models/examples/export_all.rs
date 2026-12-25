@@ -4,12 +4,13 @@
 //! feature of a buyout that is off to begin with. Each has
 //! three other test companies as peers and one as a target, kept beside it as JSON. So are
 //! its options and simulation, which have no cells. Banks have neither peers nor options.
+//! Each is read back at once, and has to come back as it was.
 //! Some come once more with another case than Base on show, cases changed by hand and one added.
 #[path = "../tests/common/mod.rs"]
 mod common;
 
 use tieout_engine::State;
-use tieout_models::{Case, Choice, CompanyModel, Options, Party, SheetId};
+use tieout_models::{Case, Choice, CompanyModel, Options, Party, Returned, SheetId};
 
 /// The workbook, and beside it what the model works out outside its cells.
 fn save(dir: &std::path::Path, name: &str, m: &CompanyModel, s: &State) {
@@ -43,9 +44,25 @@ fn another(dir: &std::path::Path, t: &str, m: &CompanyModel, s: &State, single: 
     }
 }
 
+/// A workbook that nobody touched has to be read back as it was, with nothing wrong in it.
+fn comes_back(name: &str, m: &CompanyModel, cases: &[Case], live: usize, bytes: &[u8]) {
+    let r = Returned::read(bytes).unwrap_or_else(|e| panic!("{name}: {e}"));
+    let t = m.take(&r);
+    let a = m.audit(&r, &t);
+    assert!(t.refused.is_empty() && a.is_sound() && a.limits.is_empty() && a.added.is_empty() && t.live == live, "{name}: {:?} {:?} {:?} {:?} {:?}", t.refused, a.limits, a.rewritten, a.apart, a.added);
+    for (x, y) in t.cases.iter().zip(cases) {
+        for c in m.model.ids() {
+            let (x, y) = (m.model.get(&x.state, c), m.model.get(&y.state, c));
+            assert!(x == y || x.is_nan() && y.is_nan() || (x - y).abs() <= 1e-9 * x.abs().max(y.abs()).max(1.0), "{name}: {} was {y} and came back as {x}", m.model.cell(c).key);
+        }
+    }
+}
+
 fn save_cases(dir: &std::path::Path, name: &str, m: &CompanyModel, cases: &[Case], live: usize) {
     let s = &cases[live].state;
-    std::fs::write(dir.join(format!("{name}.xlsx")), m.workbook(cases, live).unwrap()).unwrap();
+    let bytes = m.workbook(cases, live).unwrap();
+    comes_back(name, m, cases, live, &bytes);
+    std::fs::write(dir.join(format!("{name}.xlsx")), bytes).unwrap();
     let sim = m.simulate(s, 50_000, 7);
     let trials: Vec<_> = (0..5)
         .map(|i| {

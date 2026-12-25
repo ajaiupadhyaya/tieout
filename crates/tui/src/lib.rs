@@ -11,6 +11,6 @@ mod theme;
 mod view;
 mod words;
 
-pub use app::{App, Failure, Opened, Settings, Source, Subject};
+pub use app::{App, Failure, Opened, Plan, Settings, Source, Subject};
 pub use run::run;
 pub use theme::{Depth, Theme};

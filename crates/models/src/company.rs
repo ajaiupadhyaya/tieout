@@ -138,6 +138,8 @@ pub struct CompanyModel {
     pub(crate) downturn: Downturn,
     /// Unvested awards, and options with their average strike, where usable.
     pub(crate) awards: (Option<f64>, Option<(f64, f64)>),
+    /// The companies it is compared with.
+    pub(crate) peers: Vec<String>,
     /// The company a merger buys.
     pub(crate) bought: Option<String>,
     /// Interest cover, rating and default spread, lowest first.
@@ -221,6 +223,7 @@ impl CompanyModel {
             measured,
             downturn,
             awards,
+            peers: deals.0.iter().map(|p| p.ticker.clone()).collect(),
             bought: deals.4.map(String::from),
             ratings: market.spreads.as_ref().map_or(vec![], |t| t.value.rows.clone()),
             proofs,

@@ -20,7 +20,7 @@ impl Source for Fixtures {
         let company = common::company(t);
         let statements = Statements::from_company(&company, 10).unwrap();
         let model = CompanyModel::build(&company, &statements, &common::market(93.59), &Options::default()).unwrap();
-        Ok(Opened { subject: Subject::Valued(model), company, statements, market: common::market(93.59), origin: String::new() })
+        Ok(Opened { subject: Subject::Valued(model), company, statements, market: common::market(93.59), origin: String::new(), plan: None })
     }
     fn suggest(&self, _: &tieout_data::Company, _: f64) -> Vec<String> {
         ["NUE", "DAL", "UNP", "HD", "NFLX", "CAT"].map(String::from).to_vec()

@@ -3,7 +3,7 @@
 **Goal.** Someone in investment banking or private equity opens the file, presses `F2` on any cell, changes a case, prints
 a page, and finds nothing they would have done differently.
 
-**Status.** Stages 1 to 3 are built, and after each one KO, DAL and JPM were opened, edited, saved and compared in Excel itself. Stages 4 and 5 are proposed. The table below describes the workbook before stage 1.
+**Status.** Stages 1 to 3 are built, and after each one KO, DAL and JPM were opened, edited, saved and compared in Excel itself. Stage 5 is built, and tried in LibreOffice but not yet in Excel. Stage 4 is proposed. The table below describes the workbook before stage 1.
 
 ## Where the workbook stands
 
@@ -157,19 +157,34 @@ across, or marked; no unlabelled constant is left; values equal today's to one p
   sources, only as small pictures; for DAL, those that differ from KO's. LibreOffice leaves Excel's data tables blank, and the pages have not been
   printed from Excel itself.
 - KO, DAL and JPM opened in Excel for Mac, edited, saved and compared: 6,195, 6,394 and 1,535 figures, none apart by more than one part in a
-  billion. Those copies were exported before a few last changes of layout. No figure or formula of the model changed after them, and both samples were opened in Excel at the end.
+  billion. Those copies were exported before a few last changes of layout and before stage 5 added its columns to Sources. No figure or formula of the model changed after them.
+- A case chosen on the Summary comes back with `tieout check` and `tieout refresh`: tried on DAL's Downside, recalculated by LibreOffice.
 - `checks/plant.py` plants 57 faults, four of them new on the Summary, and tries two untouched copies.
 
 ## Stage 5: `tieout check FILE.xlsx`
 
 What an ordinary template cannot do: the program reads a workbook back after someone has edited it.
 
-- [ ] List the assumptions that changed, with old and new values, and load them into the app as a case
-- [ ] Find formulas typed over with numbers, rows that no longer copy across, broken checks and new error values
-- [ ] Recalculate with the engine and report any cell where Excel and Tieout disagree
-- [ ] Leave the file untouched; print a report, or `--json`
+- [x] List the assumptions that changed, with old and new values, and load them into the app
+- [x] Find formulas typed over with numbers, rows that no longer copy across, broken checks and new error values
+- [x] Recalculate with the engine and report any cell where Excel and Tieout disagree
+- [x] Leave the file untouched; print a report, or `--json`
+- [x] Added: `tieout refresh FILE.xlsx` keeps the changes in a new workbook from today's data
 
 *Done when:* planted faults of each kind are found and clean files raise none.
+
+*As built.*
+
+- The file says what Tieout itself would use for each typed figure, in new columns of *Sources*. So a change can be told from a new filing or price without the
+  data the file was made from. Nothing is hidden, and it survives other programs.
+- The app opens with all the cases of the workbook and not with one more, because a person may have changed several.
+- Limits are those of the app. What cannot be used is listed with its cell and the reason, and never guessed at: “5%” typed as words is not read as 5%.
+- To find what is wrong, the workbook is written again from the file's own figures and compared cell by cell. Rows are found again by their labels and links, so inserting
+  some is no fault. Only where a fault starts is listed; what follows from it is counted.
+- It does not depend on stage 4. Nothing is found by its place on the *Summary*.
+- The new dependency is `calamine`, which the tests already used.
+- In LibreOffice: KO with rows inserted on four tabs, a tax rate, a loan and Upside's growth changed, recalculated and saved. All three came back and every figure agreed
+  with the engine. LibreOffice does not fill Excel's data tables, and the check said so. Excel itself has not been tried for this stage.
 
 ## The checker grows with it
 

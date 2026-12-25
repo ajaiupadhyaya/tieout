@@ -1,11 +1,12 @@
 //! `tieout`: the terminal app, and the same models from the command line.
 
+mod check;
 mod depth;
 mod index;
 mod load;
 
 use std::io::{IsTerminal, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 
@@ -32,6 +33,9 @@ Tieout: company models that trace every figure to its filing.
   tieout hindcast TICKER           print how far default forecasts made from past reports missed
   tieout export TICKER [FILE [TARGET]]
                                    write an Excel workbook with live formulas, with a merger if there is a target
+  tieout check FILE                print what was changed in an exported workbook, and what is wrong with it
+  tieout refresh FILE [NEW]        write a new workbook from today's data, with the changes made in FILE
+  tieout FILE                      open the app with the cases of an exported workbook
   tieout contact [NAME EMAIL]      show or set how you introduce yourself to SEC
   tieout contact --forget          delete it
 
@@ -40,6 +44,8 @@ Tieout: company models that trace every figure to its filing.
   --no-motion   no animation
 
 A TICKER can also be an SEC company number, such as 21344.
+FILE is an Excel workbook that tieout wrote. It is never changed. The check ends with status 1 if
+something in it is wrong or was not kept.
 Models show what assumptions imply. They are not investment advice.
 ";
 
@@ -72,6 +78,14 @@ fn main() -> ExitCode {
         ["export", t] => open(&library, t).and_then(|o| export(&library, &o, None, None)),
         ["export", t, file] => open(&library, t).and_then(|o| export(&library, &o, Some(file.into()), None)),
         ["export", t, file, target] => open(&library, t).and_then(|o| export(&library, &o, Some(file.into()), Some(target))),
+        ["check", file] => match check::check(&library, file.as_ref(), json) {
+            Ok(true) => Ok(()),
+            Ok(false) => return ExitCode::FAILURE,
+            Err(e) => Err(e),
+        },
+        ["refresh", file] => check::refresh(&library, file.as_ref(), None),
+        ["refresh", file, new] => check::refresh(&library, file.as_ref(), Some(new.into())),
+        ["check" | "refresh"] => Err(format!("Which workbook? For example: tieout {} KO-2026-12-23.xlsx", words[0])),
         ["comps", t, ref peers @ ..] => open(&library, t).and_then(|o| deal(&library, o, SheetId::Peers, peers, json)),
         ["lbo", t] => open(&library, t).and_then(|o| deal(&library, o, SheetId::Buyout, &[], json)),
         ["merger", t] => open(&library, t).and_then(|o| deal(&library, o, SheetId::Merger, &[], json)),
@@ -110,13 +124,17 @@ fn say(text: &str) -> Result<(), String> {
 }
 
 fn open(library: &Library, ticker: &str) -> Result<Opened, String> {
-    library.load(ticker).map_err(|e| match e {
+    library.load(ticker).map_err(|e| in_words(ticker, e))
+}
+
+fn in_words(ticker: &str, e: Failure) -> String {
+    match e {
         Failure::Other(e) => e,
         Failure::NeedsContact => format!(
             "To look up {ticker}, SEC asks who is calling. Run: tieout contact \"Your Name you@example.com\"\n\
              It is kept on this computer and sent only to sec.gov. An SEC company number works without it."
         ),
-    })
+    }
 }
 
 fn app(library: Library, ticker: Option<&str>, motion: bool) -> Result<(), String> {
@@ -126,7 +144,7 @@ fn app(library: Library, ticker: Option<&str>, motion: bool) -> Result<(), Strin
     let export_dir = std::env::current_dir().map_err(|e| e.to_string())?;
     let mut app = App::new(Arc::new(library), Settings { motion, theme: Theme::detect(), export_dir });
     if let Some(t) = ticker {
-        app.open(&t.to_uppercase());
+        app.open(&if load::is_workbook(t) { t.to_string() } else { t.to_uppercase() });
     }
     tieout_tui::run(app).map_err(|e| e.to_string())
 }
@@ -437,11 +455,9 @@ fn deal(library: &Library, o: Opened, id: SheetId, others: &[&str], as_json: boo
 
 fn export(library: &Library, o: &Opened, file: Option<PathBuf>, target: Option<&str>) -> Result<(), String> {
     let Some(m) = o.subject.valued() else { return Err(format!("{} has no model to export", o.company.name)) };
-    let path = file.unwrap_or_else(|| format!("{}-{}.xlsx", m.ticker.replace(|c: char| !c.is_ascii_alphanumeric(), "-"), m.price_date).into());
-    let taken = || format!("{} already exists. Give another name: tieout export {} FILE", path.display(), m.ticker);
-    if path.exists() {
-        return Err(taken());
-    }
+    let path = file.unwrap_or_else(|| usual_name(m));
+    let again = format!("tieout export {} FILE", m.ticker);
+    free(&path, &again)?;
     let target = match target.map(|t| t.to_uppercase().replace('.', "-")) {
         Some(_) if m.is_bank() => return Err(format!("{} is a bank, and has no merger to show", m.name)),
         Some(t) if t == m.ticker => return Err(format!("{t} cannot buy itself")),
@@ -457,10 +473,29 @@ fn export(library: &Library, o: &Opened, file: Option<PathBuf>, target: Option<&
     }
     let full = CompanyModel::build(&o.company, &o.statements, &o.market, &Options { peers, target, ..Default::default() }).map_err(|e| e.to_string())?;
     let bytes = full.to_xlsx(&full.start).map_err(|e| e.to_string())?;
-    let mut f = std::fs::File::create_new(&path).map_err(|e| match e.kind() {
-        std::io::ErrorKind::AlreadyExists => taken(),
+    save(&path, &bytes, &again)?;
+    say(&format!("Saved {}\n", path.display()))
+}
+
+/// What a workbook is called if nobody says.
+fn usual_name(m: &CompanyModel) -> PathBuf {
+    format!("{}-{}.xlsx", m.ticker.replace(|c: char| !c.is_ascii_alphanumeric(), "-"), m.price_date).into()
+}
+
+fn taken(path: &Path, again: &str) -> String {
+    format!("{} already exists. Give another name: {again}", path.display())
+}
+
+/// Refuses a name that is in use, before any work is done.
+fn free(path: &Path, again: &str) -> Result<(), String> {
+    if path.exists() { Err(taken(path, again)) } else { Ok(()) }
+}
+
+/// Writes a new file, and never over another.
+fn save(path: &Path, bytes: &[u8], again: &str) -> Result<(), String> {
+    let mut f = std::fs::File::create_new(path).map_err(|e| match e.kind() {
+        std::io::ErrorKind::AlreadyExists => taken(path, again),
         _ => format!("{}: {e}", path.display()),
     })?;
-    f.write_all(&bytes).map_err(|e| e.to_string())?;
-    say(&format!("Saved {}\n", path.display()))
+    f.write_all(bytes).map_err(|e| e.to_string())
 }

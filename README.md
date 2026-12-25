@@ -49,7 +49,8 @@ you can read and are sent only to sec.gov. `tieout contact --forget` deletes the
 
 The same models without the app: `tieout statements KO`, `tieout dcf KO --json`, `tieout comps KO PEP KDP`,
 `tieout lbo DAL`, `tieout merger DAL UAL`, `tieout range KO`, `tieout credit DAL`, `tieout simulate KO 1000000`,
-`tieout options KO`, `tieout hindcast KO` and `tieout export KO`.
+`tieout options KO`, `tieout hindcast KO` and `tieout export KO`. For a workbook that came back: `tieout check FILE.xlsx`,
+`tieout refresh FILE.xlsx` and `tieout FILE.xlsx`. [What they do](#edits-that-come-back).
 
 ## What is modelled
 
@@ -126,11 +127,30 @@ app would propose, and `tieout export DAL dal.xlsx UAL` adds a merger with a thi
 - The case on show and the state of all checks show at the top of every tab.
 - Sensitivity tables, two on *Value*, six on *LBO* and, when there is a company to buy, six on *Merger*, and the comparison of the
   cases are real Excel data tables, so they follow too. So does the football field.
-- An assumption changed in the app before the export is marked, with what it was.
+- An assumption changed before the export, in the app or in an earlier workbook, is marked with what it was.
 - Every tab prints on landscape letter pages, with its headings repeated and the file, tab, page and date at the foot. A dollar sign stands on
   first and total rows only. Older years and workings are grouped, so they fold away, and never hidden.
 - *Sources* lists every figure: where it is, how it is worked out, and for a filed one the tag, the form and a link to the filing.
 - The simulation and the option values cannot be formulas. They are copied from the app, and labelled as copies.
+
+### Edits that come back
+
+Change the workbook in Excel, save it, and Tieout reads it back. It never writes to the file you give it.
+
+| | |
+|---|---|
+| `tieout check KO.xlsx` | lists every assumption that was changed, with what it was, and everything that is wrong with the file |
+| `tieout refresh KO.xlsx NEW.xlsx` | writes a new workbook from today's filings and prices, with your changes in it |
+| `tieout KO.xlsx` | opens the app with the workbook's cases, peers and changes |
+
+- *Sources* holds what Tieout itself would use for every typed figure, in every case. What you changed is told from that, so it still works
+  after a new filing or price. What you did not touch follows its source.
+- A change is kept if it is a number within the limits of its assumption, the same limits as in the app. Anything else is listed with its cell and
+  the reason: words, a blank, 120% tax, a filed figure, a formula typed over, a year that has been reported since.
+- The check also writes the workbook again from the file's own figures and compares the two: formulas that were rewritten or typed over, rows that no
+  longer copy across, error values, checks that fail, and any figure the engine does not agree with. It names where a fault starts and counts what follows from it.
+- Rows may be inserted. Notes and formulas you add are counted, but they do not come along to the new workbook.
+- `--json` prints all of it. The check ends with status 1 if something is wrong or was not kept.
 
 ## How it is checked
 
@@ -145,6 +165,8 @@ app would propose, and `tieout export DAL dal.xlsx UAL` adds a merger with a thi
 - `checks/structure.py` audits how each workbook is built: circular references, rows that stop copying across without a mark, missing `$`,
   numbers buried in formulas, long formulas, nested `IF`s, hidden rows and tabs, and years out of line. `checks/plant.py` then
   plants 57 faults, one at a time, to prove that the checkers catch each, and tries an untouched copy to prove that they pass it.
+- Each of the 72 workbooks is also read back as it is written, and has to give the same cases with nothing to report. Tests change copies and expect every change
+  back, every refusal with its reason, and every planted fault at the cell where it starts.
 - Excel itself agrees. Coca-Cola, Delta and JPMorgan were opened in Excel for Mac, changed there and saved: Coca-Cola on Stress
   with a higher discount rate and a larger loan; Delta on Downside with slower terminal growth, a lower buyout premium and more stock in the
   merger; JPMorgan on Upside with a higher discount rate. All 6,195, 6,394 and 1,535 figures Excel saved match the Python
@@ -212,6 +234,8 @@ Measured on an Apple M2 Pro. The targets were set before anything was built. [Al
 - Tags do not say which costs were unusual, so none is removed for you. Coca-Cola's $3.1 billion for fairlife in 2024 has no standard tag; typing it adds about $4 a share.
 - The loan rate for each year is worked out from Treasury par yields, used as if they were zero-coupon rates. That is an approximation.
 - There are no separate quarterly columns yet, and no way to choose a past date from the app.
+- `tieout check` compares formulas only while the company has the same lines as when the file was written. After a new report it still reads your
+  changes, and says that the rest was not compared. Workbooks written before it existed cannot be read back.
 - Twelve passes settle interest in every workbook tried. An extreme change made in Excel could need more; a check on the summary says so.
 
 Tieout shows what assumptions imply. It is not investment advice.
