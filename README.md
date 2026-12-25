@@ -16,7 +16,8 @@ everything follows at once. Press Enter on any figure to see its formula, then i
 - **Fast.** A new value 32 µs after an edit; 100,000 futures of the forecast and its value in 13 ms. [How that was measured](docs/benchmarks.md).
 - **Honest about its forecasts.** The app replays them against what happened, and shows how far off they were.
 
-No need to build it to judge it: [`docs/example/KO.xlsx`](docs/example/KO.xlsx) is the Coca-Cola workbook it exports.
+No need to build it to judge it: [`docs/example/KO.xlsx`](docs/example/KO.xlsx) is the Coca-Cola workbook it exports, for the valuation, and
+[`docs/example/DAL.xlsx`](docs/example/DAL.xlsx) is Delta's, for the buyout and a merger with United.
 
 ## Run it
 
@@ -106,13 +107,15 @@ The same models without the app: `tieout statements KO`, `tieout dcf KO --json`,
 ## The workbook
 
 `x` in the app, or `tieout export KO`, writes the model as a workbook laid out like the screens. The command adds the peers the
-app would propose.
+app would propose, and `tieout export DAL dal.xlsx UAL` adds a merger with a third company.
 
-![Summary tab in Excel](docs/images/workbook.png)
+![Coca-Cola's summary in Excel](docs/images/workbook.png)
+![Delta's summary in Excel, with a buyout and a merger with United](docs/images/workbook-delta.png)
 
-- A summary with the value, eight years at a glance, a chart and live checks in three groups, then a tab for each screen but the hindcast, and one for sources.
-- A *Cases* tab holds every case side by side. Choose one from the list and the whole workbook follows, with its name at the top of
-  every tab. The same tab compares value, returns, leverage and earnings per share for all of them at once.
+- The first page is the summary: the case on show and the value in each, every method against today's price, what a buyout and a merger
+  are paid with and return, and eight years at a glance. Live checks in three groups and a link to every tab come after it.
+- Choose a case by its number at the top of the summary and the whole workbook follows, with its name at the top of
+  every tab. The *Cases* tab holds what each assumes, side by side, and compares value, returns, leverage and earnings per share for all of them at once.
 - Every line of the model is a formula. Assumptions are blue on yellow; change one and the whole workbook follows.
 - Money and shares are held in millions, so typing 150 means $150 million. Per-share figures are in dollars.
 - Rows can be copied. A forecast row is one formula across, with `$` where years share an assumption, and a year stands in the same
@@ -124,6 +127,8 @@ app would propose.
 - Sensitivity tables, two on *Value*, six on *LBO* and, when there is a company to buy, six on *Merger*, and the comparison of the
   cases are real Excel data tables, so they follow too. So does the football field.
 - An assumption changed in the app before the export is marked, with what it was.
+- Every tab prints on landscape letter pages, with its headings repeated and the file, tab, page and date at the foot. A dollar sign stands on
+  first and total rows only. Older years and workings are grouped, so they fold away, and never hidden.
 - *Sources* lists every figure: where it is, how it is worked out, and for a filed one the tag, the form and a link to the filing.
 - The simulation and the option values cannot be formulas. They are copied from the app, and labelled as copies.
 
@@ -139,12 +144,12 @@ app would propose.
   the middle of every table to equal the live figure.
 - `checks/structure.py` audits how each workbook is built: circular references, rows that stop copying across without a mark, missing `$`,
   numbers buried in formulas, long formulas, nested `IF`s, hidden rows and tabs, and years out of line. `checks/plant.py` then
-  plants 53 faults, one at a time, to prove that the checkers catch each, and tries an untouched copy to prove that they pass it.
-- Excel itself agrees. Coca-Cola, Delta and JPMorgan were opened in Excel for Mac 16.118, changed there and saved: Coca-Cola on Stress
-  with a larger loan, a revolver too small for it, an unusual cost and more stock in a merger; Delta on Downside with dearer deals and a
-  lower exit multiple; JPMorgan on Upside with more capital and worse loan losses. All 6,288, 6,118 and 1,505 figures Excel saved match the Python
-  check to one part in a billion. A tax rate of 120% was refused. An earlier round did the same for the other buyout terms. This was
-  done by hand, for those three companies.
+  plants 57 faults, one at a time, to prove that the checkers catch each, and tries an untouched copy to prove that they pass it.
+- Excel itself agrees. Coca-Cola, Delta and JPMorgan were opened in Excel for Mac, changed there and saved: Coca-Cola on Stress
+  with a higher discount rate and a larger loan; Delta on Downside with slower terminal growth, a lower buyout premium and more stock in the
+  merger; JPMorgan on Upside with a higher discount rate. All 6,195, 6,394 and 1,535 figures Excel saved match the Python
+  check to one part in a billion. A case number that does not exist was refused. Earlier rounds did the same for the other deal
+  terms. This was done by hand, for those three companies.
 - Published worked examples are reproduced: Damodaran's two-stage value, his Goldman Sachs valuation of May 2011 and three
   of his real options, and an American put from Hull. So are worked examples of the treasury stock method, the steps from share price to
   enterprise value, last twelve months, free cash flow, unlevering a beta, an exchange ratio, a contribution analysis and the new buyout terms.

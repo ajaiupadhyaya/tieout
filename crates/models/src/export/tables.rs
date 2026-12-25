@@ -70,6 +70,8 @@ impl Export<'_> {
     pub(super) fn sensitivities(&mut self, w: &mut Worksheet, sheet: usize) -> Result<(), ExportError> {
         let all: Vec<Placed> = std::mem::take(&mut self.grids);
         for g in all.iter().filter(|g| g.sheet == sheet) {
+            self.papers[sheet].table(g.top);
+            self.papers[sheet].holds(g.top + ROWS + 1, g.left + 5);
             self.grid(w, g)?;
         }
         if let Some(last) = all.iter().filter(|g| g.sheet == sheet).last() {
@@ -80,6 +82,7 @@ impl Export<'_> {
         let mut steps: Vec<(Spot, CellId)> = self.steps.iter().flat_map(|(&c, v)| v.iter().map(move |&s| (s, c))).filter(|x| x.0.sheet == sheet).collect();
         steps.sort_by_key(|x| x.0.row); // the same model gives the same file
         for (spot, lever) in steps {
+            self.papers[sheet].holds(spot.row, 1);
             self.zero(w, spot, &self.m.model.cell(lever).label)?;
         }
         self.grids = all;

@@ -34,6 +34,8 @@ from openpyxl.utils import coordinate_to_tuple, range_boundaries
 from openpyxl.utils.datetime import to_excel
 from openpyxl.worksheet.formula import DataTableFormula
 
+# Money and shares, with or without a dollar sign. A price per share has two decimals.
+MONEY = re.compile(r"\$?#,##0(\.0)?_")
 NAN = float("nan")
 LIMIT = 1e-9
 MILLION = 1e6  # the workbook holds money and shares in millions
@@ -81,7 +83,7 @@ def read(path):
                         raise SystemExit(f"{path.name}: {key} should be a formula, and holds {f.value}")
                     if at in named and kind != "formula" and f.data_type == "f" and f.value != "=NA()" and not BY_CASE.fullmatch(f.value):
                         raise SystemExit(f"{path.name}: {key} should be typed, or taken from the Cases tab, and holds {f.value}")
-                    cell = dict(words=words, money=f.number_format.startswith("#,##0"), kind=kind, formula=f.value, engine=got, key=key, tab=tab.title)
+                    cell = dict(words=words, money=bool(MONEY.match(f.number_format)), kind=kind, formula=f.value, engine=got, key=key, tab=tab.title)
                     (model if at in named else rest)[at] = cell
                 elif isinstance(f.value, (int, float)):
                     loose[at] = float(f.value)  # what the tables vary, first guesses, what a check allows
@@ -1391,7 +1393,7 @@ def tabs(sheet, rest, tables, values, loose):
                 if key in rest or not (isinstance(said, (int, float)) or said == "#N/A"):
                     raise SystemExit(f"{tab}!{r},{c} is in a table, but holds something of its own")
                 asked[tuple(change.items())][key] = shows[r]
-                rest[key] = dict(key=f"{tab}!{r},{c}", engine=float(said) if isinstance(said, (int, float)) else NAN, money=cell.number_format.startswith("#,##0"), formula=None)
+                rest[key] = dict(key=f"{tab}!{r},{c}", engine=float(said) if isinstance(said, (int, float)) else NAN, money=bool(MONEY.match(cell.number_format)), formula=None)
     found = {}
     for change, wanted in asked.items():
         answers = sheet.after(solved, dict(change), set(wanted.values()))
@@ -1419,9 +1421,9 @@ def moved(sheet, rows, tables, rest, values, solved, loose):
     edit = {at: solved[at] + levers[c["key"]] for at, c in rows.items() if c["key"] in levers and at not in sheet.live}
     edges = list(corners(tables, rest))
     tab, (left, top, right, _), across, _, compared = next(e for e in edges if e[0] == "Cases")
-    # The switch is the cell with the list to choose from.
-    (listed,) = [d for d in values[tab].data_validations.dataValidation if d.type == "list"]
-    choice = (tab, *coordinate_to_tuple(str(listed.sqref)))
+    # The switch is the cell of the Summary with the list to choose from.
+    (listed,) = [d for d in values["Summary"].data_validations.dataValidation if d.type == "list"]
+    choice = ("Summary", *coordinate_to_tuple(str(listed.sqref)))
     cases = {loose[tab, top - 1, c]: c for c in range(left, right + 1)}
     other = 2.0 if solved[choice] != 2 else 3.0
     for change in (edit, edit | {choice: other}):

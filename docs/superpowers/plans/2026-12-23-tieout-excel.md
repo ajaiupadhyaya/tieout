@@ -137,13 +137,28 @@ across, or marked; no unlabelled constant is left; values equal today's to one p
 
 ## Stage 4: Looks like a deal book
 
-- [ ] A one-page summary: football field with a line at today's price, sources and uses, returns, key figures and the live case
-- [ ] Every tab prints cleanly: print areas, repeated headings, footers with file, tab, page and date
-- [ ] Number formats by convention: `$` on first and total rows only, `(1,234)`, `–`, `11.2x`; a rule above subtotals
-- [ ] Workings and history grouped, never hidden; links from the summary to each tab and back
-- [ ] Two samples: Coca-Cola for valuation, Delta for the buyout and merger; new README pictures
+- [x] A one-page summary: football field with a line at today's price, sources and uses, returns, key figures and the live case
+- [x] Every tab prints cleanly: print areas, repeated headings, footers with file, tab, page and date
+- [x] Number formats by convention: `$` on first and total rows only, `(1,234)`, `–`, `11.2x`; a rule above subtotals
+- [x] Workings and history grouped, never hidden; links from the summary to each tab and back
+- [x] Two samples: Coca-Cola for valuation, Delta for the buyout and merger; new README pictures
 
 *Done when:* the printed PDF of every page has been looked at, and each sample opens on a page worth a screenshot.
+
+*As built.*
+
+- The case is chosen by number at the top of the Summary, beside the value per share in each case. The Cases tab shows the choice as a link.
+- The football field is a chart of points whose error bars are the bars. That way the line at today's price shares their scale: two kinds of chart
+  in one frame would each have their own. Its helper figures stand to the right of the printed page.
+- `tieout export TICKER FILE TARGET` adds a merger, so Delta's sample could be made without the app.
+- Excel ignores page breaks when it is told to fit a tab to a page, so the scale and the breaks are worked out here. Sources alone is fitted to the width.
+- Where no price earns the sponsor the return it wants, as on Delta's Downside, the highest price shows as a grey `#N/A`.
+- Printed to PDF with LibreOffice: 86 pages for KO, 90 for DAL and 28 for JPM. All pages of KO and JPM were looked at, 58 of them, the lists of
+  sources, only as small pictures; for DAL, those that differ from KO's. LibreOffice leaves Excel's data tables blank, and the pages have not been
+  printed from Excel itself.
+- KO, DAL and JPM opened in Excel for Mac, edited, saved and compared: 6,195, 6,394 and 1,535 figures, none apart by more than one part in a
+  billion. Those copies were exported before a few last changes of layout. No figure or formula of the model changed after them, and both samples were opened in Excel at the end.
+- `checks/plant.py` plants 57 faults, four of them new on the Summary, and tries two untouched copies.
 
 ## Stage 5: `tieout check FILE.xlsx`
 

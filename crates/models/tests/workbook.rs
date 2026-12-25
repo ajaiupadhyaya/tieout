@@ -425,8 +425,17 @@ fn one_cell_chooses_the_case_that_every_tab_shows() {
         for tab in b.sheet_names() {
             assert_eq!(b.worksheet_range(&tab).unwrap().get_value((2, 0)).unwrap().to_string(), format!("{} case. Checks: all pass. Questions: {}", case.name, m.questions(&case.state).len()), "{tab}");
         }
-        let at = row_of(&mut b, "Cases", "Case to show");
-        assert_eq!(number(&mut b, "Cases", (at, 1)), (live + 1) as f64);
+        let at = row_of(&mut b, "Summary", "Case to show, by its number");
+        assert_eq!(number(&mut b, "Summary", (at, 1)), (live + 1) as f64);
+        // The Cases tab follows it, and what was typed on it before is a link now.
+        let there = row_of(&mut b, "Cases", "Case to show");
+        assert_eq!(number(&mut b, "Cases", (there, 1)), (live + 1) as f64);
+        assert_eq!(b.worksheet_formula("Cases").unwrap().get_value((there, 1)).unwrap(), &format!("Summary!B{}", at + 1));
+        // Beside the choice stands every case, with its value.
+        for (i, c) in (0..).zip(&cases) {
+            assert_eq!(b.worksheet_range("Summary").unwrap().get_value((at, 3 + i)).unwrap().to_string(), format!("{}  {}", i + 1, c.name));
+            assert!(same(number(&mut b, "Summary", (at + 1, 3 + i)), m.model.get(&c.state, m.keys.value)), "{}", c.name);
+        }
         for (key, _, place) in places(&mut b) {
             let (tab, at) = spot(&place);
             let x = m.model.find(&key).unwrap();
@@ -443,7 +452,8 @@ fn one_cell_chooses_the_case_that_every_tab_shows() {
         assert!(!text.iter().any(|x| x.contains("changed in the app")), "a case is not a change");
     }
     // A choice from a list, not a number to type.
-    assert!(tab(&m, "Cases").contains("<formula1>\"1,2,3,4\"</formula1>"));
+    assert!(tab(&m, "Summary").contains("<formula1>\"1,2,3,4\"</formula1>"));
+    assert!(!tab(&m, "Cases").contains("<formula1>\"1,2,3,4\"</formula1>"), "one place to choose, not two");
 }
 
 #[test]
@@ -565,4 +575,129 @@ fn a_discounted_cash_flow_is_on_one_page() {
     let capital = names("Capital");
     assert!(["Risk", "Median"].iter().all(|x| capital.iter().any(|y| y == x)) && capital.iter().any(|x| x.starts_with("HD ")), "{capital:?}");
     assert!(!names("Peers").iter().any(|x| x == "Risk"));
+}
+
+#[test]
+fn the_summary_draws_every_method_against_the_price() {
+    let mut bank = common::build("JPM", 300.0);
+    bank.book.ticker = "JPM".into();
+    for (m, rows) in [(full("KO", &["NUE", "DAL", "HD"], "DAL"), 7), (bank, 2)] {
+        let mut b = open(&m, &m.start);
+        let price = m.model.get(&m.start, m.keys.price);
+        let r = b.worksheet_range("Summary").unwrap();
+        let top = r.used_cells().find(|(_, _, x)| x.to_string().starts_with("What a share is worth, by method.")).unwrap().0 as u32 + 2;
+        let get = |row: u32, col: u32| if let Some(Data::Float(x)) = r.get_value((row, col)) { Some(*x) } else { None };
+        let mut n = 0;
+        while get(top + n, 14).is_some() && r.get_value((top + n, 0)).is_some_and(|x| !x.to_string().is_empty()) {
+            let row = top + n;
+            let drawn: Vec<f64> = (14..20).map(|c| get(row, c).unwrap()).collect();
+            let (low, high) = (get(row, 1), get(row, 3));
+            match low.zip(high) {
+                // From the low end, both parts of the bar end at the high one.
+                Some((low, high)) => {
+                    assert!(low <= high && same(drawn[0], low) && same(drawn[0] + drawn[3] + drawn[4], high), "{drawn:?}");
+                    assert!(same(drawn[2], get(row, 2).unwrap_or(high)), "{drawn:?}");
+                }
+                None => assert_eq!(&drawn[..5], &[price, price, get(row, 2).unwrap_or(price), 0.0, 0.0]),
+            }
+            n += 1;
+        }
+        assert!(n >= rows, "{}: {n} methods", m.ticker);
+        // The line runs from the bottom to the top, at the price.
+        assert_eq!([get(top + n, 14), get(top + n + 1, 14), get(top + n, 19), get(top + n + 1, 19)], [Some(price), Some(price), Some(0.0), Some(f64::from(n))]);
+        assert_eq!(get(top, 19), Some(f64::from(n) - 0.5), "the first method is on top");
+        let chart = (1..4).map(|n| part(&m, &format!("xl/charts/chart{n}.xml"))).find(|x| x.contains("<c:errBars>")).unwrap();
+        assert!(!chart.contains("<a:ln w="), "a thick line with a square end is longer than its figure");
+    }
+}
+
+#[test]
+fn a_deal_on_the_summary_has_sources_that_equal_its_uses() {
+    let m = full("KO", &["NUE"], "DAL");
+    let mut b = open(&m, &m.start);
+    let r = b.worksheet_range("Summary").unwrap();
+    let sum = |title: &str, col: u32, figure: u32| {
+        let top = r.used_cells().find(|(_, _, x)| x.to_string() == title).unwrap().0 as u32;
+        let lines: Vec<f64> = (top + 1..).map_while(|row| if let Some(Data::Float(x)) = r.get_value((row, figure)) { r.get_value((row, col)).map(|_| *x) } else { None }).collect();
+        let (total, parts) = lines.split_last().unwrap();
+        assert!((parts.iter().sum::<f64>() - total).abs() < 1e-6, "{title}: {lines:?}");
+        (top, *total)
+    };
+    for title in ["Buyout: paid with", "Merger: paid with"] {
+        let (top, sources) = sum(title, 0, 1);
+        let uses = (top + 1..).map_while(|row| if let Some(Data::Float(x)) = r.get_value((row, 6)) { Some(*x) } else { None }).last().unwrap();
+        assert!((sources - uses).abs() < 1e-6, "{title}: {sources} and {uses}");
+    }
+}
+
+/// The names of the tabs, each as it is in the file, and the file's list of them.
+fn all_tabs(m: &CompanyModel) -> (Vec<(String, String)>, String) {
+    let bytes = m.to_xlsx(&m.start).unwrap();
+    let names = open_workbook_from_rs::<Xlsx<_>, _>(Cursor::new(bytes.clone())).unwrap().sheet_names();
+    let mut z = zip::ZipArchive::new(Cursor::new(bytes)).unwrap();
+    let mut read = |name: &str| {
+        let mut s = String::new();
+        z.by_name(name).unwrap().read_to_string(&mut s).unwrap();
+        s
+    };
+    let tabs = (1..).zip(names).map(|(i, n)| (n, read(&format!("xl/worksheets/sheet{i}.xml")))).collect();
+    (tabs, read("xl/workbook.xml"))
+}
+
+#[test]
+fn every_tab_leads_to_the_summary_and_back() {
+    let m = full("KO", &["NUE"], "DAL");
+    let (tabs, _) = all_tabs(&m);
+    for (name, xml) in &tabs[1..] {
+        assert!(tabs[0].1.contains(&format!("location=\"'{name}'!A1\"")), "no way to {name}");
+        assert!(xml.contains("location=\"'Summary'!A1\""), "no way back from {name}");
+    }
+}
+
+#[test]
+fn every_tab_is_set_up_to_print() {
+    for m in [full("KO", &["NUE"], "DAL"), common::build("JPM", 300.0)] {
+        let (tabs, book) = all_tabs(&m);
+        for (i, (name, xml)) in tabs.iter().enumerate() {
+            for what in ["Print_Area", "Print_Titles"] {
+                assert!(book.contains(&format!("_xlnm.{what}\" localSheetId=\"{i}\"")), "{name} has no {what}");
+            }
+            let foot = xml.split("<oddFooter>").nth(1).unwrap().split("</oddFooter>").next().unwrap();
+            for code in ["&amp;F", "&amp;A", "&amp;P", "&amp;D"] {
+                assert!(foot.contains(code), "{name}: {foot}");
+            }
+            assert!(!xml.contains("hidden=\"1\""), "{name}");
+            // Excel ignores breaks where it fits a width.
+            assert!(!(xml.contains("<rowBreaks") && xml.contains("fitToPage")), "{name}");
+        }
+        // The first page of the Summary ends above the list of tabs.
+        let list = row_of(&mut open(&m, &m.start), "Summary", "Tabs");
+        assert!(tabs[0].1.contains(&format!("<brk id=\"{list}\"")));
+        assert_eq!(tabs.iter().find(|t| t.0 == "Forecast").unwrap().1.matches("outlineLevel=\"1\"").count(), 1, "the years behind the forecast fold as one");
+    }
+}
+
+#[test]
+fn a_dollar_sign_stands_on_the_first_line_of_money_and_on_totals_only() {
+    let m = common::build("KO", 93.59);
+    let bytes = m.to_xlsx(&m.start).unwrap();
+    let mut z = zip::ZipArchive::new(Cursor::new(bytes)).unwrap();
+    let mut read = |name: &str| {
+        let mut s = String::new();
+        z.by_name(name).unwrap().read_to_string(&mut s).unwrap();
+        s
+    };
+    let styles = read("xl/styles.xml");
+    let formats: std::collections::HashMap<&str, &str> = styles.split("<numFmt numFmtId=\"").skip(1).map(|x| (x.split('"').next().unwrap(), x.split("formatCode=\"").nth(1).unwrap().split('"').next().unwrap())).collect();
+    let used: Vec<&str> = styles.split("<cellXfs").nth(1).unwrap().split("<xf numFmtId=\"").skip(1).map(|x| x.split('"').next().unwrap()).collect();
+    let mut b = open(&m, &m.start);
+    let i = b.sheet_names().iter().position(|n| n == "Forecast").unwrap();
+    let xml = read(&format!("xl/worksheets/sheet{}.xml", i + 1));
+    let mut dollar = |label: &str| {
+        let cell = xml.split(&format!("<c r=\"F{}\" s=\"", row_of(&mut b, "Forecast", label) + 1)).nth(1).unwrap();
+        formats[used[cell.split('"').next().unwrap().parse::<usize>().unwrap()]].starts_with("$#,##0_)")
+    };
+    for (label, want) in [("Revenue", true), ("Cost of revenue", false), ("Operating income", true), ("Interest expense", false), ("Net income", true), ("Total assets", true), ("Inventory", false)] {
+        assert_eq!(dollar(label), want, "{label}");
+    }
 }

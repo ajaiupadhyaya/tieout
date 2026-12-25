@@ -3,17 +3,18 @@
 
 use std::collections::HashMap;
 
-use rust_xlsxwriter::{DataValidation, Format, FormatAlign, FormatBorder, Formula, Worksheet};
-use tieout_engine::{CellId, Kind, Unit};
+use rust_xlsxwriter::{Format, FormatAlign, FormatBorder, Formula, Worksheet};
+use tieout_engine::{CellId, Kind};
 
 use super::formula::{Spot, letters};
+use super::print::BESIDE;
 use super::place::{CASES, FIRST, HEAD, Places, stem};
-use super::{AMBER, DataTable, Export, ExportError, Ink, Look, color, held, live, plain, quiet, said, strong};
+use super::{AMBER, CHOSEN, DataTable, Export, ExportError, GREEN, Ink, Look, color, held, live, plain, quiet, said, strong};
 use crate::cases::Case;
 use crate::company::CompanyModel;
 use crate::layout::Style;
 
-/// The cell the reader sets, the case it leads to, its name, and the cell a table tries cases with.
+/// The case chosen on the Summary, the case that leads to, its name, and the cell a table tries cases with.
 const CHOICE: u32 = HEAD + 1;
 const LIVE: u32 = HEAD + 2;
 const NAME: u32 = HEAD + 3;
@@ -109,7 +110,7 @@ impl Export<'_> {
     /// One figure of one case: typed, so an assumption.
     fn case_cell(&mut self, w: &mut Worksheet, row: u32, col: u16, c: CellId, i: usize) -> Result<(), ExportError> {
         let unit = self.m.model.cell(c).unit;
-        let f = self.look(Look { unit, ink: Ink::Assumption, style: Style::Line, forecast: false, odd: false });
+        let f = self.look(Look { unit, ink: Ink::Assumption, style: Style::Line, forecast: false, odd: false, dollar: false });
         self.table_cell(w, row, col, held(unit, self.m.model.get(&self.cases[i].state, c)), &f)?;
         self.only_numbers(w, row, col, c)
     }
@@ -121,26 +122,30 @@ impl Export<'_> {
         (format!("{CASES}!B{row}"), format!("{CASES}!C{row}:{last}{row}"), format!("{CASES}!B{}", LIVE + 1))
     }
 
+    /// The name of a case, and a compared figure of it, as cells of the Cases tab.
+    pub(super) fn case_at(&self, i: usize, c: CellId) -> [Spot; 2] {
+        let line = self.m.compared().iter().position(|&x| x == c).expect("the value is compared") as u32;
+        [COMPARED, COMPARED + 2 + line].map(|row| Spot { sheet: self.layout.sheet, row, col: 2 + i as u16 })
+    }
+
     pub(super) fn choose(&mut self, w: &mut Worksheet) -> Result<(), ExportError> {
         let (m, cases, sheet) = (self.m, self.cases, self.layout.sheet);
         let n = cases.len() as u16;
         let last = letters(1 + n);
-        self.title(w, &format!("{CASES}: {}", m.name), "Choose the case every tab shows, change what each one assumes, and compare them. US$ and shares in millions, except per share")?;
+        self.title(w, &format!("{CASES}: {}", m.name), "Change what each one assumes, and compare them. US$ and shares in millions, except per share")?;
         w.set_column_width(0, 46)?;
         w.set_column_range_width(1, 30, 12.5)?;
         self.status(w, sheet)?;
+        self.back(w)?;
         let heading = strong().set_font_color(color(AMBER));
         let count = |f: Format| f.set_num_format("0_)");
         let trial = Spot { sheet, row: self.layout.trial, col: 1 };
 
         w.write_with_format(HEAD, 0, "The case on show", &heading)?;
         w.write_with_format(CHOICE, 0, "Case to show", &plain().set_indent(1))?;
-        let f = count(self.look(Look { unit: Unit::Switch, ink: Ink::Assumption, style: Style::Line, forecast: false, odd: false })).set_bold();
-        w.write_with_format(CHOICE, 1, (self.live + 1) as f64, &f)?;
-        let all: Vec<String> = (1..=n).map(|i| i.to_string()).collect();
-        let rule = DataValidation::new().allow_list_strings(&all)?.set_error_title("Choose a case by its number")?.set_error_message("The numbers are above the figures in the comparison below.")?;
-        w.add_data_validation(CHOICE, 1, CHOICE, 1, &rule)?;
-        w.write_with_format(CHOICE, 2, "Choose from the list. Every tab follows, and says which case it shows", &quiet().set_indent(1))?;
+        let link = count(plain()).set_font_color(color(GREEN)).set_bold();
+        w.write_with_format(CHOICE, 1, live(format!("{}!{}", self.names[0], CHOSEN.cell()), (self.live + 1) as f64), &link)?;
+        self.go(w, CHOICE, 2, 0, CHOSEN, "Chosen on the Summary, at the top. Every tab follows, and says which case it shows")?;
         w.write_with_format(LIVE, 0, "Case in use", &plain().set_indent(1))?;
         let (choice, trial_cell) = (format!("B{}", CHOICE + 1), trial.cell());
         w.write_with_format(LIVE, 1, live(format!("IF({trial_cell}>0,{trial_cell},{choice})"), (self.live + 1) as f64), &count(plain()))?;
@@ -199,7 +204,7 @@ impl Export<'_> {
         for (row, c) in self.layout.single.clone() {
             let cell = m.model.cell(c);
             w.write_with_format(row, 0, named(m, c), &plain().set_indent(1))?;
-            let f = self.look(Look { unit: cell.unit, ink: Ink::Formula, style: Style::Line, forecast: false, odd: false });
+            let f = self.look(Look { unit: cell.unit, ink: Ink::Formula, style: Style::Line, forecast: false, odd: false, dollar: false });
             w.write_with_format(row, 1, live(format!("INDEX(C{0}:{last}{0},{pick})", row + 1), held(cell.unit, self.get(c))), &f)?;
             for i in 0..n {
                 self.case_cell(w, row, 2 + i, c, i as usize)?;
@@ -217,7 +222,7 @@ impl Export<'_> {
             for i in 0..n {
                 same(w, top + 2 + u32::from(i), 0, i, &plain().set_indent(1))?;
             }
-            let f = self.look(Look { unit: cell.unit, ink: Ink::Formula, style: Style::Total, forecast: true, odd: false });
+            let f = self.look(Look { unit: cell.unit, ink: Ink::Formula, style: Style::Total, forecast: true, odd: false, dollar: false });
             for &(col, c) in &cells {
                 let l = letters(col);
                 let text = format!("INDEX({l}{}:{l}{},{pick})", top + 3, top + 2 + u32::from(n));
@@ -226,7 +231,7 @@ impl Export<'_> {
                     self.case_cell(w, top + 2 + u32::from(i), col, c, i as usize)?;
                 }
             }
-            let beside = self.places.ruler.len() as u16 + 1;
+            let beside = (self.places.ruler.len() as u16 + 1).max(BESIDE);
             match self.case_words(&cells) {
                 Some(words) => w.write_with_format(top + 1, beside, words, &quiet().set_font_color(color(AMBER)).set_indent(1))?,
                 None => w.write_with_format(top + 1, beside, cell.note.as_str(), &quiet().set_indent(1))?,
@@ -237,7 +242,18 @@ impl Export<'_> {
         title(w, row, "Where the cases come from")?;
         for (i, case) in (0u16..).zip(cases) {
             same(w, row + 1 + u32::from(i), 0, i, &plain().set_indent(1))?;
-            w.write_with_format(row + 1 + u32::from(i), 1, case.about.as_str(), &quiet())?;
+            let at = row + 1 + u32::from(i);
+            w.merge_range(at, 1, at, BESIDE - 1, &case.about, &quiet().set_text_wrap().set_align(FormatAlign::Top))?;
+            let lines = (case.about.chars().count() / 150 + 1) as f64;
+            if lines > 1.0 {
+                w.set_row_height(at, 13.5 * lines)?;
+                self.papers[sheet].heights.insert(at, 13.5 * lines);
+            }
+        }
+        let p = &mut self.papers[sheet];
+        p.holds(trial.row, BESIDE - 1);
+        for at in [COMPARED, self.layout.assumed, row].into_iter().chain(self.layout.yearly.iter().map(|y| y.0)) {
+            p.table(at);
         }
         self.zero(w, trial, "Tried by Excel while it fills the comparison. Leave at zero")?;
         w.set_freeze_panes(HEAD, 1)?;

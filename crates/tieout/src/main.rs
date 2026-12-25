@@ -30,7 +30,8 @@ Tieout: company models that trace every figure to its filing.
   tieout simulate TICKER [TRIALS]  print the spread of values over random futures
   tieout options TICKER            print what being able to expand, close or wait is worth
   tieout hindcast TICKER           print how far default forecasts made from past reports missed
-  tieout export TICKER [FILE]      write an Excel workbook with live formulas
+  tieout export TICKER [FILE [TARGET]]
+                                   write an Excel workbook with live formulas, with a merger if there is a target
   tieout contact [NAME EMAIL]      show or set how you introduce yourself to SEC
   tieout contact --forget          delete it
 
@@ -68,8 +69,9 @@ fn main() -> ExitCode {
     let result = match words[..] {
         ["statements", t] => open(&library, t).and_then(|o| statements(&o, json)),
         ["dcf", t] => open(&library, t).and_then(|o| dcf(&o, json)),
-        ["export", t] => open(&library, t).and_then(|o| export(&library, &o, None)),
-        ["export", t, file] => open(&library, t).and_then(|o| export(&library, &o, Some(file.into()))),
+        ["export", t] => open(&library, t).and_then(|o| export(&library, &o, None, None)),
+        ["export", t, file] => open(&library, t).and_then(|o| export(&library, &o, Some(file.into()), None)),
+        ["export", t, file, target] => open(&library, t).and_then(|o| export(&library, &o, Some(file.into()), Some(target))),
         ["comps", t, ref peers @ ..] => open(&library, t).and_then(|o| deal(&library, o, SheetId::Peers, peers, json)),
         ["lbo", t] => open(&library, t).and_then(|o| deal(&library, o, SheetId::Buyout, &[], json)),
         ["merger", t] => open(&library, t).and_then(|o| deal(&library, o, SheetId::Merger, &[], json)),
@@ -433,18 +435,27 @@ fn deal(library: &Library, o: Opened, id: SheetId, others: &[&str], as_json: boo
     say(&out)
 }
 
-fn export(library: &Library, o: &Opened, file: Option<PathBuf>) -> Result<(), String> {
+fn export(library: &Library, o: &Opened, file: Option<PathBuf>, target: Option<&str>) -> Result<(), String> {
     let Some(m) = o.subject.valued() else { return Err(format!("{} has no model to export", o.company.name)) };
     let path = file.unwrap_or_else(|| format!("{}-{}.xlsx", m.ticker.replace(|c: char| !c.is_ascii_alphanumeric(), "-"), m.price_date).into());
     let taken = || format!("{} already exists. Give another name: tieout export {} FILE", path.display(), m.ticker);
     if path.exists() {
         return Err(taken());
     }
+    let target = match target.map(|t| t.to_uppercase().replace('.', "-")) {
+        Some(_) if m.is_bank() => return Err(format!("{} is a bank, and has no merger to show", m.name)),
+        Some(t) if t == m.ticker => return Err(format!("{t} cannot buy itself")),
+        Some(t) => {
+            let (mut found, failed) = library.parties(std::slice::from_ref(&t));
+            Some(found.pop().ok_or_else(|| failed.first().cloned().unwrap_or(format!("{t} could not be opened")))?)
+        }
+        None => None,
+    };
     let (peers, failed) = library.parties(&proposed(library, o, m));
     for e in failed {
         eprintln!("tieout: left out a peer. {e}");
     }
-    let full = CompanyModel::build(&o.company, &o.statements, &o.market, &Options { peers, ..Default::default() }).map_err(|e| e.to_string())?;
+    let full = CompanyModel::build(&o.company, &o.statements, &o.market, &Options { peers, target, ..Default::default() }).map_err(|e| e.to_string())?;
     let bytes = full.to_xlsx(&full.start).map_err(|e| e.to_string())?;
     let mut f = std::fs::File::create_new(&path).map_err(|e| match e.kind() {
         std::io::ErrorKind::AlreadyExists => taken(),

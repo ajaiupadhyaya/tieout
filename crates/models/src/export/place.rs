@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use tieout_engine::{CellId, Kind, Model};
 
 use super::formula::Spot;
+use super::print::BESIDE;
 use crate::company::Book;
 use crate::layout::{FLOWS, RISK_OF_PEERS, Sheet, SheetId, Style};
 use crate::rest::Rest;
@@ -61,6 +62,9 @@ pub const CASES: &str = "Cases";
 /// How often a loop is worked through. Eleven is the most any test company needs, stressed or not,
 /// for a further pass to change nothing.
 pub const PASSES: usize = 12;
+
+/// Rows under one line of years before the next part of the table names them again.
+const AGAIN: u32 = 25;
 
 /// Loops of one kind, one for each year, written out pass by pass.
 pub struct Group {
@@ -234,11 +238,19 @@ fn page(s: &Sheet, ruler: &[String]) -> Page {
         let single = i < list || r.cells.len() == 1 && s.columns.len() > 1;
         if r.style == Style::Heading && !(i == 0 || i == list) {
             at += 1;
+            // A long table below single figures names its years again, on the screen and on paper.
+            // One that has the tab to itself keeps them in sight.
+            if let Some(last) = heads.last().filter(|h| timed && list > 0 && i > list && at > h.row + AGAIN) {
+                let names = last.names.clone();
+                heads.push(Head { row: at, title: String::new(), names, wrap: false });
+            }
         }
         let cells: Vec<_> = r.cells.iter().enumerate().filter_map(|(j, c)| c.map(|c| (if single { 1 } else { at_col(j) }, c))).collect();
         let last = cells.last().map(|x| x.1);
         let beside = match (single, timed) {
             (true, _) => 2,
+            // Out of the way of what is printed, unless the tab has nothing but years.
+            (_, true) if list > 0 => (ruler.len() as u16 + 1).max(BESIDE),
             (_, true) => ruler.len() as u16 + 1,
             _ => s.columns.len() as u16 + 1,
         };
@@ -264,7 +276,8 @@ fn groups(m: &Model, ruler: &[String], rest: Option<&Rest>) -> (Vec<Group>, Hash
             None => out.push(Group { lines: vec![(kind.to_string(), true)], loops: vec![(col, cells)], top: 0 }),
         }
     }
-    let (mut members, mut top) = (HashMap::new(), HEAD);
+    // The years stand once, above every pass.
+    let (mut members, mut top) = (HashMap::new(), HEAD + 1);
     for (i, g) in out.iter_mut().enumerate() {
         // The fullest year gives the order of the lines. What only another year has comes after.
         let mut lines: Vec<(String, bool)> = vec![];
@@ -368,7 +381,7 @@ fn workings(b: &Book, home: &HashMap<CellId, Spot>, ruler: &[String]) -> Page {
         let name = |p: usize| if which == 0 { ruler[p].clone() } else { filed[p].to_string() };
         let names = used.iter().map(|&p| (col(p), name(p), which == 0 && name(p).ends_with('E'))).collect();
         start(&mut page, if which == 0 { "By year" } else { "Older years and part years" }, names, false);
-        let beside = used.len() as u16 + 1;
+        let beside = (used.len() as u16 + 1).max(BESIDE);
         let actual = if which == 0 { ruler.iter().filter(|r| !r.ends_with('E')).count() as u16 } else { u16::MAX };
         for (_, mut cells) in lines {
             cells.sort_by_key(|x| x.0);

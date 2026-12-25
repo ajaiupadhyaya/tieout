@@ -52,6 +52,8 @@ fn mistakes_get_one_clear_line_and_a_failing_status() {
         (&["KO", "PEP"], "more than one"),
         (&["KO"], "needs a terminal"),
         (&["export", "WMT"], "offline"),
+        (&["export", "KO", "ko.xlsx", "KO"], "itself"),
+        (&["export", "KO", "ko.xlsx", "JPM"], "bank"),
         (&["lbo", "JPM"], "is a bank"),
         (&["credit", "JPM"], "is a bank"),
         (&["simulate", "KO", "many"], "number of trials"),
@@ -147,4 +149,16 @@ fn an_exported_workbook_has_the_peers_the_app_would_propose() {
     assert!(names.iter().any(|n| n.contains("PEP")), "{names:?}");
     // A bank has none, and is written all the same.
     assert!(run("export-bank", &["export", "JPM"]).status.success());
+}
+
+#[test]
+fn an_export_with_a_target_has_the_merger_on_its_summary() {
+    use calamine::Reader;
+    let mut c = command("export-target", &["export", "DAL", "dal.xlsx", "UAL"]);
+    let o = c.output().unwrap();
+    assert!(o.status.success(), "{}", text(&o.stderr));
+    let mut book: calamine::Xlsx<_> = calamine::open_workbook(c.get_current_dir().unwrap().join("dal.xlsx")).unwrap();
+    assert!(book.sheet_names().iter().any(|n| n == "Merger"));
+    let summary = book.worksheet_range("Summary").unwrap();
+    assert!(summary.used_cells().any(|c| c.2.to_string().starts_with("Merger: paid with")));
 }
