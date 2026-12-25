@@ -19,6 +19,8 @@ pub enum Down {
     Lever(Axis),
     /// A year for each row, and the figure for that year.
     Years(Vec<(String, CellId)>),
+    /// Several figures of the model, each with a short name.
+    Lines(Vec<(String, CellId)>),
 }
 
 #[derive(Clone)]
@@ -26,7 +28,7 @@ pub struct Grid {
     /// The screen it belongs to.
     pub sheet: SheetId,
     pub title: String,
-    /// The figure shown. The middle of the table is this figure as it stands; by year, the last row's middle is.
+    /// The figure shown. The middle of the table is this figure as it stands; otherwise the last row's middle is.
     pub result: CellId,
     pub down: Down,
     pub over: Axis,
@@ -40,6 +42,25 @@ fn by(step: f64) -> [f64; 5] {
 fn round_down(x: f64) -> f64 {
     let unit = 10f64.powf(x.log10().floor());
     [5.0, 2.0, 1.0].into_iter().map(|k| k * unit).find(|y| *y <= x).unwrap_or(unit)
+}
+
+impl Grid {
+    /// The figure a row shows.
+    pub fn shows(&self, row: usize) -> CellId {
+        match &self.down {
+            Down::Lever(_) => self.result,
+            Down::Years(y) | Down::Lines(y) => y[row].1,
+        }
+    }
+
+    /// Whether a cell is marked as the figure as it stands.
+    pub fn stands(&self, row: usize, col: usize) -> bool {
+        col == 2 && match &self.down {
+            Down::Lever(_) => row == 2,
+            Down::Years(y) => row + 1 == y.len(),
+            Down::Lines(_) => true,
+        }
+    }
 }
 
 impl CompanyModel {
@@ -76,6 +97,16 @@ impl CompanyModel {
             let years = self.by_year("Accretion");
             let mut ends = vec![years.first(), years.last()];
             ends.dedup_by_key(|y| y.map(|y| y.1));
+            // What every price would mean, line by line.
+            let wide = Axis { lever: premium, steps: by(0.1) };
+            let mut lines = |title: String, of: &[(&str, Option<CellId>)]| {
+                let rows: Vec<(String, CellId)> = of.iter().filter_map(|(name, c)| c.map(|c| (name.to_string(), c))).collect();
+                let Some(last) = rows.last() else { return };
+                out.push(Grid { sheet: SheetId::Merger, title, result: last.1, down: Down::Lines(rows), over: wide.clone() });
+            };
+            let target = self.bought.as_deref().unwrap_or_default();
+            lines(format!("What {target} costs: each figure × premium"), &[("A share", find("DealPrice")), ("Shares", find("DealEquity")), ("With debt", find("DealEnterprise")), ("÷ EBITDA", find("DealMultiple")), ("÷ profit", find("DealPe"))]);
+            lines(format!("What {}'s holders give: each figure × premium", self.ticker), &[("Shares", find("NewShares")), ("Ratio", find("ExchangeRatio")), ("Given up", find("TargetHolders")), ("Leverage", find("DealLeverage")), ("EPS", years.first().map(|y| y.1))]);
             let premium = Axis { lever: premium, steps: by(0.05) };
             for (what, over) in [("paid in stock", Axis { lever: stock, steps: by(0.25) }), ("yearly savings", Axis { lever: savings, steps: by(self.savings_step()) })] {
                 for (year, result) in ends.iter().flatten() {
@@ -117,7 +148,7 @@ impl CompanyModel {
         let over = (g.over.lever, &g.over.steps[..]);
         match &g.down {
             Down::Lever(a) => self.across(s, (a.lever, &a.steps), over, &[g.result]).remove(0),
-            Down::Years(y) => {
+            Down::Years(y) | Down::Lines(y) => {
                 let of: Vec<CellId> = y.iter().map(|y| y.1).collect();
                 // The rows are figures of one run, so nothing moves from row to row.
                 self.across(s, (g.over.lever, &[0.0]), over, &of).into_iter().map(|mut rows| rows.remove(0)).collect()

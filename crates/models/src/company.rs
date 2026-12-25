@@ -9,6 +9,7 @@ use tieout_engine::{BuildError, Builder, CellId, Expr, Meta, Model, State, Unit}
 use crate::credit::Downturn;
 use crate::layout::{self, Sheet};
 use crate::party::Party;
+use crate::rest::Rest;
 
 #[derive(Clone, Debug, Default)]
 pub struct Options {
@@ -77,6 +78,8 @@ pub struct Book {
     pub sheets: Vec<Sheet>,
     /// Things a careful reader should know before trusting the result.
     pub warnings: Vec<String>,
+    /// The first forecast year in its two parts, if some of it is reported and kept as it is.
+    pub rest: Option<Rest>,
 }
 
 impl Book {
@@ -92,10 +95,10 @@ impl Book {
         let mut w = Work::new(c, s, &market);
         w.warn_about(c);
         w.history();
-        Book::finish(w, c, &[], &[], &[], &[], None, None)
+        Book::finish(w, c, &[], (&[], &[], &[], None, None), None)
     }
 
-    fn finish(w: Work, c: &Company, forecast: &[String], peers: &[Party], buyout: &[String], merger: &[String], credit: Option<&[String]>, target: Option<&str>) -> Result<Book, ModelError> {
+    fn finish(w: Work, c: &Company, forecast: &[String], (peers, buyout, merger, credit, target): Deals, rest: Option<Rest>) -> Result<Book, ModelError> {
         let s = w.s;
         let model = w.b.build().map_err(ModelError::Build)?;
         let actual: Vec<String> = s.annual().map(|c| s.column(c).label.clone()).collect();
@@ -108,8 +111,9 @@ impl Book {
             ticker: w.ticker.clone(),
             last_actual: actual.last().unwrap().clone(),
             sources: w.sources,
-            sheets: layout::sheets(&model, &actual, &interim, forecast, &w.ticker, peers, buyout, merger, credit, target),
+            sheets: layout::sheets(&model, &actual, &interim, forecast, &w.ticker, peers, buyout, merger, credit, target, rest.as_ref()),
             warnings: w.warnings,
+            rest,
             model,
         })
     }
@@ -134,8 +138,12 @@ pub struct CompanyModel {
     pub(crate) downturn: Downturn,
     /// Unvested awards, and options with their average strike, where usable.
     pub(crate) awards: (Option<f64>, Option<(f64, f64)>),
+    /// The company a merger buys.
+    pub(crate) bought: Option<String>,
     /// Interest cover, rating and default spread, lowest first.
     pub(crate) ratings: Vec<(f64, String, f64)>,
+    /// What the filings say about themselves.
+    pub(crate) proofs: Vec<crate::checks::Check>,
 }
 
 impl std::ops::Deref for CompanyModel {
@@ -177,10 +185,10 @@ impl CompanyModel {
         let buyout = w.buyout(&capital, &plan);
         let merger = o.target.as_ref().map(|t| w.merger(t, &plan)).unwrap_or_default();
         let varied = w.risk(capital.price);
-        w.earnings(capital.price, "NetIncome", &plan.labels);
+        w.earnings("NetIncome", &plan.labels);
         w.options(&capital, &plan.labels);
         let seen = (&o.peers[..], &buyout[..], &merger[..], credit.as_deref(), o.target.as_ref().map(|t| t.ticker.as_str()));
-        Self::done(w, c, keys, plan.labels, varied, seen)
+        Self::done(w, c, keys, (plan.labels, plan.rest), varied, seen)
     }
 
     fn bank(mut w: Work, c: &Company, o: &Options) -> Result<CompanyModel, ModelError> {
@@ -189,11 +197,11 @@ impl CompanyModel {
         let keys = w.bank_value(&capital, &plan);
         w.year_range();
         let varied = w.risk(capital.market.price);
-        w.earnings(capital.market.price, "CommonIncome", &plan.labels);
-        Self::done(w, c, keys, plan.labels, varied, (&[], &[], &[], None, None))
+        w.earnings("CommonIncome", &plan.labels);
+        Self::done(w, c, keys, (plan.labels, plan.rest), varied, (&[], &[], &[], None, None))
     }
 
-    fn done(w: Work, c: &Company, keys: Keys, labels: Vec<String>, (volatility, measured): ((f64, f64), String), (peers, buyout, merger, credit, target): Deals) -> Result<CompanyModel, ModelError> {
+    fn done(w: Work, c: &Company, keys: Keys, (labels, rest): (Vec<String>, Option<Rest>), (volatility, measured): ((f64, f64), String), deals: Deals) -> Result<CompanyModel, ModelError> {
         let (s, market) = (w.s, w.market);
         let (unvested, options) = w.awards();
         let past = |c: Option<CellId>| Some(c.and_then(|c| w.number(c))?);
@@ -201,8 +209,9 @@ impl CompanyModel {
         let balance = (w.label(w.balance), s.column(w.balance).end);
         let price_date = w.price_date;
         let downturn = w.downturn(&labels);
+        let proofs = crate::checks::proofs(&w);
         Ok(CompanyModel {
-            book: Book::finish(w, c, &labels, peers, buyout, merger, credit, target)?,
+            book: Book::finish(w, c, &labels, deals, rest)?,
             keys,
             forecast_labels: labels,
             price_date,
@@ -212,7 +221,9 @@ impl CompanyModel {
             measured,
             downturn,
             awards,
+            bought: deals.4.map(String::from),
             ratings: market.spreads.as_ref().map_or(vec![], |t| t.value.rows.clone()),
+            proofs,
         })
     }
 
@@ -309,9 +320,8 @@ impl<'a> Work<'a> {
     }
 
     /// Profit a share in every forecast year, on the shares there are today.
-    fn earnings(&mut self, price: CellId, profit: &str, years: &[String]) {
-        let count = self.shares_at(price);
-        let count = self.formula("SharesNow", None, "Shares, at today's price", Unit::Shares, "outstanding, unvested awards and in-the-money options; held flat, so buybacks add nothing to earnings per share", count);
+    fn earnings(&mut self, profit: &str, years: &[String]) {
+        let count = self.cells["SharesNow"];
         for p in years {
             let e = self.find(profit, p).expect("every forecast year has a profit") / count;
             self.formula("EarningsPerShare", Some(p), "Earnings per share", Unit::PerShare, "on today's shares, held flat", e);
@@ -341,7 +351,7 @@ impl<'a> Work<'a> {
         let lines: &[Line] = if self.s.template == Template::Bank {
             &[Goodwill, Intangibles, Loans, Deposits, PreferredEquity, TemporaryEquity, MinorityEquity]
         } else {
-            &[Cash, ShortInvestments, LongInvestments, ShortDebt, LongDebt, FinanceLeases, TemporaryEquity, MinorityEquity]
+            &[Cash, ShortInvestments, LongInvestments, Ppe, Goodwill, Intangibles, Trademarks, Payables, ShortDebt, LongDebt, FinanceLeases, TemporaryEquity, MinorityEquity]
         };
         for &l in lines {
             let Some(old) = self.line(l, &year).filter(|_| self.line(l, &bs).is_none()) else { continue };

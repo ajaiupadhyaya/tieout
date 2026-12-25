@@ -85,19 +85,38 @@ pub(crate) fn peers(app: &mut App, p: &mut Pen, r: Rect) -> Hits {
     let Some(sheet) = app.current().cloned() else { return vec![] };
     let mut cur = app.cursor();
     let label = if r.width >= 130 { 34 } else { 26 };
-    // Market values need more room than multiples.
-    let need = |i: usize| if i < 2 { 11 } else { 8 };
-    let extra = (r.width - label).saturating_sub((0..12).map(need).sum()) / 12;
-    let wide = |i: usize| need(i) + extra.min(3);
-    let fits = |from: usize| {
-        let mut x = r.x + label;
-        (from..12).map_while(|i| { let at = x; x += wide(i); (x <= r.right()).then_some((i, at, wide(i))) }).collect::<Vec<_>>()
+    // Each part of the screen has columns of its own, as wide as its figures need.
+    let mut starts: Vec<usize> = (0..sheet.rows.len()).filter(|&i| i == 0 || !sheet.rows[i].names.is_empty()).collect();
+    starts.push(sheet.rows.len());
+    let part_of = |row: usize| starts.partition_point(|&s| s <= row).clamp(1, starts.len() - 1) - 1;
+    let widths: Vec<Vec<u16>> = {
+        let Some(d) = app.desk.as_ref() else { return vec![] };
+        let m = &d.book().model;
+        let figure = |c: tieout_engine::CellId| crate::format::grid(m.cell(c).unit, d.get(c)).trim_end_matches(')').chars().count() as u16 + 2;
+        starts
+            .windows(2)
+            .map(|w| {
+                let rows = &sheet.rows[w[0]..w[1]];
+                let n = rows.iter().map(|r| r.cells.len()).max().unwrap_or(0).max(1);
+                let mut need: Vec<u16> = (0..n).map(|j| rows.iter().filter(|r| r.cells.len() > 1).filter_map(|r| r.cells.get(j).copied().flatten()).map(figure).max().unwrap_or(0).max(8)).collect();
+                let extra = (r.width - label).saturating_sub(need.iter().sum()) / n as u16;
+                need.iter_mut().for_each(|w| *w += extra.min(3));
+                need
+            })
+            .collect()
     };
+    let fits = |part: usize, from: usize| {
+        let mut x = r.x + label;
+        widths[part].iter().copied().enumerate().skip(from).map_while(|(i, w)| { let at = x; x += w; (x <= r.right()).then_some((i, at, w)) }).collect::<Vec<_>>()
+    };
+    let mine = part_of(cur.row);
+    let n = widths[mine].len();
+    cur.col = cur.col.min(n - 1);
     cur.left = cur.left.min(cur.col);
-    while !fits(cur.left).iter().any(|c| c.0 == cur.col) {
+    while !fits(mine, cur.left).iter().any(|c| c.0 == cur.col) {
         cur.left += 1;
     }
-    while cur.left > 0 && fits(cur.left - 1).len() == 12 - (cur.left - 1) {
+    while cur.left > 0 && fits(mine, cur.left - 1).len() == n - (cur.left - 1) {
         cur.left -= 1;
     }
     let head = r.y + TOP;
@@ -130,26 +149,40 @@ pub(crate) fn peers(app: &mut App, p: &mut Pen, r: Rect) -> Hits {
     top(app, p, r, SIDE, &price_options(mid), k.cell("CompsMid.EvEbitdaAhead"), &format!("per share at peers' EV ÷ EBITDA, {ahead}"), line);
     scatter(&k, p, Rect { x: r.x + SIDE, y: r.y, width: r.width - SIDE, height: 6 }, &ahead);
 
-    let cols = fits(cur.left);
-    let names = ["Market", "EV", "Growth", "Margin", "Revenue", "EBITDA", "EBIT", "P/E", "Revenue", "EBITDA", "EBIT", "P/E"];
-    for (from, name) in [(4, "EV ÷ …, LTM".to_string()), (8, format!("EV ÷ …, {ahead}"))] {
+    // Only the part with the cursor moves sideways.
+    let from = |part: usize| if part == mine { cur.left } else { 0 };
+    let on_top = part_of(cur.top);
+    let cols = fits(on_top, from(on_top));
+    // The headings that stay in place are those of the part that the first row on screen belongs to.
+    let first = ["Market", "EV", "Growth", "Margin", "Revenue", "EBITDA", "EBIT", "P/E", "Revenue", "EBITDA", "EBIT", "P/E"];
+    let part = sheet.rows[..=cur.top.min(sheet.rows.len() - 1)].iter().rfind(|r| !r.names.is_empty());
+    let names: Vec<&str> = part.map_or(first.to_vec(), |r| r.names.iter().map(|n| n.0.as_str()).collect());
+    if let Some(r0) = part {
+        p.heading(r.x + 1, head, label - 2, &r0.label);
+    }
+    for (from, name) in [(4, "EV ÷ …, LTM".to_string()), (8, format!("EV ÷ …, {ahead}"))].into_iter().filter(|_| part.is_none()) {
         if let Some(first) = cols.iter().find(|c| c.0 >= from && c.0 < from + 4) {
             let w: u16 = cols.iter().filter(|c| c.0 >= from && c.0 < from + 4).map(|c| c.2).sum();
             p.put(first.1 + 1, head, w - 1, &format!("{name} {}", "─".repeat(40)).chars().take(w as usize - 2).collect::<String>(), t.quiet());
         }
     }
     for &(i, x, w) in &cols {
-        let style = if i == cur.col { t.accent().add_modifier(Modifier::BOLD) } else { t.quiet() };
-        p.right(x, head + 1, w, &format!("{} ", names[i]), style);
+        let style = if i == cur.col && on_top == mine { t.accent().add_modifier(Modifier::BOLD) } else { t.quiet() };
+        p.right(x, head + 1, w, &format!("{} ", names.get(i).unwrap_or(&"")), style);
     }
-    if cur.left > 0 {
+    if from(on_top) > 0 {
         p.put(r.x + label - 1, head + 1, 1, "‹", t.accent());
     }
-    if cols.last().is_some_and(|c| c.0 < 11) {
+    if cols.last().is_some_and(|c| c.0 + 1 < widths[on_top].len()) {
         p.put(r.right() - 1, head + 2, 1, "›", t.accent());
     }
     p.rule(r.x, head + 2, r.width - 1);
-    body(app, p, Rect { y: head + 3, height: room as u16, ..r }, &sheet.rows, cur.top..sheet.rows.len(), label, &cols, cur, &mut hits);
+    let last = (cur.top + room).min(sheet.rows.len());
+    for part in on_top..=part_of(last - 1) {
+        let rows = cur.top.max(starts[part])..last.min(starts[part + 1]);
+        let at = Rect { y: head + 3 + (rows.start - cur.top) as u16, height: rows.len() as u16, ..r };
+        body(app, p, at, &sheet.rows, rows, label, &fits(part, from(part)), cur, &mut hits);
+    }
     hits
 }
 
@@ -337,7 +370,7 @@ fn shortfall(k: &Look, years: &[String]) -> Option<String> {
     }
     let first = |key: &str, bad: fn(f64) -> bool| years[1..].iter().find(|y| bad(k.get(&format!("{key}.{y}"))));
     if let Some(y) = first("FundingGap", |x| x > 0.0) {
-        return Some(format!("In {y} cash runs short by {} more than the revolver lends", k.say(&format!("FundingGap.{y}"))));
+        return Some(format!("From {y} the revolver is full and new money is needed, {} at most. The return holds only if someone puts it in", k.say("MoneyShort")));
     }
     let breaks: Vec<String> = [("LeverageRoom", "debt ÷ EBITDA"), ("CoverageRoom", "interest cover")]
         .iter()
@@ -496,7 +529,7 @@ pub(crate) fn range(app: &mut App, p: &mut Pen, r: Rect) -> Hits {
         if step > 1 && y + 1 < r.bottom() {
             // Nothing but the line at today's price stands under the bars.
             let room = if price.is_finite() { at(price).saturating_sub(r.x + 3) } else { r.width - 3 };
-            p.put(r.x + 2, y + 1, room.max(label), x.note, t.quiet());
+            p.put(r.x + 2, y + 1, room.max(label), &x.note, t.quiet());
         }
         hits.push((Rect { x: r.x, y, width: r.width, height: step }, Hit::Cell(i, 0)));
         if !x.low.is_finite() || !x.high.is_finite() {

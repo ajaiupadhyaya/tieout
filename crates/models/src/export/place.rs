@@ -6,7 +6,8 @@ use tieout_engine::{CellId, Kind, Model};
 
 use super::formula::Spot;
 use crate::company::Book;
-use crate::layout::{SheetId, Style};
+use crate::layout::{FLOWS, RISK_OF_PEERS, Sheet, SheetId, Style};
+use crate::rest::Rest;
 
 /// Which way the formulas of a table run.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -131,7 +132,11 @@ pub fn stem(key: &str) -> &str {
 pub fn place(b: &Book) -> Places {
     let ruler = ruler(b);
     let cases = Page { id: None, name: CASES, heads: vec![], rows: vec![], end: HEAD };
-    let mut pages: Vec<Page> = std::iter::once(cases).chain(b.sheets.iter().filter(|s| !s.rows.is_empty()).map(|s| page(s, &ruler))).collect();
+    let mut sheets = b.sheets.clone();
+    // A page of paper has room for what the screen shows one key away.
+    bring(&mut sheets, FLOWS, SheetId::Forecast, SheetId::Value);
+    bring(&mut sheets, RISK_OF_PEERS, SheetId::Peers, SheetId::Capital);
+    let mut pages: Vec<Page> = std::iter::once(cases).chain(sheets.iter().filter(|s| !s.rows.is_empty()).map(|s| page(s, &ruler))).collect();
     let mut home = HashMap::new();
     // An assumption belongs with the levers if it is one of them. All else is where it is first shown.
     let levers = pages.iter().position(|p| p.id == Some(SheetId::Value));
@@ -144,7 +149,7 @@ pub fn place(b: &Book) -> Places {
             }
         }
     }
-    let (groups, members, end) = groups(&b.model, &ruler);
+    let (groups, members, end) = groups(&b.model, &ruler, b.rest.as_ref());
     if !groups.is_empty() {
         pages.push(Page { id: None, name: INTEREST, heads: vec![], rows: vec![], end });
     }
@@ -176,7 +181,7 @@ pub fn place(b: &Book) -> Places {
 /// The years of the forecast, and any later one that another tab adds.
 fn ruler(b: &Book) -> Vec<String> {
     let mut out: Vec<String> = vec![];
-    let timed = b.sheets.iter().filter(|s| !matches!(s.id, SheetId::Filings | SheetId::Peers | SheetId::Range));
+    let timed = b.sheets.iter().filter(|s| !matches!(s.id, SheetId::Filings | SheetId::Stub | SheetId::Peers | SheetId::Range));
     let (first, rest): (Vec<_>, Vec<_>) = timed.partition(|s| s.id == SheetId::Forecast);
     for c in first.into_iter().chain(rest).flat_map(|s| &s.columns) {
         if !out.contains(c) {
@@ -186,10 +191,25 @@ fn ruler(b: &Book) -> Vec<String> {
     out
 }
 
-fn page(s: &crate::layout::Sheet, ruler: &[String]) -> Page {
-    let timed = !matches!(s.id, SheetId::Filings | SheetId::Peers | SheetId::Range);
+/// Moves the part under a heading to the end of another tab, with its columns.
+fn bring(sheets: &mut [Sheet], heading: &str, from: SheetId, to: SheetId) {
+    let find = |id| sheets.iter().position(|s: &Sheet| s.id == id);
+    let Some((from, to)) = find(from).zip(find(to)) else { return };
+    let s = &mut sheets[from];
+    let Some(start) = s.rows.iter().position(|r| r.style == Style::Heading && r.label == heading) else { return };
+    let end = s.rows[start + 1..].iter().position(|r| r.style == Style::Heading).map_or(s.rows.len(), |n| start + 1 + n);
+    let mut rows: Vec<_> = s.rows.drain(start..end).collect();
+    let names = std::mem::take(&mut rows[0].names);
+    let (columns, actual) = if names.is_empty() { (s.columns.clone(), s.actual) } else { (names.into_iter().map(|n| n.1).collect(), usize::MAX) };
+    let s = &mut sheets[to];
+    (s.terms, s.columns, s.actual) = (s.rows.len(), columns, actual);
+    s.rows.extend(rows);
+}
+
+fn page(s: &Sheet, ruler: &[String]) -> Page {
+    let timed = !matches!(s.id, SheetId::Filings | SheetId::Stub | SheetId::Peers | SheetId::Range) && s.columns.iter().all(|c| ruler.contains(c));
     let at_col = |j: usize| if timed { ruler.iter().position(|r| *r == s.columns[j]).expect("every year is on the ruler") as u16 + 1 } else { j as u16 + 1 };
-    let table = if matches!(s.id, SheetId::Peers | SheetId::Range) { Table::Down } else { Table::Years };
+    let table = if !timed && s.id != SheetId::Filings { Table::Down } else { Table::Years };
     let actual = if s.actual == 0 { 0 } else { at_col(s.actual.min(s.columns.len()).max(1) - 1) };
     let mut heads = vec![];
     let mut rows: Vec<Row> = vec![];
@@ -205,8 +225,11 @@ fn page(s: &crate::layout::Sheet, ruler: &[String]) -> Page {
                 at += 2;
             }
             let names = s.columns.iter().enumerate().map(|(j, c)| (at_col(j), c.clone(), j >= s.actual)).collect();
-            heads.push(Head { row: at, title: String::new(), names, wrap: s.id == SheetId::Peers });
+            heads.push(Head { row: at, title: String::new(), names, wrap: table == Table::Down && s.id != SheetId::Range });
             at += 1;
+        }
+        if !r.names.is_empty() {
+            heads.push(Head { row: at + 1, title: String::new(), names: r.names.iter().enumerate().map(|(j, n)| (at_col(j), n.1.clone(), false)).collect(), wrap: true });
         }
         let single = i < list || r.cells.len() == 1 && s.columns.len() > 1;
         if r.style == Style::Heading && !(i == 0 || i == list) {
@@ -228,11 +251,13 @@ fn page(s: &crate::layout::Sheet, ruler: &[String]) -> Page {
 }
 
 /// The loops of the model by kind, and the end of the tab they are written out on.
-fn groups(m: &Model, ruler: &[String]) -> (Vec<Group>, HashMap<CellId, Member>, u32) {
+fn groups(m: &Model, ruler: &[String], rest: Option<&Rest>) -> (Vec<Group>, HashMap<CellId, Member>, u32) {
     let mut out: Vec<Group> = vec![];
     for cells in m.loops() {
         let closing = cells.iter().find(|&&c| m.cell(c).loop_start().is_some()).expect("a loop has a cell that closes it");
-        let (kind, year) = (stem(&m.cell(*closing).key), m.cell(*closing).period.as_deref());
+        // The months left of a year that is partly reported stand under that year.
+        let period = m.cell(*closing).period.as_deref();
+        let (kind, year) = (stem(&m.cell(*closing).key), rest.filter(|r| period == Some(&r.left)).map_or(period, |r| Some(&r.year)));
         let col = ruler.iter().position(|r| Some(r.as_str()) == year).expect("a loop belongs to a year") as u16 + 1;
         match out.iter_mut().find(|g| g.lines.iter().any(|l| l.1 && l.0 == kind)) {
             Some(g) => g.loops.push((col, cells)),

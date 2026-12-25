@@ -148,12 +148,12 @@ impl Work<'_> {
             }
         }
         let owed = self.opening(Line::Payables, &bs).map_or(Expr::Num(0.0), Expr::from);
-        self.formula("SaleValue", None, "What closing it would raise", Money, "after paying suppliers", tieout_engine::sum(sale) - owed);
+        self.formula("SaleValue", None, "What closing it would raise", Money, "after paying suppliers; other debts are not taken off", tieout_engine::sum(sale) - owed);
 
         let spend = self.find(Line::Capex.key(), next).expect("the plan has capital expenditure");
         let cost = self.formula("ProjectCost", None, "Cost of the project", Money, &format!("as an example: all capital expenditure planned for {next}"), 0.0 - Expr::from(spend));
-        let earned = self.cells.get("ReturnOnNew").and_then(|&c| self.number(c)).unwrap_or(f64::NAN);
-        let earned = self.input("ProjectReturn", None, "Its yearly return on cost, after tax", Percent, "default: the return on new investment from the Value screen", earned);
+        let earned = self.cells.get("ReturnOnNew").and_then(|&c| self.number(c)).map_or(f64::NAN, |x| x.max(cap.rough_wacc));
+        let earned = self.input("ProjectReturn", None, "Its yearly return on cost, after tax", Percent, "default: the return on new investment from the Value screen, or a rough cost of capital if higher", earned);
         self.formula("ProjectValue", None, "Its value if started today", Money, "the yearly return for ever, at the cost of capital", cost * earned / cap.wacc);
         self.formula("ProjectPayout", None, "Profit missed by waiting a year", Percent, "the yearly return ÷ the value, which is the cost of capital", cap.wacc);
     }

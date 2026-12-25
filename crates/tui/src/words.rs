@@ -83,6 +83,7 @@ fn piece(m: &Model, e: &Expr, home: Option<&str>) -> Piece {
             let column = |v: &[CellId]| v.first().map_or(String::new(), |&c| m.cell(c).label.clone());
             Piece(format!("{}, from the last row whose {} is no more than {}", column(found), column(from), wrap(go(x), 1)), 0)
         }
+        Expr::Irr(v, _) => Piece(format!("the yearly return on {}, a year apart", list(v)), 0),
         Expr::IfGt(v) => {
             let [a, b, yes, no] = &**v;
             Piece(format!("if {} > {}: {}; otherwise {}", go(a).0, go(b).0, go(yes).0, go(no).0), 0)
@@ -121,7 +122,7 @@ pub fn fold(text: &str, width: usize) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tieout_engine::{Builder, Meta, Unit, lookup, mean, sum_product};
+    use tieout_engine::{Builder, Meta, Unit, irr, lookup, mean, sum_product};
 
     #[test]
     fn averages_pairs_and_tables_read_as_sentences() {
@@ -131,7 +132,7 @@ mod tests {
         let floors = [cell(&mut b, "F1", "Cover from", 0.0), cell(&mut b, "F2", "Cover from", 2.0)];
         let found = [cell(&mut b, "S1", "Spread", 0.1), cell(&mut b, "S2", "Spread", 0.2)];
         let mut say = |key: &str, e: Expr| b.formula(Meta::new(key, key, Unit::Number), e);
-        let cells = [say("A", mean([x, y])), say("B", sum_product([x, y], [y, x])), say("C", lookup(x, floors, found)), say("D", Expr::Cell(x) - Expr::Num(0.0))];
+        let cells = [say("A", mean([x, y])), say("B", sum_product([x, y], [y, x])), say("C", lookup(x, floors, found)), say("D", Expr::Cell(x) - Expr::Num(0.0)), say("E", irr([x, y], 0.1))];
         let m = b.build().unwrap();
         let said = cells.map(|c| formula(&m, c).unwrap());
         assert_eq!(said, [
@@ -139,6 +140,7 @@ mod tests {
             "Growth × Margin + Margin × Growth",
             "Spread, from the last row whose Cover from is no more than Growth",
             "Growth",
+            "the yearly return on Growth, Margin, a year apart",
         ]);
     }
 }

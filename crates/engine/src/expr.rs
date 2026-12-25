@@ -46,6 +46,11 @@ pub enum Expr {
     /// The value beside the last key that the first formula reaches. The keys rise, and
     /// anything below the first of them counts as the first.
     Lookup(Box<Expr>, Vec<CellId>, Vec<CellId>),
+    /// The yearly return on money put in at the first of the cells and paid back at the
+    /// others, a year apart. The second formula is where a spreadsheet starts its search;
+    /// it does not move the answer. An error unless the first is negative and no other is,
+    /// because then there is one answer and no more.
+    Irr(Vec<CellId>, Box<Expr>),
 }
 
 impl Expr {
@@ -66,6 +71,10 @@ impl Expr {
             Expr::Lookup(x, keys, values) => {
                 x.for_each_cell(f);
                 keys.iter().chain(values).for_each(|c| f(*c));
+            }
+            Expr::Irr(v, guess) => {
+                v.iter().for_each(|c| f(*c));
+                guess.for_each_cell(f);
             }
         }
     }
@@ -169,4 +178,8 @@ pub fn lookup(x: impl Into<Expr>, keys: impl IntoIterator<Item = CellId>, values
     let (keys, values): (Vec<_>, Vec<_>) = (keys.into_iter().collect(), values.into_iter().collect());
     assert!(!keys.is_empty() && keys.len() == values.len());
     Expr::Lookup(Box::new(x.into()), keys, values)
+}
+/// The yearly return on `flows`, a year apart: the first is put in, the others are paid back.
+pub fn irr(flows: impl IntoIterator<Item = CellId>, guess: impl Into<Expr>) -> Expr {
+    Expr::Irr(flows.into_iter().collect(), Box::new(guess.into()))
 }

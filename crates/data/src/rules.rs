@@ -19,6 +19,11 @@ pub(crate) const PRETAX: Any = &[
     "IncomeLossFromContinuingOperationsBeforeIncomeTaxesMinorityInterestAndIncomeLossFromEquityMethodInvestments",
 ];
 
+/// What suppliers are owed together with accrued costs, which some filers give instead of the first alone.
+pub(crate) const BROAD_PAYABLES: &str = "AccountsPayableAndAccruedLiabilitiesCurrent";
+/// A total that already holds the intangibles that are never written off.
+pub(crate) const ALL_INTANGIBLES: &str = "IntangibleAssetsNetExcludingGoodwill";
+
 /// Alternatives are tried in order until one yields a value.
 pub(crate) fn rules(l: Line) -> &'static [Rule] {
     match l {
@@ -91,12 +96,14 @@ pub(crate) fn rules(l: Line) -> &'static [Rule] {
         ],
         Line::Goodwill => &[Tag(&["Goodwill"])],
         Line::Intangibles => &[Tag(&["IntangibleAssetsNetExcludingGoodwill", "FiniteLivedIntangibleAssetsNet"])],
+        // Only where no total of intangibles contains them; see `resolve`.
+        Line::Trademarks => &[Tag(&["IndefiniteLivedTrademarks", "IndefiniteLivedIntangibleAssetsExcludingGoodwill"])],
         Line::TotalAssets => &[Tag(&["Assets"])],
 
         Line::Payables => &[Tag(&[
             "AccountsPayableCurrent",
             "AccountsPayableTradeCurrent",
-            "AccountsPayableAndAccruedLiabilitiesCurrent",
+            BROAD_PAYABLES,
         ])],
         Line::ShortDebt => &[
             Tag(&["DebtCurrent"]),
@@ -294,6 +301,7 @@ pub(crate) const SUBTOTALS: &[(Line, &[(Line, i32)], Option<Line>)] = &[
             (Line::LongInvestments, 1),
             (Line::Goodwill, 1),
             (Line::Intangibles, 1),
+            (Line::Trademarks, 1),
             (Line::OtherAssets, 1),
         ],
         Some(Line::OtherAssets),

@@ -67,6 +67,8 @@ pub struct Errors {
     pub same: f64,
     /// Share of results inside the simulated 5–95% band. An honest band holds about 90%.
     pub inside: f64,
+    /// Median width of that band, on the scale of the errors. A band is only as good as it is narrow.
+    pub width: f64,
 }
 
 #[derive(Clone, Debug)]
@@ -210,6 +212,7 @@ impl Hindcast {
                         typical: all(&|t| miss(t.forecast, t).abs()),
                         same: all(&|t| miss(t.same, t).abs()),
                         inside: p.iter().filter(|p| of(p).inside()).count() as f64 / p.len() as f64,
+                        width: median(p.iter().map(|p| of(p)).map(|t| (t.band.1 - t.band.0) / if share { t.actual } else { 1.0 }).collect()),
                     }
                 };
                 Horizon { ahead, count: p.len(), revenue: errors(&|p| p.revenue, true), margin: errors(&|p| p.margin, false) }

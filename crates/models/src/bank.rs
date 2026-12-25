@@ -8,6 +8,7 @@ use tieout_engine::{CellId, Expr, Unit, if_gt, pow, sum};
 use crate::capital::{GAP, Traded};
 use crate::company::{Keys, Options, Work, dated};
 use crate::dcf::{discount, terminal_value};
+use crate::rest::Rest;
 
 /// Profit beyond what shareholders ask for the use of `open` over `years`.
 pub fn excess_income(income: impl Into<Expr>, open: impl Into<Expr>, rate: impl Into<Expr>, years: impl Into<Expr>) -> Expr {
@@ -29,6 +30,8 @@ pub(crate) struct BankPlan {
     terminal_growth: CellId,
     opening: CellId,
     tangible: CellId,
+    /// The first year in its two parts, if some of it is reported.
+    pub rest: Option<Rest>,
 }
 
 const PACE: &str = "default: this year so far as it is, and the average for the rest";
@@ -142,9 +145,14 @@ impl Work<'_> {
         let rf = self.market.curve.as_ref().map(|c| c.value.at(10.0));
         let long_run = rf.map_or(0.025, |r| r.min(0.025)).max(0.0);
 
+        let rest = self.rest_of(&labels[0]);
+        if let Some(r) = &rest {
+            self.rest_of_last_year(r);
+        }
+
         let terminal_growth = self.input("TerminalGrowth", None, "Terminal growth", Percent, "default: 2.5%, or the risk-free rate if lower", long_run);
-        let growth_shift = self.input("GrowthShift", None, "Growth, every year", Percent, "added to asset growth in every forecast year", 0.0);
-        let margin_shift = self.input("MarginShift", None, "Margin, every year", Percent, "taken off costs ÷ revenue in every forecast year", 0.0);
+        let growth_shift = self.input("GrowthShift", None, "Growth, every year", Percent, "added to asset growth in every forecast year; what is already reported does not move", 0.0);
+        let margin_shift = self.input("MarginShift", None, "Margin, every year", Percent, "taken off costs ÷ revenue in every forecast year; what is already reported does not move", 0.0);
 
         // Equity to start from.
         let paid = self.past(Line::PreferredDividends, last_col).unwrap_or(0.0);
@@ -175,7 +183,8 @@ impl Work<'_> {
             if v.is_empty() { f64::NAN } else { v.iter().sum::<f64>() / v.len() as f64 }
         };
         let pace = |w: &Self, l: Line, over: Line| ytd.and_then(|c| Some(w.past(l, c)? / known / ((w.past(over, last_col)? + w.past(over, c)?) / 2.0))).filter(|x| x.is_finite());
-        let blend = |so_far: Option<f64>, average: f64| so_far.map_or(average, |x| x * known + average * (1.0 - known));
+        // Where the reported months are kept apart, the rates are for the months left.
+        let blend = |so_far: Option<f64>, average: f64| so_far.filter(|_| rest.is_none()).map_or(average, |x| x * known + average * (1.0 - known));
         let half = known > 0.45;
         let interest_so_far = pace(self, Line::NetInterestIncome, Line::TotalAssets).filter(|_| half);
         let interest_note = if interest_so_far.is_some() { "default: this year's rate so far" } else { "default: last year's rate" };
@@ -218,43 +227,75 @@ impl Work<'_> {
         for (i, p) in labels.iter().enumerate() {
             let here = Some(p.as_str());
             let first = i == 0;
+            // The first year may be partly reported. Then its income is forecast for the months
+            // left, `q`, and its balances open from the latest report.
+            let part = rest.as_ref().filter(|_| first);
+            let q = part.map_or(p, |r| &r.left).clone();
+            let ahead = Some(q.as_str());
+            let year_part = self.find("YearPart", p).expect("every forecast year has its timing");
+            let span = |e: Expr| if part.is_some() { e * year_part } else { e };
+            let from = part.map_or(&open, |r| &r.filed).clone();
             let (g, note) = match so_far {
+                Some(_) if part.is_some() => (0.0, "default: none in the months left"),
                 Some(x) if first => (x, "default: this year's growth so far, and none in the months left"),
                 _ => (average + (long_run - average) * i as f64 / (n - 1) as f64, "default: the three-year average, fading in a straight line to terminal growth"),
             };
             let g = self.input("GrowthRate", here, "Asset growth", Percent, note, g);
             let (growth_shock, margin_shock) = self.shocks(p);
-            let before = self.line(Line::TotalAssets, &open).expect("every balance sheet has total assets");
-            let assets = self.formula("TotalAssets", here, "Total assets", Money, "", before * (1.0 + g + growth_shift + growth_shock));
+            let before = self.line(Line::TotalAssets, &from).expect("every balance sheet has total assets");
+            let mut changes = growth_shift + growth_shock;
+            let mut squeeze = margin_shift + margin_shock;
+            if ytd.is_some() && rest.is_none() {
+                let open = self.given("StillOpen", here, "Share of the year not yet reported", Percent, "by days; changes to growth and margin count for this part only", if first { 1.0 - known } else { 1.0 });
+                (changes, squeeze) = (changes * open, squeeze * open);
+            }
+            let assets = self.formula("TotalAssets", here, "Total assets", Money, if part.is_some() { "from the latest report, growing at a yearly rate for the months left" } else { "" }, before * (1.0 + span(g + changes)));
             let average = |now: CellId, then: CellId| (Expr::from(now) + then) / 2.0;
 
             // Income.
             let r = self.input("NetInterestRate", here, "Net interest ÷ average assets", Percent, interest_note, interest);
-            let nii = self.formula("NetInterestIncome", here, "Net interest income", Money, "", r * average(assets, before));
-            let first_note = |average: &'static str| if first && ytd.is_some() { PACE } else { average };
+            let nii = self.formula("NetInterestIncome", ahead, "Net interest income", Money, "", span(r * average(assets, before)));
+            let first_note = |average: &'static str| if first && ytd.is_some() && part.is_none() { PACE } else { average };
             let r = self.input("FeeRate", here, "Fees & other ÷ average assets", Percent, first_note("default: average of the last three years"), if first { fee_first } else { fee });
-            let fees = self.formula("Fees", here, Line::Fees.label(), Money, "", r * average(assets, before));
-            let revenue = self.formula("Revenue", here, "Revenue", Money, "", nii + fees);
+            let fees = self.formula("Fees", ahead, Line::Fees.label(), Money, "", span(r * average(assets, before)));
+            let revenue = self.formula("Revenue", ahead, "Revenue", Money, "", nii + fees);
             let r = self.input("CostRatio", here, "Costs ÷ revenue", Percent, first_note("default: average of the last three years"), if first { cost_first } else { cost });
-            let costs = self.formula("BankCosts", here, "Operating costs", Money, "", revenue * (r - margin_shift - margin_shock));
+            let costs = self.formula("BankCosts", ahead, "Operating costs", Money, "", revenue * (r - squeeze));
+            self.formula("OtherCosts", ahead, "Running costs", Money, "no return is so high that there are none", costs);
             let (base_now, base_then) = match loans {
                 Some(share) => {
                     let now = self.formula("Loans", here, Line::Loans.label(), Money, "", assets * share);
-                    (now, self.line(Line::Loans, &open).unwrap())
+                    (now, if part.is_some() { self.opening(Line::Loans, &from) } else { self.line(Line::Loans, &from) }.unwrap())
                 }
                 None => (assets, before),
             };
             let label = self.provision_label();
             let r = self.input("ProvisionRate", here, label, Percent, first_note("default: average of the last ten years, good and bad"), if first { loss_first } else { loss });
-            let provision = self.formula("Provision", here, Line::Provision.label(), Money, "", r * average(base_now, base_then));
-            let pretax = self.formula("PretaxIncome", here, "Pre-tax income", Money, "", revenue - costs - provision);
+            let provision = self.formula("Provision", ahead, Line::Provision.label(), Money, "", span(r * average(base_now, base_then)));
+            let pretax = self.formula("PretaxIncome", ahead, "Pre-tax income", Money, "", revenue - costs - provision);
             let r = self.input("TaxRate", here, "Tax rate", Percent, "default: tax paid over profit, last three years", tax);
-            let owed = self.formula("IncomeTax", here, "Income tax", Money, "a loss is taken to earn its tax back", pretax * r);
-            let all = self.formula("NetIncomeAll", here, Line::NetIncomeAll.label(), Money, "", pretax - owed);
-            let theirs = self.formula("MinorityIncome", here, "Minority interest", Money, "", all * outside);
-            let net = self.formula("NetIncome", here, "Net income", Money, "", all - theirs);
-            let pd = self.formula("PreferredDividends", here, "Preferred dividends", Money, "", preferred_yearly);
-            let common = self.formula("CommonIncome", here, "Net income to common", Money, "", net - pd);
+            let owed = self.formula("IncomeTax", ahead, "Income tax", Money, "a loss is taken to earn its tax back", pretax * r);
+            let all = self.formula("NetIncomeAll", ahead, Line::NetIncomeAll.label(), Money, "", pretax - owed);
+            let theirs = self.formula("MinorityIncome", ahead, "Minority interest", Money, "", all * outside);
+            let net = self.formula("NetIncome", ahead, "Net income", Money, "", all - theirs);
+            let pd = self.formula("PreferredDividends", ahead, "Preferred dividends", Money, "", span(preferred_yearly.into()));
+            let common = self.formula("CommonIncome", ahead, "Net income to common", Money, "", net - pd);
+            let common = match part {
+                None => common,
+                Some(r) => {
+                    let filed = |w: &Self, l: Line| w.line(l, &r.filed).expect("the report was checked for it");
+                    for (l, left) in [(Line::NetInterestIncome, nii), (Line::Fees, fees), (Line::Revenue, revenue), (Line::BankCosts, costs), (Line::Provision, provision), (Line::PretaxIncome, pretax), (Line::IncomeTax, owed), (Line::NetIncomeAll, all), (Line::NetIncome, net)] {
+                        let done = filed(self, l);
+                        self.whole_year(r, l, done, left);
+                    }
+                    let (whole, own) = (filed(self, Line::NetIncomeAll), filed(self, Line::NetIncome));
+                    self.whole_year(r, Line::MinorityIncome, whole - own, theirs);
+                    let already = self.or_zero(Line::PreferredDividends, &r.filed);
+                    self.whole_year(r, Line::PreferredDividends, already.clone(), pd);
+                    let done = self.formula("CommonIncome", Some(&r.filed), "Net income to common", Money, "net income less preferred dividends", own - already);
+                    self.formula("CommonIncome", here, "Net income to common", Money, &format!("{} as reported, and {} as forecast", r.filed, r.left), done + common)
+                }
+            };
 
             // Of the first year, only what falls after the latest balance sheet is still to come.
             let earned = match reported {
@@ -290,9 +331,12 @@ impl Work<'_> {
             let total = self.formula("TotalLiabilitiesEquity", here, Line::TotalLiabilitiesEquity.label(), Money, "", liabilities + parent + minority.clone());
             self.formula("BalanceCheck", here, "Balance check", Money, "zero when the statements agree", assets - total);
             self.bank_ratios(p, Some(&open));
+            if let Some(r) = part {
+                self.part_ratios(r, Line::PretaxIncome);
+            }
             open = p.clone();
         }
-        BankPlan { labels, growth_shift, margin_shift, terminal_growth, opening, tangible }
+        BankPlan { labels, growth_shift, margin_shift, terminal_growth, opening, tangible, rest }
     }
 
     pub fn bank_value(&mut self, cap: &BankCapital, plan: &BankPlan) -> Keys {
@@ -342,7 +386,6 @@ impl Work<'_> {
         let note = format!("rolled forward to {} at the cost of equity, less dividends over that time", self.price_date.format("%-d %b %Y"));
         let now = self.formula("EquityValue", None, "Equity value", Money, &note, to_date(equity.into()));
         let value = self.per_share(cap.market.shares, now);
-        let diluted = self.cells["DilutedCount"];
         let price = cap.market.price;
         let upside = self.formula("Upside", None, "Value over price", Percent, "", value / price - 1.0);
 
@@ -356,9 +399,9 @@ impl Work<'_> {
         }
         self.formula("ImpliedReturn", None, "Return on equity the price implies", Percent, "earned for ever while growing at the terminal rate", g + (rate - g) * multiple);
         let shift = self.input("ExitShift", None, "Price ÷ book at the end, change from today", Multiple, "default: today's own multiple, unchanged", 0.0);
-        let exit_multiple = self.formula("ExitMultiple", None, "Price ÷ book at the end", Multiple, "", multiple + shift);
+        let exit_multiple = self.formula("ExitMultiple", None, "Price ÷ book at the end", Multiple, "what the market pays today, not a view of what it should", multiple + shift);
         let exit = self.formula("ExitEquity", None, "Equity value, multiple method", Money, "forecast excess returns, then sold at that multiple", plan.opening + near + (exit_multiple - 1.0) * open * discount(rate, end));
-        let exit_value = self.formula("ExitValue", None, "Value per share, multiple method", PerShare, "", to_date(exit.into()) / diluted);
+        let exit_value = self.exit_per_share(cap.market.shares, to_date(exit.into()));
         let _ = cap.cost_of_equity;
         Keys {
             price,

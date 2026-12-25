@@ -3,7 +3,7 @@
 **Goal.** Someone in investment banking or private equity opens the file, presses `F2` on any cell, changes a case, prints
 a page, and finds nothing they would have done differently.
 
-**Status.** Stages 1 and 2 are built, and after each one KO, DAL and JPM were opened, edited, saved and compared in Excel itself. Stages 3 to 5 are proposed. The table below describes the workbook before stage 1.
+**Status.** Stages 1 to 3 are built, and after each one KO, DAL and JPM were opened, edited, saved and compared in Excel itself. Stages 4 and 5 are proposed. The table below describes the workbook before stage 1.
 
 ## Where the workbook stands
 
@@ -108,14 +108,32 @@ across, or marked; no unlabelled constant is left; values equal today's to one p
 
 ## Stage 3: Deal depth
 
-- [ ] LBO: management rollover, option pool, original issue discount, cash or in-kind interest by tranche, dividend
+- [x] LBO: management rollover, option pool, original issue discount, cash or in-kind interest by tranche, dividend
       recapitalisation, a roll-forward for each tranche (opening, drawn, repaid, closing)
-- [ ] Merger: exchange ratio and ownership by offer price, contribution analysis beside ownership, full sources and uses
-- [ ] Peers: each step from share price to enterprise value, dilution by the treasury stock method, last-twelve-months build
+- [x] Merger: exchange ratio and ownership by offer price, contribution analysis beside ownership, full sources and uses
+- [x] Peers: each step from share price to enterprise value, dilution by the treasury stock method, last-twelve-months build
       (year + this year to date − last year to date), operating statistics beside multiples
-- [ ] DCF: a free cash flow build from EBITDA to unlevered cash flow on one page, and a cost of capital page with each peer's beta if the data supports it
+- [x] DCF: a free cash flow build from EBITDA to unlevered cash flow on one page, and a cost of capital page with each peer's beta if the data supports it
 
 *Done when:* published worked examples are reproduced for each new mechanism, and the Python check rebuilds each by hand.
+
+*As built.*
+
+- Every new deal term starts at nothing, so a buyout gives the same return as before until one is typed. Five more test workbooks use them all.
+- Market value now counts awards and in-the-money options, in the cost of capital, the multiples and the value per share. It moves a
+  company's figures only where it has filed them.
+- The app keeps free cash flow on Forecast and peers' betas on Peers. The workbook moves them to *Value* and *Capital*, so each is on one page.
+- A peer's debt, preferred stock, outside owners and cash are separate steps. When a peer files no figure, its multiples stay `n/a` until one is typed.
+- The peers shipped with the app were fetched again on 24 December 2026, because the older copies lack the new figures.
+- In Excel: KO with a 2% issue discount, half its senior interest in kind, managers with 20% and 10% of options, a dividend loan in
+  FY28E, another count and strike of a peer's options, and 75% stock; DAL on the Upside case with a dividend loan and a 45% premium; JPM with one point
+  more capital and discount rate. 5,589, 5,470 and 1,277 figures compared, none apart by more than one part in a billion.
+- The *Merger* tab has two more tables, by offer price. `checks/plant.py` plants 51 faults and tries two untouched copies.
+
+## After stage 3: the senior review
+
+- [x] Every finding checked against the code, then fixed, tested and left, or refused. [Point by point](../../review/response.md).
+- [x] KO, DAL and JPM opened, edited, saved and compared in Excel again: 6,288, 6,118 and 1,505 figures, none apart by more than one part in a billion
 
 ## Stage 4: Looks like a deal book
 

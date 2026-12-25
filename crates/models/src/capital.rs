@@ -60,7 +60,9 @@ impl Work<'_> {
             Some(x) => self.filed("BasicShares", None, "Shares outstanding", Shares, x),
             None => self.input("BasicShares", None, "Shares outstanding", Shares, GAP, f64::NAN),
         };
-        let equity = self.formula("MarketCap", None, "Market value of equity", Money, "", price * shares);
+        let count = self.shares_at(price);
+        let count = self.formula("SharesNow", None, "Shares, at today's price", Shares, "outstanding, unvested awards and in-the-money options by the treasury stock method; held flat in every forecast year", count);
+        let equity = self.formula("MarketCap", None, "Market value of equity", Money, "", price * count);
         Traded { price, risk_free, premium, regression, shares, equity }
     }
 

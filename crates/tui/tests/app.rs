@@ -517,6 +517,7 @@ fn peers_load_on_the_first_visit_and_a_failure_is_named() {
         assert!(s.to_lowercase().contains(&want.to_lowercase()), "no {want:?} in\n{s}");
     }
     assert!(!s.contains("##"), "a figure does not fit:\n{s}");
+    assert!(s.contains("THIS COMPANY") && s.contains("› KO"), "it opens at the top:\n{s}");
     assert!(r.app.figure("CompsMid.EvEbitdaAhead").unwrap().is_finite());
     // The largest one smaller than the company is the first to be bought.
     let s = r.keys("7").screen();
@@ -755,7 +756,7 @@ fn the_deeper_screens_fit_both_windows() {
             for (w, h) in [(100, 30), (140, 40), (240, 70)] {
                 s.spawn(move || {
                     let mut r = Rig::new(w, h, Some(t));
-                    for key in ["9", "0", "O", "H"] {
+                    for key in ["9", "0", "O", "H", "S"] {
                         let s = r.keys(key).screen();
                         let head = s.lines().take(9).collect::<Vec<_>>().join("\n");
                         assert!(!head.contains('…'), "{t} {key} {w}×{h}\n{s}");
@@ -834,10 +835,14 @@ fn options_price_flexibility_and_say_what_is_missing() {
         assert!(s.to_lowercase().contains(&want.to_lowercase()), "no {want:?} in\n{s}");
     }
     // A sale worth more than the business: closing it at once is best, and the screen says so.
-    for (key, share) in [("SellReceivables", "3000"), ("SellInventory", "3000"), ("SellFixed", "3000")] {
+    for (key, share) in [("SellReceivables", "100"), ("SellInventory", "100"), ("SellFixed", "100")] {
         assert!(r.app.select(key));
         r.keys("e").keys(share).key(KeyCode::Enter);
     }
+    r.keys("4");
+    assert!(r.app.select("MarginShift"));
+    r.keys("e").keys("-24").key(KeyCode::Enter);
+    r.keys("O");
     let s = r.screen();
     assert!(s.contains("Closing today is worth more"), "{s}");
 }
@@ -855,6 +860,21 @@ fn the_hindcast_compares_old_forecasts_with_what_happened() {
     assert!(s.contains("No later annual report"), "{s}");
 }
 
+/// The table of misses keeps to its own side of the line, down to the count at its end.
+#[test]
+fn the_hindcast_table_does_not_run_into_the_chart() {
+    let mut r = Rig::new(140, 40, Some("KO"));
+    let screen: String = r.keys("H").screen();
+    let head: Vec<&str> = screen.lines().filter(|l| l.contains("No change") && l.contains("In band")).collect();
+    assert_eq!(head.len(), 2, "{screen}");
+    for l in head {
+        let before = l.split('│').next().unwrap();
+        assert!(before.trim_end().ends_with("Width Tests"), "{screen}");
+    }
+    let row = screen.lines().find(|l| l.contains("1 year ")).unwrap();
+    assert!(row.split('│').next().unwrap().trim_end().ends_with(" 16"), "{screen}");
+}
+
 #[test]
 fn a_company_too_young_for_a_hindcast_says_so() {
     // Coca-Cola as of mid-2011, when two of its annual reports carried tagged figures.
@@ -868,11 +888,11 @@ fn brackets_step_through_every_screen_and_back() {
     use tieout_models::SheetId::*;
     let mut r = Rig::new(140, 40, Some("KO"));
     let mut seen = vec![r.app.sheet()];
-    for _ in 0..12 {
+    for _ in 0..13 {
         r.keys("]");
         seen.push(r.app.sheet());
     }
-    assert_eq!(seen, [Value, Peers, Buyout, Merger, Range, Credit, Risk, Options, Hindcast, Filings, Forecast, Capital, Value]);
+    assert_eq!(seen, [Value, Peers, Buyout, Merger, Range, Credit, Risk, Options, Hindcast, Filings, Forecast, Stub, Capital, Value]);
     r.keys("[");
     assert_eq!(r.app.sheet(), Capital);
     let mut b = Rig::new(140, 40, Some("JPM"));
@@ -891,4 +911,29 @@ fn a_banks_screens_speak_of_equity() {
     assert!(s.contains("book value instead") && !s.contains("EBITDA"), "{s}");
     let s = r.keys("v").screen();
     assert!(s.contains("Return on common equity") && !s.contains("Operating margin"), "{s}");
+}
+
+/// What no one could mean is refused where it is typed, with the limits, and the figure stays.
+#[test]
+fn a_figure_outside_its_limits_is_refused() {
+    let mut r = Rig::new(140, 44, Some("KO"));
+    r.keys("4");
+    assert!(r.app.select("TerminalTax"));
+    let before = r.screen();
+    r.keys("e").keys("120").key(KeyCode::Enter);
+    let s = r.screen();
+    assert!(s.contains("This goes from 0.0% to 100.0%"), "{s}");
+    r.key(KeyCode::Esc);
+    assert_eq!(r.screen().lines().skip(3).collect::<Vec<_>>(), before.lines().skip(3).collect::<Vec<_>>());
+}
+
+#[test]
+fn a_question_about_the_plan_is_asked_beside_its_value() {
+    let mut r = Rig::new(140, 50, Some("KO"));
+    r.keys("4");
+    assert!(!r.screen().contains("Worth a look"));
+    assert!(r.app.select("GrowthShift"));
+    r.keys("e").keys("-60").key(KeyCode::Enter);
+    let s = r.screen().to_lowercase();
+    assert!(s.contains("worth a look") && s.contains("covenant"), "{s}");
 }

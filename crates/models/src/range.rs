@@ -10,7 +10,7 @@ use crate::layout::SheetId;
 pub struct Range {
     pub label: String,
     /// What low and high stand for.
-    pub note: &'static str,
+    pub note: String,
     pub low: f64,
     pub mid: f64,
     pub high: f64,
@@ -34,6 +34,12 @@ pub(crate) const METHODS: [(&str, [&str; 3], &str); 8] = [
 ];
 
 impl CompanyModel {
+    /// The multiples of the peers that a method rests on, usable or not.
+    pub(crate) fn peers_behind(&self, middle: &str) -> Option<Vec<CellId>> {
+        let key = format!("Peer{}", middle.strip_prefix("CompsMid.")?);
+        Some(self.model.ids().filter(|&c| self.model.cell(c).key.split('.').next() == Some(&key)).collect())
+    }
+
     pub fn ranges(&self, s: &State) -> Vec<Range> {
         let Some(sheet) = self.sheets.iter().find(|s| s.id == SheetId::Range) else { return vec![] };
         let get = |c: Option<CellId>| c.map_or(f64::NAN, |c| self.model.get(s, c));
@@ -65,7 +71,11 @@ impl CompanyModel {
                 if x[0] > x[2] {
                     x.swap(0, 2);
                 }
-                Range { label: r.label.clone(), note: method.2, low: x[0], mid: x[1], high: x[2], cell: r.cells[1].or(r.cells[0]), history: method.1[1].is_empty() }
+                let note = match self.peers_behind(method.1[1]) {
+                    Some(cells) => format!("{}: {} of {}", method.2, cells.iter().filter(|&&c| !self.model.get(s, c).is_nan()).count(), cells.len()),
+                    None => method.2.to_string(),
+                };
+                Range { label: r.label.clone(), note, low: x[0], mid: x[1], high: x[2], cell: r.cells[1].or(r.cells[0]), history: method.1[1].is_empty() }
             })
             .collect()
     }

@@ -29,7 +29,7 @@ pub struct Sweep {
 }
 
 fn registers(i: &mut Ins, mut f: impl FnMut(&mut u32)) {
-    if i.op == Op::Quantile {
+    if matches!(i.op, Op::Quantile | Op::Irr) {
         // `b` is a count, and the run starting at `a` is written by the copies before it.
         for r in [&mut i.a, &mut i.c, &mut i.out] {
             f(r);
@@ -155,15 +155,15 @@ fn execute(code: &[Ins], r: &mut [Lane], scratch: &mut Vec<f64>) {
                     out[l] = if a[l].is_nan() || b[l].is_nan() { f64::NAN } else { chosen };
                 }
             }
-            Op::Quantile => {
+            Op::Quantile | Op::Irr => {
                 for l in 0..LANES {
-                    // The figures, then the quantile, as the scalar instruction finds them.
+                    // The figures, then the quantile or the guess, as the scalar instruction finds them.
                     scratch.clear();
                     scratch.extend(r[i.a as usize..][..i.b as usize].iter().map(|v| v[l]));
                     scratch.push(r[i.c as usize][l]);
                     scratch.push(0.0);
                     let n = i.b;
-                    Ins { op: Op::Quantile, a: 0, b: n, c: n, d: n, out: n + 1 }.run(scratch);
+                    Ins { op: i.op, a: 0, b: n, c: n, d: n, out: n + 1 }.run(scratch);
                     r[i.out as usize][l] = scratch[n as usize + 1];
                 }
             }

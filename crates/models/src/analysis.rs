@@ -22,8 +22,26 @@ impl Bar {
 /// What today's price asks of the forecast, one assumption at a time.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Implied {
-    pub growth: Option<f64>,
-    pub margin: Option<f64>,
+    pub growth: Answer,
+    pub margin: Answer,
+}
+
+/// What a search for an assumption came to.
+#[derive(Clone, Copy, PartialEq, Debug, Default)]
+pub enum Answer {
+    At(f64),
+    /// Only this gets there, and then some month would have no sales or no running costs.
+    Outside(f64),
+    /// Nothing in a wide range gets there.
+    #[default]
+    None,
+}
+
+impl Answer {
+    /// The answer, if a business could really do it.
+    pub fn possible(self) -> Option<f64> {
+        if let Answer::At(x) = self { Some(x) } else { None }
+    }
 }
 
 impl CompanyModel {
@@ -93,7 +111,12 @@ impl CompanyModel {
     /// The yearly growth, or margin, change that would make the shares worth today's price.
     pub fn implied(&self, s: &State) -> Implied {
         let price = self.model.get(s, self.keys.price);
-        let seek = |c, lo, hi| self.model.goal_seek(s, c, self.keys.value, price, lo, hi).ok();
+        let seek = |c, lo, hi| {
+            let Ok(x) = self.model.goal_seek(s, c, self.keys.value, price, lo, hi) else { return Answer::None };
+            let mut t = s.clone();
+            self.model.set(&mut t, &[(c, x)]);
+            if self.could_operate(&t) { Answer::At(x) } else { Answer::Outside(x) }
+        };
         Implied { growth: seek(self.keys.growth_shift, -0.4, 0.6), margin: seek(self.keys.margin_shift, -0.6, 0.8) }
     }
 }

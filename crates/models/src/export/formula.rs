@@ -172,6 +172,10 @@ impl Writer<'_> {
                 let (Some(keys), Some(values)) = ranges else { panic!("a table is read from neighbouring cells") };
                 (format!("LOOKUP({x},{keys},{values})"), ATOM)
             }
+            Expr::Irr(v, guess) => {
+                let range = self.range(v).expect("a return is taken over neighbouring cells");
+                (format!("IRR({range},{})", self.text(guess)), ATOM)
+            }
             // Nothing added is nothing to read.
             Expr::Bin(BinOp::Add | BinOp::Sub, a, b) if nothing(b) => return self.part(a, need),
             Expr::Bin(BinOp::Add, a, b) if nothing(a) => return self.part(b, need),
@@ -269,6 +273,7 @@ mod tests {
             (Expr::Mean(vec![c[0], c[1], c[2]]), "_xlfn.AGGREGATE(1,6,B1:B3)"),
             (Expr::Mean(vec![c[0], c[2]]), "_xlfn.AGGREGATE(1,6,B1,B3)"),
             (Expr::SumProduct(vec![c[0], c[1]], vec![c[1], c[2]]), "SUMPRODUCT(B1:B2,B2:B3)"),
+            (Expr::Irr(vec![c[0], c[1], c[2]], Box::new(w.clone())), "IRR(B1:B3,There!B4)"),
             (Expr::Lookup(Box::new(w.clone()), vec![c[0], c[1]], vec![c[1], c[2]]), "LOOKUP(There!B4,B1:B2,B2:B3)"),
         ] {
             assert_eq!(out.text(&e), want);

@@ -76,10 +76,10 @@ fn there_is_a_tab_for_every_screen_with_rows() {
     let m = full("KO", &["NUE"], "DAL");
     assert_eq!(
         open(&m, &m.start).sheet_names(),
-        ["Summary", "Cases", "Filings", "Forecast", "Capital", "Value", "Peers", "LBO", "Merger", "Range", "Credit", "Risk", "Options", "Interest", "Workings", "Sources"]
+        ["Summary", "Cases", "Filings", "Forecast", "Stub", "Capital", "Value", "Peers", "LBO", "Merger", "Range", "Credit", "Risk", "Options", "Interest", "Workings", "Sources"]
     );
     let m = common::build("JPM", 300.0);
-    assert_eq!(open(&m, &m.start).sheet_names(), ["Summary", "Cases", "Filings", "Forecast", "Capital", "Value", "Risk", "Workings", "Sources"]);
+    assert_eq!(open(&m, &m.start).sheet_names(), ["Summary", "Cases", "Filings", "Forecast", "Stub", "Capital", "Value", "Risk", "Workings", "Sources"]);
     // Nothing to buy, so no merger to show.
     let m = common::build("KO", 93.59);
     assert!(!open(&m, &m.start).sheet_names().contains(&"Merger".to_string()));
@@ -119,9 +119,8 @@ fn formulas_read_as_a_person_would_write_them() {
     };
     let grown = format!("{}*(1+{}+{}+{})", short("Revenue.FY26E"), short("GrowthRate.FY27E"), fixed("GrowthShift"), at("GrowthShock.FY27E"));
     assert_eq!(read("Revenue.FY27E"), grown);
-    // The first year of the forecast reads last year beside it, though that figure lives on the filings tab.
-    let (_, (row, col)) = spot(&at("Revenue.FY26E"));
-    assert!(read("Revenue.FY26E").starts_with(&format!("{}{}*(1+", (b'A' + col as u8 - 1) as char, row + 1)), "{}", read("Revenue.FY26E"));
+    // The first year is what was reported and what is left of it.
+    assert_eq!(read("Revenue.FY26E"), format!("{}+{}", at("Revenue.9M FY26"), at("Revenue.Q4 FY26E")));
     assert!(read("DebtSpread").starts_with("LOOKUP("));
     assert!(read("StatMedian.EvEbitda").starts_with("_xlfn.AGGREGATE(16,6,"));
     assert_eq!(read("ValuePerShare"), format!("{}/{}", short("EquityValue"), short("DilutedCount")));
@@ -262,11 +261,13 @@ fn a_figure_is_called_filed_only_if_there_is_a_filing_to_open() {
 
 #[test]
 fn every_tab_shows_in_its_heading_whether_the_checks_pass() {
-    for (t, want) in [("KO", "Base case. Checks: all pass"), ("F", "Base case. Checks: look at the Summary")] {
+    for (t, want) in [("KO", "Base case. Checks: all pass. Questions: 0"), ("F", "Base case. Checks: look at the Summary. Questions: 1")] {
         let m = common::build(t, 50.0);
         let mut b = open(&m, &m.start);
         for tab in b.sheet_names() {
-            assert_eq!(b.worksheet_range(&tab).unwrap().get_value((2, 0)).unwrap().to_string(), want, "{t} {tab}");
+            // Where a return is shown that rests on money no one has promised, the heading says that too.
+            let more = if t == "F" && tab == "LBO" { ". The return holds only if new money is put in" } else { "" };
+            assert_eq!(b.worksheet_range(&tab).unwrap().get_value((2, 0)).unwrap().to_string(), format!("{want}{more}"), "{t} {tab}");
             let f = b.worksheet_formula(&tab).unwrap().get_value((2, 0)).unwrap().clone();
             assert!(f.contains("&\" case. Checks: \"&"), "{t} {tab}: {f}");
         }
@@ -281,11 +282,14 @@ fn an_error_in_the_model_fails_the_checks_instead_of_passing_as_not_applicable()
         let shown = b.worksheet_range("Summary").unwrap();
         let formulas = b.worksheet_formula("Summary").unwrap();
         let at = |label: &str| shown.used_cells().find(|(_, _, x)| x.to_string() == label).unwrap().0 as u32;
-        let (first, last) = (at("Checks") + 1, at("Together, as every tab shows it"));
+        let (first, last) = (at("Does the model add up?") + 1, at("Together, as every tab shows it"));
         assert_eq!(shown.get_value((first, 0)).unwrap().to_string(), "The value per share is a number");
         assert!(formulas.get_value((first, 1)).unwrap().starts_with("IF(ISNUMBER(Value!"));
         for row in first + 1..last {
             let f = formulas.get_value((row, 1)).unwrap();
+            if f.contains("Sources!") {
+                continue; // counted there, cell by cell
+            }
             let fallback = if shown.get_value((row, 1)).unwrap().to_string() == "n/a" { "\"n/a\")" } else { "\"LOOK\")" };
             assert!(f.ends_with(fallback), "{t}: {f}");
         }
@@ -419,7 +423,7 @@ fn one_cell_chooses_the_case_that_every_tab_shows() {
     for (live, case) in cases.iter().enumerate() {
         let mut b = open_cases(&m, &cases, live);
         for tab in b.sheet_names() {
-            assert_eq!(b.worksheet_range(&tab).unwrap().get_value((2, 0)).unwrap().to_string(), format!("{} case. Checks: all pass", case.name), "{tab}");
+            assert_eq!(b.worksheet_range(&tab).unwrap().get_value((2, 0)).unwrap().to_string(), format!("{} case. Checks: all pass. Questions: {}", case.name, m.questions(&case.state).len()), "{tab}");
         }
         let at = row_of(&mut b, "Cases", "Case to show");
         assert_eq!(number(&mut b, "Cases", (at, 1)), (live + 1) as f64);
@@ -522,19 +526,43 @@ fn every_table_of_the_app_is_a_live_table_on_its_tab() {
         let (row, col, _) = r.used_cells().find(|(_, _, x)| x.to_string() == g.title).unwrap_or_else(|| panic!("no {} on {name}", g.title));
         let (row, col) = (row as u32, col as u32);
         for (i, line) in m.table(s, &g).iter().enumerate() {
-            for (j, want) in line.iter().enumerate() {
+            let millions = matches!(m.model.cell(g.shows(i)).unit, Unit::Money | Unit::Shares);
+            for (j, want) in line.iter().map(|x| if millions { x / 1e6 } else { *x }).enumerate() {
                 let got = number(&mut b, name, (row + 3 + i as u32, col + 1 + j as u32));
-                assert!(same(got, *want), "{} [{i}][{j}]: {got} for {want}", g.title);
+                assert!(same(got, want), "{} [{i}][{j}]: {got} for {want}", g.title);
             }
         }
         // The corner, or the left of a line by year, is the figure as it stands.
         let f = b.worksheet_formula(name).unwrap();
-        let left = f.get_value((row + if matches!(g.down, Down::Years(_)) { 7 } else { 2 }, col)).unwrap();
+        let left = f.get_value((row + if matches!(g.down, Down::Lever(_)) { 2 } else { 7 }, col)).unwrap();
         assert!(left.trim_start_matches(char::is_alphabetic).chars().all(|c| c.is_ascii_digit()), "{}: {left}", g.title);
     }
-    for (id, n) in [(SheetId::Value, 2), (SheetId::Buyout, 6), (SheetId::Merger, 4)] {
+    for (id, n) in [(SheetId::Value, 2), (SheetId::Buyout, 6), (SheetId::Merger, 6)] {
         let name = m.sheets.iter().find(|x| x.id == id).unwrap().title;
         assert_eq!(tab(&m, name).matches("t=\"dataTable\"").count(), n, "{name}");
     }
     assert_eq!(tab(&m, "Cases").matches("t=\"dataTable\"").count(), 1);
+}
+
+/// The free cash flow is built where it is discounted, and the peers' betas stand with the cost of capital.
+#[test]
+fn a_discounted_cash_flow_is_on_one_page() {
+    let m = full("KO", &["HD", "DAL", "NUE"], "HD");
+    let mut b = open(&m, &m.start);
+    let mut names = |tab: &str| -> Vec<String> {
+        let r = b.worksheet_range(tab).unwrap();
+        r.used_cells().filter(|x| x.1 == 0).map(|x| x.2.to_string()).collect()
+    };
+    let value = names("Value");
+    let steps = ["EBITDA", "Less depreciation & amortization", "Operating income", "Less tax on operating income", "Operating income after tax", "Depreciation & amortization", "Capital expenditure", "Working capital & other", "Free cash flow to all investors", "Worth today of one dollar", "Present value"];
+    let from = value.iter().rposition(|x| x == "EBITDA").unwrap();
+    let mut at = from;
+    for want in steps {
+        at += value[at..].iter().position(|x| x == want).unwrap_or_else(|| panic!("no {want} after {at} in {value:?}"));
+    }
+    assert!(at < from + 18, "not one page");
+    assert!(!names("Forecast").iter().any(|x| x == "Free cash flow to all investors"));
+    let capital = names("Capital");
+    assert!(["Risk", "Median"].iter().all(|x| capital.iter().any(|y| y == x)) && capital.iter().any(|x| x.starts_with("HD ")), "{capital:?}");
+    assert!(!names("Peers").iter().any(|x| x == "Risk"));
 }

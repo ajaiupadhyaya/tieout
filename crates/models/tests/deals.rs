@@ -2,7 +2,7 @@ mod common;
 use chrono::NaiveDate;
 use common::*;
 use tieout_engine::State;
-use tieout_models::{CompanyModel, Figures, Options, Party, SheetId, Year};
+use tieout_models::{CompanyModel, Figures, Options, Party, SheetId, SoFar, Year};
 
 fn v(m: &CompanyModel, s: &State, key: &str) -> f64 {
     m.model.get(s, m.model.find(key).unwrap_or_else(|| panic!("no cell {key}")))
@@ -22,8 +22,10 @@ fn a_party_repeats_what_the_full_model_says() {
         let m = build(t, 100.0);
         let p = Party::from_model(&m);
         assert_eq!((p.ticker.as_str(), p.price), (t, Some(100.0)));
-        let cap = p.price.unwrap() * p.basic.unwrap();
+        let options = p.options.map_or(0.0, |(n, strike)| n * (1.0 - strike / 100.0).max(0.0));
+        let cap = p.price.unwrap() * (p.basic.unwrap() + p.unvested.unwrap_or(0.0) + options);
         assert!(close(cap, at(&m, "MarketCap"), 1e-12));
+        assert!(close(p.debt.unwrap() + p.preferred.unwrap() + p.outside.unwrap() - p.cash.unwrap(), p.claims.unwrap(), 1e-9), "{t}");
         assert!(close(cap + p.claims.unwrap(), at(&m, "MarketEnterprise"), 1e-12), "{t}");
         assert!(close(p.ltm.ebitda.unwrap(), at(&m, "Ebitda.LTM"), 1e-12));
         assert!(close(p.ltm.net_income.unwrap(), at(&m, "NetIncome.LTM"), 1e-12));
@@ -84,6 +86,10 @@ fn made_up(ticker: &str, ev: f64, ebitda: f64, income: f64, growth: f64) -> Part
         unvested: None,
         options: None,
         claims: Some(ev - 1000.0),
+        preferred: Some(0.0),
+        outside: Some(ev - 1200.0),
+        beta: Some(1.0),
+        so_far: None,
         debt: Some(300.0),
         cash: Some(100.0),
         assets: Some(2000.0),
@@ -91,7 +97,7 @@ fn made_up(ticker: &str, ev: f64, ebitda: f64, income: f64, growth: f64) -> Part
         book_equity: Some(700.0),
         balance_date: day("2026-09-30"),
         ltm: f(1.0),
-        years: vec![year(25, 1.0), year(26, 1.0), year(27, 1.0 + growth), year(28, 1.0 + growth), year(29, 1.0 + growth), year(30, 1.0 + growth)],
+        years: vec![year(24, 0.8), year(25, 1.0), year(26, 1.0), year(27, 1.0 + growth), year(28, 1.0 + growth), year(29, 1.0 + growth), year(30, 1.0 + growth)],
         saved: false,
     }
 }
@@ -114,9 +120,9 @@ fn comparables_match_figures_worked_by_hand() {
     assert!(g("PeerPe.CCC").is_nan());
     assert_eq!((g("StatLow.Pe"), g("StatMedian.Pe"), g("StatHigh.Pe")), (12.5, 16.25, 20.0));
     let claims = g("MarketEnterprise") - g("MarketCap");
-    let want = (10.0 * g("Ebitda.LTM") - claims) / g("BasicShares");
+    let want = (10.0 * g("Ebitda.LTM") - claims) / g("SharesNow");
     assert!(close(g("CompsMid.EvEbitda"), want, 1e-12));
-    assert!(close(g("CompsHigh.Pe"), g("StatUpper.Pe") * g("NetIncome.LTM") / g("BasicShares"), 1e-12));
+    assert!(close(g("CompsHigh.Pe"), g("StatUpper.Pe") * g("NetIncome.LTM") / g("SharesNow"), 1e-12));
     // The year ahead: the company's own next full year, FY27.
     assert!(close(g("PeerEvEbitdaAhead.CCC"), 15.0 / 1.12, 1e-12));
     assert!(close(g("PeerGrowth.CCC"), 0.12, 1e-12));
@@ -192,18 +198,37 @@ fn check_buyout(m: &CompanyModel, s: &State, what: &str) {
         let y = |k: &str| g(&format!("{k}.{p}"));
         let scale = y("BuyoutDebt").abs() + g("OfferEquity").abs();
         assert!(y("BuyoutCheck").abs() <= 1e-9 * scale, "{what} {p}: out of balance by {}", y("BuyoutCheck"));
-        for k in ["TermLoan", "BuyoutRevolver", "PikNotes"] {
+        for k in ["TermLoan", "SeniorNotes", "BuyoutRevolver", "PikNotes"] {
             assert!(y(k) >= -1e-6 * scale, "{what} {p}: {k} is {}", y(k));
         }
         if i > 0 {
             let before = |k: &str| g(&format!("{k}.{}", columns[i - 1]));
-            assert!(y("BuyoutCash") >= g("MinimumCash") - 1e-9 * scale, "{what} {p}: cash {} below the minimum", y("BuyoutCash"));
-            let roll = before("BuyoutCash") + y("BuyoutFlow") + (y("BuyoutRevolver") - before("BuyoutRevolver")) + (y("TermLoan") - before("TermLoan"));
+            assert!(y("BuyoutCash") >= g("MinimumCash") - y("FundingGap") - 1e-9 * scale, "{what} {p}: cash {} below the minimum", y("BuyoutCash"));
+            // Interest added to a balance is no cash, and the lenders' costs of a dividend come out of it.
+            let borrowed = y("LineDrawn") - y("LoanDue") - y("LoanSwept") + y("RecapLoan");
+            let roll = before("BuyoutCash") + y("BuyoutFlow") + borrowed - y("RecapFees") - y("RecapDiscount") - y("RecapDividend");
             assert!((roll - y("BuyoutCash")).abs() <= 1e-9 * scale, "{what} {p}: cash does not roll");
+            // Every tranche: opening, added, drawn and repaid give the closing balance.
+            for (opening, moves, closing) in [
+                ("LineOpening", vec![("LineDrawn", 1.0)], "BuyoutRevolver"),
+                ("LoanOpening", vec![("LoanInKind", 1.0), ("LoanDue", -1.0), ("LoanSwept", -1.0), ("RecapLoan", 1.0)], "TermLoan"),
+                ("NotesOpening", vec![("NotesInKind", 1.0)], "SeniorNotes"),
+                ("PikOpening", vec![("PikInterest", 1.0)], "PikNotes"),
+            ] {
+                assert_eq!(y(opening), before(closing), "{what} {p}: {opening}");
+                let end = y(opening) + moves.iter().map(|(k, sign)| sign * y(k)).sum::<f64>();
+                assert!((end - y(closing)).abs() <= 1e-9 * scale, "{what} {p}: {closing} is {}, its movements give {end}", y(closing));
+            }
         }
     }
     let parts: f64 = ["FromGrowth", "FromMultiple", "FromDebt", "FromFees", "FromOutside"].iter().map(|k| g(k)).sum();
     assert!((parts - g("BuyoutGain")).abs() <= 1e-9 * g("OfferEquity"), "{what}: parts {parts}, gain {}", g("BuyoutGain"));
+    let last = columns.last().unwrap();
+    if g(&format!("ExitEquity.{last}")) >= 0.0 && g("EquityNeeded") > 0.0 {
+        let taken = g(&format!("DividendsToDate.{last}")) * g("SponsorPart") + g(&format!("SponsorProceeds.{last}"));
+        assert!((taken - g("SponsorEquity") - g("SponsorGain")).abs() <= 1e-9 * g("OfferEquity").max(g("UsesTotal")), "{what}: the sponsor takes {taken}");
+        assert!(close(taken / g("SponsorEquity"), g("SponsorMultiple"), 1e-12), "{what}");
+    }
 }
 
 #[test]
@@ -221,18 +246,22 @@ fn every_buyout_balances_and_its_parts_add_up() {
 fn buyout_identities_survive_random_edits() {
     for t in ["KO", "DAL", "NUE", "NFLX"] {
         let m = build(t, 80.0);
-        let names = ["OfferPremium", "TermTurns", "NoteTurns", "PikTurns", "Sweep", "GrowthShift", "MarginShift", "TermSpread", "Amortize", "DebtFee", "ExitShift", "CoverageCovenant"];
+        let (recap2, recap4) = (format!("RecapTurns.{}", buyout_columns(&m)[2]), format!("RecapTurns.{}", buyout_columns(&m)[4]));
+        let names = [
+            "OfferPremium", "TermTurns", "NoteTurns", "PikTurns", "Sweep", "GrowthShift", "MarginShift", "TermSpread", "Amortize", "DebtFee", "ExitShift", "CoverageCovenant", "RolloverShare", "OptionPool",
+            "TermDiscount", "NoteDiscount", "PikDiscount", "TermInKind", "NoteInKind", "PikInKind", &recap2, &recap4,
+        ];
         let mut s = m.start.clone();
         let mut x = 2463534242u64;
-        for round in 0..60 {
+        for round in 0..120 {
             x ^= x << 13;
             x ^= x >> 7;
             x ^= x << 17;
             let k = names[(x % names.len() as u64) as usize];
-            let size = if k.ends_with("Turns") || k == "ExitShift" { 2.0 } else { 0.1 };
+            let size = if k.ends_with("Turns") || k == "ExitShift" { 2.0 } else if k.ends_with("InKind") { 1.0 } else { 0.1 };
             let to = m.model.get(&m.start, m.model.find(k).unwrap()) + size * (((x >> 32) % 200) as f64 / 100.0 - 1.0);
             let to = if k == "GrowthShift" || k == "MarginShift" || k == "ExitShift" { to } else { to.max(0.0) };
-            s = set(&m, &s, &[(k, if k == "Sweep" { to.min(1.0) } else { to })]);
+            s = set(&m, &s, &[(k, if k == "Sweep" || k.ends_with("InKind") { to.min(1.0) } else { to })]);
             if m.model.loop_errors(&s).is_empty() {
                 check_buyout(&m, &s, &format!("{t} edit {round} of {k}"));
             }
@@ -242,16 +271,21 @@ fn buyout_identities_survive_random_edits() {
 
 #[test]
 fn paying_the_highest_price_gives_exactly_the_target_return() {
-    for t in INDUSTRIAL {
+    for (t, shared) in INDUSTRIAL.iter().flat_map(|t| [(*t, false), (*t, true)]) {
         let m = build(t, 100.0);
-        let s = funded(&m);
+        let mut s = funded(&m);
+        if shared {
+            // Everything that stands between the business and the sponsor.
+            let years = buyout_columns(&m);
+            s = set(&m, &s, &everything(&years).iter().map(|(k, x)| (k.as_str(), *x)).collect::<Vec<_>>());
+        }
         for (key, target) in [("MaxPrice", 0.20), ("MaxPriceLow", 0.25), ("MaxPriceHigh", 0.15)] {
             let p = v(&m, &s, key);
             if p.is_nan() {
                 // Either a sale leaves nothing, or even shares that cost next to nothing return too little.
                 let end = v(&m, &s, &format!("ExitEquity.{}", buyout_columns(&m).last().unwrap()));
                 let free = set(&m, &s, &[("OfferPremium", -0.9999)]);
-                assert!(end <= 0.0 || v(&m, &free, "SponsorIrr") < target, "{t} {key}: there is a price that would do");
+                assert!(end <= 0.0 && !shared || !(v(&m, &free, "SponsorIrr") >= target), "{t} {key}: there is a price that would do");
                 continue;
             }
             assert!(p > 0.0, "{t} {key}: {p}");
@@ -266,6 +300,134 @@ fn paying_the_highest_price_gives_exactly_the_target_return() {
         let (more, less) = (v(&m, &up, "SponsorIrr"), v(&m, &s, "SponsorIrr"));
         // A sponsor already wiped out cannot lose more than everything.
         assert!(more < less || less == -1.0 || less.is_nan(), "{t}: {more} against {less}");
+    }
+}
+
+/// Every feature of the deal that is off to begin with.
+fn everything(years: &[String]) -> Vec<(String, f64)> {
+    let mut out: Vec<(String, f64)> = [("RolloverShare", 0.15), ("OptionPool", 0.1), ("TermDiscount", 0.02), ("NoteDiscount", 0.03), ("PikDiscount", 0.05), ("TermInKind", 0.25), ("NoteInKind", 0.5), ("PikInKind", 0.6)].map(|(k, x)| (k.to_string(), x)).to_vec();
+    out.extend([(format!("RecapTurns.{}", years[2]), 0.5), (format!("RecapTurns.{}", years[4]), 1.0)]);
+    out
+}
+
+/// Moves one assumption until a figure of the model is what it should be.
+fn solve(m: &CompanyModel, s: &State, lever: &str, (mut lo, mut hi): (f64, f64), short: impl Fn(&State) -> f64) -> State {
+    let up = short(&set(m, s, &[(lever, hi)])) > short(&set(m, s, &[(lever, lo)]));
+    for _ in 0..80 {
+        let mid = (lo + hi) / 2.0;
+        if (short(&set(m, s, &[(lever, mid)])) > 0.0) == up { hi = mid } else { lo = mid }
+    }
+    let at = set(m, s, &[(lever, (lo + hi) / 2.0)]);
+    assert!(short(&at).abs() < 1e-9, "{lever} does not get there: {}", short(&at));
+    at
+}
+
+/// uplevered.com, management equity: 80.0 put in is worth 245.3 after five years, and managers
+/// get 8% of what is above the 80.0. The model is brought to the same multiple, and so to the same answers.
+#[test]
+fn an_option_pool_takes_what_a_published_example_says() {
+    let m = build("KO", 90.0);
+    let last = buyout_columns(&m)[5].clone();
+    let s = solve(&m, &m.start, "OfferPremium", (-0.9, 1.0), |s| v(&m, s, "SponsorMultiple") - 245.3 / 80.0);
+    assert!((v(&m, &s, "SponsorIrr") - 0.251).abs() < 0.0005);
+    let s = set(&m, &s, &[("OptionPool", 0.08)]);
+    assert!((v(&m, &s, "SponsorMultiple") - 2.90).abs() < 0.005 && (v(&m, &s, "SponsorIrr") - 0.237).abs() < 0.0005, "{}", v(&m, &s, "SponsorIrr"));
+    assert!((80.0 * v(&m, &s, &format!("PoolPaid.{last}")) / v(&m, &s, "SponsorEquity") - 13.224).abs() < 1e-6);
+    // Worth less than was put in, the options are worth nothing.
+    let s = solve(&m, &s, "OfferPremium", (-0.9, 30.0), |s| v(&m, s, "SponsorMultiple") - 0.9);
+    assert_eq!(v(&m, &s, &format!("PoolPaid.{last}")), 0.0);
+}
+
+/// wallstreetplaybook.org, paper LBO with a management rollover: equity of 100, of which managers roll 20,
+/// is worth 240 at the sale. The sponsor gets 192 for 80 and managers 48 for 20.
+#[test]
+fn rolled_shares_earn_what_the_sponsor_earns() {
+    let m = build("KO", 90.0);
+    let last = buyout_columns(&m)[5].clone();
+    let s = solve(&m, &m.start, "OfferPremium", (-0.9, 1.0), |s| v(&m, s, "SponsorMultiple") - 2.4);
+    let whole = v(&m, &s, "SponsorEquity");
+    let s = set(&m, &s, &[("RolloverShare", 0.2)]);
+    let g = |k: &str| 100.0 * v(&m, &s, k) / whole;
+    assert!(close(g("EquityNeeded"), 100.0, 1e-9) && close(g("RolledEquity"), 20.0, 1e-9) && close(g("SponsorEquity"), 80.0, 1e-9));
+    assert!(close(g(&format!("SponsorProceeds.{last}")), 192.0, 1e-9) && close(g(&format!("ExitEquity.{last}")), 240.0, 1e-9));
+    assert!(close(v(&m, &s, "SponsorMultiple"), 2.4, 1e-9));
+}
+
+/// wallstreetplaybook.org, paper LBO with a dividend recap: 40 for every 100 put in is paid out after
+/// two years and 150 is left after five, which returns 1.9 times and 16.3% a year.
+#[test]
+fn a_dividend_paid_with_new_debt_returns_what_a_published_example_says() {
+    let m = build("KO", 90.0);
+    let years = buyout_columns(&m);
+    let turns = format!("RecapTurns.{}", years[2]);
+    let mut s = solve(&m, &m.start, "OfferPremium", (-0.9, 1.0), |s| v(&m, s, "SponsorMultiple") - 1.9);
+    let paid = |s: &State| v(&m, s, &format!("DividendsToDate.{}", years[5])) / v(&m, s, "SponsorEquity") - 0.4;
+    let left = |s: &State| v(&m, s, &format!("SponsorProceeds.{}", years[5])) / v(&m, s, "SponsorEquity") - 1.5;
+    for _ in 0..30 {
+        s = solve(&m, &s, &turns, (0.0, 20.0), paid);
+        let near = v(&m, &s, "OfferPremium");
+        s = solve(&m, &s, "OfferPremium", (near - 0.1, near + 0.1), left);
+    }
+    assert!(paid(&s).abs() < 1e-7, "{}", paid(&s));
+    assert!((v(&m, &s, "SponsorMultiple") - 1.9).abs() < 1e-6);
+    assert!((v(&m, &s, "SponsorIrr") - 0.163).abs() < 0.0005, "{}", v(&m, &s, "SponsorIrr"));
+    // The lenders' costs come out of the loan, and the loan starts to cost interest the year after.
+    let y = |k: &str, i: usize| v(&m, &s, &format!("{k}.{}", years[i]));
+    assert!(close(y("RecapLoan", 2), v(&m, &s, &turns) * y("BuyoutEbitda", 2), 1e-12));
+    assert!(close(y("RecapDividend", 2), y("RecapLoan", 2) * 0.98, 1e-12));
+    let without = set(&m, &s, &[(&turns, 0.0)]);
+    assert_eq!(v(&m, &without, &format!("BuyoutInterest.{}", years[2])), y("BuyoutInterest", 2));
+    assert!(y("BuyoutInterest", 3) > v(&m, &without, &format!("BuyoutInterest.{}", years[3])));
+}
+
+/// A loan of 1,000 at 98 with 15 of fees brings in 965 (ibinterviewquestions.com), and a discount of 20,000 on
+/// 1,000,000 costs 4,000 in each of five years (wallstreetprep.com). Interest is still paid on the whole.
+#[test]
+fn a_loan_issued_below_par_brings_in_less_and_the_rest_is_written_off() {
+    let m = build("KO", 90.0);
+    let years = buyout_columns(&m);
+    let s = set(&m, &m.start, &[("NoteTurns", 0.0), ("PikTurns", 0.0), ("TermDiscount", 0.02), ("DebtFee", 0.015), ("FeeYears", 5.0), ("InterestLimit", 10.0)]);
+    let g = |k: &str| v(&m, &s, k);
+    let loan = g(&format!("TermLoan.{}", years[0]));
+    assert!(close(g("NewDebt"), loan, 1e-12), "the balance is what has to be repaid");
+    assert!(close((loan - g("IssueDiscount") - g("FinancingFees")) / loan, 0.965, 1e-12));
+    for y in &years[1..] {
+        assert!(close(g(&format!("DiscountWrittenOff.{y}")) / loan, 0.004, 1e-9), "{y}");
+    }
+    assert!(g(&format!("DiscountLeft.{}", years[5])).abs() < 1.0);
+    let at_par = set(&m, &s, &[("TermDiscount", 0.0)]);
+    assert!(close(g("EquityNeeded") - v(&m, &at_par, "EquityNeeded"), 0.02 * loan, 1e-9), "the sponsor makes up for it");
+    let first = format!("InterestAllowed.{}", years[1]);
+    assert!(close(g(&first) - v(&m, &at_par, &first), 0.004 * loan, 1e-2), "it is interest for tax");
+}
+
+#[test]
+fn interest_in_kind_is_added_instead_of_paid() {
+    let m = build("KO", 90.0);
+    let years = buyout_columns(&m);
+    let s = set(&m, &m.start, &[("AverageInterest", 0.0), ("TermInKind", 0.5), ("NoteInKind", 1.0), ("PikInKind", 0.0)]);
+    let y = |s: &State, k: &str| v(&m, s, &format!("{k}.{}", years[1]));
+    let open = |k: &str| v(&m, &s, &format!("{k}.{}", years[0]));
+    let (loan, notes, pik) = (open("TermLoan"), open("SeniorNotes"), open("PikNotes"));
+    assert!(close(y(&s, "LoanInKind"), 0.5 * loan * y(&s, "TermRate"), 1e-12));
+    assert!(close(y(&s, "SeniorNotes"), notes * (1.0 + v(&m, &s, "NoteRate")), 1e-12));
+    assert_eq!(y(&s, "PikNotes"), pik);
+    let undrawn = v(&m, &s, "RevolverFee") * v(&m, &s, "RevolverLimit");
+    assert!(close(y(&s, "BuyoutInterest"), 0.5 * loan * y(&s, "TermRate") + pik * v(&m, &s, "PikRate") + undrawn, 1e-12));
+}
+
+#[test]
+fn what_a_deal_leaves_out_changes_nothing() {
+    let m = build("HD", 330.0);
+    for k in ["RolloverShare", "OptionPool", "TermDiscount", "NoteDiscount", "PikDiscount", "TermInKind", "NoteInKind"] {
+        assert_eq!(at(&m, k), 0.0, "{k}");
+    }
+    assert_eq!((at(&m, "PikInKind"), at(&m, "SponsorPart")), (1.0, 1.0));
+    let years = buyout_columns(&m);
+    for (i, p) in years.iter().enumerate().skip(1) {
+        assert_eq!(at(&m, &format!("RecapTurns.{p}")), 0.0);
+        let times = at(&m, &format!("ExitEquity.{p}")) / at(&m, "SponsorEquity");
+        assert!(close(at(&m, &format!("Irr.{p}")), times.powf(1.0 / i as f64) - 1.0, 1e-12));
     }
 }
 
@@ -352,7 +514,7 @@ fn target(pe: f64) -> Party {
             *x = x.map(|x| x * scale);
         }
     }
-    for x in [&mut p.basic, &mut p.claims, &mut p.debt, &mut p.cash, &mut p.assets, &mut p.goodwill, &mut p.book_equity] {
+    for x in [&mut p.basic, &mut p.claims, &mut p.preferred, &mut p.outside, &mut p.debt, &mut p.cash, &mut p.assets, &mut p.goodwill, &mut p.book_equity] {
         *x = x.map(|x| x * scale);
     }
     p
@@ -527,7 +689,7 @@ fn a_ruined_company_has_no_highest_price_and_its_ranges_are_in_order() {
 #[test]
 fn a_buyer_spends_no_more_cash_than_it_has() {
     let m = with("KO", 93.59, vec![], Some(Party::from_model(&build("HD", 330.0))));
-    let held = at(&m, "BridgeAssets");
+    let held = at(&m, "BridgeCash") + at(&m, "BridgeShort") - at(&m, "MinimumCash");
     let s = set(&m, &m.start, &[("CashUsed", 1e11)]);
     assert!(close(v(&m, &s, "CashPaid"), held, 1e-12) && v(&m, &s, "PfCash") >= -1.0);
     // The rest is borrowed instead.
@@ -538,12 +700,19 @@ fn a_buyer_spends_no_more_cash_than_it_has() {
 #[test]
 fn figures_nobody_filed_have_a_row_to_type_them_in() {
     let mut p = Party::from_model(&build("HD", 330.0));
-    (p.basic, p.claims) = (None, None);
-    for (id, m) in [(SheetId::Merger, with("KO", 93.59, vec![], Some(p.clone()))), (SheetId::Peers, with("KO", 93.59, vec![p.clone()], None))] {
-        let sheet = m.sheets.iter().find(|s| s.id == id).unwrap();
-        for key in ["OtherShares.HD", "OtherClaims.HD"] {
-            let c = m.model.find(key).unwrap();
-            assert!(sheet.rows.iter().any(|r| r.cells == [Some(c)]), "{key} is not on the {} screen", sheet.title);
+    (p.basic, p.claims, p.debt) = (None, None, None);
+    // Saved before its claims were kept one by one.
+    let old = Party { preferred: None, outside: None, ..p.clone() };
+    for (p, gap) in [(p, "OtherDebt.HD"), (old, "OtherClaims.HD")] {
+        for (id, m) in [(SheetId::Merger, with("KO", 93.59, vec![], Some(p.clone()))), (SheetId::Peers, with("KO", 93.59, vec![p.clone()], None))] {
+            let sheet = m.sheets.iter().find(|s| s.id == id).unwrap();
+            for key in ["OtherShares.HD", gap] {
+                let c = m.model.find(key).unwrap();
+                assert!(sheet.rows.iter().any(|r| r.cells == [Some(c)]), "{key} is not on the {} screen", sheet.title);
+            }
+            // Typing them is enough to value it.
+            let s = set(&m, &m.start, &[("OtherShares.HD", 1e9), (gap, 50e9)]);
+            assert!(v(&m, &s, "PeerEv.HD").is_finite());
         }
     }
 }
@@ -578,4 +747,158 @@ fn the_return_on_a_deal_is_measured_on_everything_it_costs() {
     let cost = g("DealEquity") + t.claims.unwrap() + g("DealFees");
     let want = (ebit + 1e9 * (1.0 / 3.0 - 1.0)) * (1.0 - g("MarginalTax")) / cost;
     assert!(close(g(&format!("DealReturn.{year}")), want, 1e-9), "{} vs {want}", g(&format!("DealReturn.{year}")));
+}
+
+/// ibinterviewquestions.com, contribution analysis: revenue of 8 and 12 is a part of 40%, equal EBITDA one of half,
+/// and 55% for a buyer with 100 shares of a target with 80 takes 1.0227 of its shares for each (the page rounds to 1.025).
+/// corporatefinanceinstitute.com, share exchange ratio: 17.30 with a premium of 25%, paid in shares worth 11.75, is 1.84 of them.
+#[test]
+fn contribution_and_exchange_ratios_match_published_examples() {
+    let alone = build("KO", 11.75);
+    let first = merger_years(&with("KO", 11.75, vec![], Some(made_up("TGT", 1200.0, 150.0, 80.0, 0.0))))[0].clone();
+    let mut t = made_up("TGT", 1200.0, 150.0, 80.0, 0.0);
+    let own = |k: &str| at(&alone, &format!("{k}.{first}"));
+    for y in &mut t.years {
+        y.f = Figures { revenue: Some(1.5 * own("Revenue")), ebitda: Some(own("Ebitda")), ebit: Some(own("OperatingIncome")), net_income: Some(own("NetIncome") * 45.0 / 55.0) };
+    }
+    t.price = Some(17.30);
+    let m = with("KO", 11.75, vec![], Some(t.clone()));
+    t.basic = Some(0.8 * at(&m, "BuyerShares"));
+    let m = with("KO", 11.75, vec![], Some(t));
+    let s = set(&m, &m.start, &[("DealPremium", 0.25), ("StockShare", 1.0)]);
+    let g = |k: &str| v(&m, &s, k);
+    assert!(close(g("ContributionRevenue"), 0.4, 1e-12) && close(g("ContributionEbitda"), 0.5, 1e-12) && close(g("ContributionNetIncome"), 0.55, 1e-12));
+    assert!(close(g("RatioNetIncome"), (100.0 / 0.55 - 100.0) / 80.0, 1e-12));
+    assert!(close(g("ExchangeRatio"), 21.625 / 11.75, 1e-12) && close(g("RatioOffered"), g("ExchangeRatio"), 1e-12));
+    // At the ratio of the deal the holders own what the count of shares says, and paying in stock alone changes nothing.
+    assert!(close(g("HoldersShare"), 1.0 / (1.0 + 0.8 * g("ExchangeRatio")), 1e-12));
+    assert!(close(g("HoldersShare"), g("HoldersInStock"), 1e-12) && close(g("HoldersShare") + g("TargetHolders"), 1.0, 1e-12));
+}
+
+/// Two companies valued at the same multiple of EBITDA: what each brings, less its own debt, is what each is worth.
+#[test]
+fn contribution_takes_account_of_each_companys_debt() {
+    let alone = build("KO", 90.0);
+    let mut t = target(15.0);
+    let ratio = at(&alone, "Ebitda.FY27E") / at(&alone, "MarketEnterprise");
+    let ev = t.price.unwrap() * t.basic.unwrap() + t.claims.unwrap();
+    for y in &mut t.years {
+        y.f.ebitda = Some(ratio * ev);
+    }
+    let m = with("KO", 90.0, vec![], Some(t));
+    assert_eq!(merger_years(&m)[0], "FY27E");
+    assert!((at(&m, "ContributionEbitda") - at(&m, "ContributionCap")).abs() > 1e-9, "debt makes a difference");
+    assert!(close(at(&m, "HeldEbitda"), at(&m, "ContributionCap"), 1e-12), "{} {}", at(&m, "HeldEbitda"), at(&m, "ContributionCap"));
+}
+
+#[test]
+fn a_mergers_sources_are_its_uses() {
+    let m = with("KO", 90.0, vec![], Some(target(15.0)));
+    for edits in [vec![], vec![("StockShare", 0.0), ("CashUsed", 5e8)], vec![("StockShare", 1.0), ("DealFee", 0.03)], vec![("DealPremium", -0.2), ("CashUsed", 1e15), ("StockShare", 0.4)]] {
+        let s = set(&m, &m.start, &edits);
+        let g = |k: &str| v(&m, &s, k);
+        let debt = target(15.0).debt.unwrap();
+        assert!(close(g("DealUses"), g("DealEquity") + g("DealFees") + debt, 1e-12), "{edits:?}");
+        assert!(close(g("DealSources"), g("DealUses"), 1e-12), "{edits:?}");
+        assert!(close(g("DealMultiple"), g("DealEnterprise") / target(15.0).ltm.ebitda.unwrap(), 1e-12));
+        assert!(close(g("DealPe"), g("DealEquity") / target(15.0).ltm.net_income.unwrap(), 1e-12));
+    }
+}
+
+// --- Peers, step by step ------------------------------------------------------------------
+
+/// wallstreetplaybook.org, diluted shares in an equity value bridge: 100m shares at $20 and 10m options at $12, whose
+/// holders pay in $120m that buys back 6m. That leaves 104m shares worth $2,080m, and with 400 of debt less 100 of cash $2,380m.
+#[test]
+fn a_share_price_becomes_an_enterprise_value_as_in_a_published_example() {
+    let mut p = made_up("AAA", 1200.0, 150.0, 80.0, 0.02);
+    (p.price, p.options, p.debt, p.cash, p.outside, p.claims) = (Some(20.0), Some((10.0, 12.0)), Some(400.0), Some(100.0), Some(0.0), Some(300.0));
+    let mut dear = p.clone();
+    (dear.ticker, dear.options) = ("BBB".into(), Some((10.0, 25.0)));
+    let mut awarded = p.clone();
+    (awarded.ticker, awarded.options, awarded.unvested, awarded.preferred, awarded.claims) = ("CCC".into(), None, Some(3.0), Some(50.0), Some(350.0));
+    let m = with("KO", 90.0, vec![p, dear, awarded], None);
+    let g = |k: &str| at(&m, k);
+    assert!(close(g("PeerDiluted.AAA"), 104.0, 1e-12) && close(g("PeerCap.AAA"), 2080.0, 1e-12) && close(g("PeerEv.AAA"), 2380.0, 1e-12));
+    assert_eq!(g("PeerDiluted.BBB"), 100.0, "nobody uses an option to buy above the market price");
+    assert!(close(g("PeerDiluted.CCC"), 103.0, 1e-12) && close(g("PeerEv.CCC"), 2060.0 + 350.0, 1e-12));
+    // The company itself is counted the same way.
+    assert!(close(g("MarketCap"), g("Price") * g("SharesNow"), 1e-12));
+    assert!(g("SharesNow") > g("BasicShares"));
+}
+
+/// The last full year, plus this year so far, less the same months of the year before.
+#[test]
+fn twelve_months_are_built_from_three_filed_figures() {
+    let mut p = made_up("AAA", 1200.0, 150.0, 80.0, 0.02);
+    let f = |x: f64| Figures { revenue: Some(500.0 * x), ebitda: Some(150.0 * x), ebit: Some(120.0 * x), net_income: Some(80.0 * x) };
+    p.so_far = Some(SoFar { label: "9M FY26".into(), before: "9M FY25".into(), now: f(0.8), then: f(0.7) });
+    p.ltm = f(1.1);
+    let m = with("KO", 90.0, vec![p], None);
+    let c = m.model.find("OtherRevenue.AAA LTM").unwrap();
+    assert_eq!(m.model.cell(c).kind, tieout_engine::Kind::Formula);
+    assert!(close(at(&m, "OtherRevenue.AAA LTM"), 500.0 + 400.0 - 350.0, 1e-12));
+    assert!(close(at(&m, "PeerEvEbitda.AAA"), 1200.0 / 165.0, 1e-12));
+    // xero.com, trailing twelve months: 200,000 in the last year, 60,000 so far and 50,000 by then a year ago make 210,000.
+    let s = set(&m, &m.start, &[("OtherRevenue.AAA FY25", 200e3), ("OtherRevenue.AAA 9M FY26", 60e3), ("OtherRevenue.AAA 9M FY25", 50e3)]);
+    assert!(close(v(&m, &s, "OtherRevenue.AAA LTM"), 210e3, 1e-12));
+    // A model gives the pieces of its own twelve months, and they add up to them.
+    for t in INDUSTRIAL {
+        let m = build(t, 80.0);
+        let p = Party::from_model(&m);
+        let Some(x) = &p.so_far else { continue };
+        let year = p.years.iter().rfind(|y| y.actual).unwrap().f;
+        for of in [|f: &Figures| f.revenue, |f: &Figures| f.ebitda, |f: &Figures| f.ebit, |f: &Figures| f.net_income] {
+            if let (Some(y), Some(a), Some(b), Some(all)) = (of(&year), of(&x.now), of(&x.then), of(&p.ltm)) {
+                assert!((y + a - b - all).abs() <= 1e-9 * y.abs().max(1.0), "{t}: {y} + {a} - {b} is not {all}");
+            }
+        }
+    }
+}
+
+/// wallstreetprep.com, levered and unlevered beta: betas of 1.00, 1.20 and 0.80 with debt of 120, 50 and 200 on equity of
+/// 600, 500 and 400, taxed at 35%, are 0.88, 1.13 and 0.60 without debt.
+#[test]
+fn peers_betas_without_their_debt_match_a_published_example() {
+    let peers = [("AAA", 1.0, 120.0, 600.0), ("BBB", 1.2, 50.0, 500.0), ("CCC", 0.8, 200.0, 400.0)].map(|(t, beta, debt, equity)| {
+        let mut p = made_up(t, 1200.0, 150.0, 80.0, 0.02);
+        (p.beta, p.debt, p.basic, p.cash, p.outside) = (Some(beta), Some(debt), Some(equity / 10.0), Some(0.0), Some(0.0));
+        p.claims = Some(debt);
+        p
+    });
+    let m = with("KO", 90.0, peers.to_vec(), None);
+    let s = set(&m, &m.start, &[("MarginalTax", 0.35)]);
+    let g = |k: &str| v(&m, &s, k);
+    for (t, want) in [("AAA", 0.885), ("BBB", 1.127), ("CCC", 0.604)] {
+        assert!((g(&format!("PeerUnlevered.{t}")) - want).abs() < 0.0005, "{t}: {}", g(&format!("PeerUnlevered.{t}")));
+    }
+    // The middle one carries this company's debt.
+    let here = g("PeerUnlevered.AAA") * (1.0 + 0.65 * g("DebtToEquity"));
+    assert!(close(g("PeersBeta"), here, 1e-12));
+    let ke = g("RiskFree") + here * g("EquityPremium");
+    assert!(close(g("PeersCostOfEquity"), ke, 1e-12));
+    assert!(close(g("PeersWacc") - g("Wacc"), g("EquityShare") * (ke - g("CostOfEquity")), 1e-9));
+}
+
+#[test]
+fn operating_statistics_stand_beside_the_multiples() {
+    let m = with("KO", 90.0, trio(), None);
+    let g = |k: &str| at(&m, k);
+    assert!(close(g("PeerEbitMargin.AAA"), 0.24, 1e-12) && close(g("PeerNetMargin.AAA"), 0.16, 1e-12));
+    assert!(close(g("PeerDebtToEbitda.AAA"), 2.0, 1e-12) && close(g("PeerNetDebtToEbitda.BBB"), 2.0, 1e-12));
+    assert!(close(g("PeerReturnOnBook.CCC"), -20.0 / 700.0, 1e-12) && close(g("StatMedian.ReturnOnBook"), 50.0 / 700.0, 1e-12));
+    assert!(close(g("PeerGrowthPast.AAA"), 0.25, 1e-12));
+    assert!(close(g("OwnEbitMargin"), g("OperatingIncome.LTM") / g("Revenue.LTM"), 1e-12));
+    assert!(close(g("OwnDebtToEbitda"), g("Debt") / g("Ebitda.LTM"), 1e-12));
+}
+
+#[test]
+fn a_company_saved_before_the_steps_were_kept_still_compares() {
+    let mut old = serde_json::to_value(made_up("AAA", 1200.0, 150.0, 80.0, 0.02)).unwrap();
+    for k in ["preferred", "outside", "beta", "so_far"] {
+        old.as_object_mut().unwrap().remove(k);
+    }
+    let p: Party = serde_json::from_value(old).unwrap();
+    let m = with("KO", 90.0, vec![p], None);
+    assert!(close(at(&m, "PeerEvEbitda.AAA"), 8.0, 1e-12));
 }

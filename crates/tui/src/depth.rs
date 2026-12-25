@@ -380,17 +380,17 @@ pub(crate) fn hindcast(app: &mut App, p: &mut Pen, r: Rect) -> Hits {
         "Forecasts made a year apart overlap, so these are fewer independent tests than they look.",
     ];
     for n in notes {
-        let folded = words::fold(n, 49);
+        let folded = words::fold(n, 55);
         // A note is shown whole or not at all.
         if y + folded.len() as u16 > area.bottom() {
             break;
         }
         for l in folded {
-            p.put(r.x + 1, y, 50, &l, t.quiet());
+            p.put(r.x + 1, y, 56, &l, t.quiet());
             y += 1;
         }
     }
-    let x = r.x + 54;
+    let x = r.x + 60;
     for y in area.y..area.bottom() {
         p.put(x - 2, y, 1, "│", t.rule());
     }
@@ -402,8 +402,8 @@ pub(crate) fn hindcast(app: &mut App, p: &mut Pen, r: Rect) -> Hits {
 fn table(p: &mut Pen, r: Rect, name: &str, h: &Hindcast, of: impl Fn(&tieout_models::Horizon) -> Errors, share: bool) -> u16 {
     let t = p.t;
     p.heading(r.x + 1, r.y, 18, name);
-    let cols = [(9, 8), (17, 10), (27, 9), (36, 8), (44, 6)];
-    for (i, s) in ["Miss", "No change", "Lean", "In band", "Tests"].iter().enumerate() {
+    let cols = [(9, 8), (17, 10), (27, 8), (35, 8), (43, 8), (51, 6)];
+    for (i, s) in ["Miss", "No change", "Lean", "In band", "Width", "Tests"].iter().enumerate() {
         p.right(r.x + cols[i].0, r.y + 1, cols[i].1, s, t.quiet());
     }
     let mut y = r.y + 2;
@@ -415,7 +415,7 @@ fn table(p: &mut Pen, r: Rect, name: &str, h: &Hindcast, of: impl Fn(&tieout_mod
         p.put(r.x + 2, y, 13, &format!("{} {}", x.ahead, if x.ahead == 1 { "year" } else { "years" }), t.text());
         let points = |v: f64| if share { percent(v) } else { format!("{:.1} pt", 100.0 * v) };
         let lean = if share { change(Unit::Percent, e.bias) } else { change(Unit::Percent, e.bias).replace('%', " pt") };
-        for (i, s) in [points(e.typical), points(e.same), lean, format!("{:.0}%", 100.0 * e.inside), x.count.to_string()].iter().enumerate() {
+        for (i, s) in [points(e.typical), points(e.same), lean, format!("{:.0}%", 100.0 * e.inside), points(e.width), x.count.to_string()].iter().enumerate() {
             p.right(r.x + cols[i].0, y, cols[i].1, s, if i == 0 { t.strong() } else { t.quiet() });
         }
         y += 1;
@@ -461,7 +461,7 @@ fn past(p: &mut Pen, r: Rect, h: &Hindcast, at: usize, hits: &mut Hits) {
             p.put(x, chart.bottom(), 2, &format!("{:02}", v.year.rem_euclid(100)), if i == at { t.accent().add_modifier(Modifier::BOLD) } else { t.quiet() });
         }
     }
-    p.put(r.x, chart.bottom() + 1, r.width, "━ forecast from it   │ 5–95% of futures", t.quiet());
+    p.put(r.x, chart.bottom() + 1, r.width, "━ its forecast   │ 5–95% of futures", t.quiet());
     let more = if h.skipped > 0 { format!("{} older reports could not be used", h.skipped) } else { String::new() };
     p.put(r.x, chart.bottom() + 2, r.width, &more, t.quiet());
 }

@@ -75,7 +75,7 @@ impl Work<'_> {
                 }
             }
             if let (Some(cfo), Some(capex)) = (self.line(Line::OperatingCash, p), self.line(Line::Capex, p)) {
-                self.formula("FlowToDebt", here, "Free cash flow ÷ debt", Percent, "cash from operations less capital expenditure, over borrowings", if_gt(debt, 0.0, (cfo + capex) / debt, f64::NAN));
+                self.formula("FlowToDebt", here, "Operating cash less capital expenditure ÷ debt", Percent, "cash from operations less capital expenditure, over borrowings", if_gt(debt, 0.0, (cfo + capex) / debt, f64::NAN));
             }
             if let Some(q) = self.line(Line::ParentEquity, p) {
                 self.formula("DebtToCapital", here, "Debt ÷ capital", Percent, "borrowings over borrowings and book equity", if_gt(debt + q, 0.0, debt / (debt + q), f64::NAN));
@@ -191,7 +191,15 @@ impl Work<'_> {
         for (i, p) in plan.labels.iter().enumerate().skip(begins) {
             let here = Some(p.as_str());
             let of = |w: &Self, k: &str| w.find(k, p).unwrap_or_else(|| panic!("the plan has {k}"));
-            let left = self.formula("StressLeft", here, "Shock left", Percent, "", max(1.0 - (of(self, "YearCount") - starts) / span, 0.0));
+            // What is reported can no longer turn out worse.
+            let fades = max(1.0 - (of(self, "YearCount") - starts) / span, 0.0);
+            let open = plan.rest.as_ref().filter(|_| i == 0).map(|r| self.find("Revenue", &r.left).expect("the months left have sales") / of(self, "Revenue"));
+            let open = open.or_else(|| self.find("StillOpen", p).filter(|_| i == 0).map(Expr::from));
+            let (note, fades) = match open {
+                Some(x) => ("for the part of the year's sales not yet reported", fades * x),
+                None => ("", fades),
+            };
+            let left = self.formula("StressLeft", here, "Shock left", Percent, note, fades);
             let plan_revenue = of(self, "Revenue");
             let revenue = self.formula("StressRevenue", here, "Revenue", Money, "", plan_revenue * (1.0 - fall * left));
             let ebitda = self.formula("StressEbitda", here, "EBITDA", Money, "the plan's margin less the squeeze, on lower revenue", revenue * (of(self, "Ebitda") / plan_revenue - squeeze * left));
@@ -259,7 +267,7 @@ impl Work<'_> {
         };
         let secured = self.input("SecuredDebt", None, "Secured debt", Money, note, tagged.unwrap_or(0.0) + leases.unwrap_or(0.0));
         let secured = self.formula("SecuredClaim", None, "Secured claims", Money, "", min(secured, cap.debt));
-        let trade = self.formula("TradeClaims", None, "Suppliers and landlords", Money, "accounts payable and long-term operating leases, which rank with unsecured debt", self.or_zero(Line::Payables, bs) + self.or_zero(Line::LeaseLiabilities, bs));
+        let trade = self.formula("TradeClaims", None, "Suppliers and landlords", Money, "accounts payable to suppliers and long-term operating leases, which rank with unsecured debt; accrued costs are left out", self.opening(Line::Payables, bs).map_or(Expr::Num(0.0), Expr::from) + self.or_zero(Line::LeaseLiabilities, bs));
         let unsecured = self.formula("UnsecuredClaims", None, "Unsecured claims", Money, "other debt, suppliers and landlords", cap.debt - secured + trade);
         let first = self.formula("PaidSecured", None, "Paid to secured lenders", Money, "", min(value - costs, secured));
         let second = self.formula("PaidUnsecured", None, "Paid to unsecured creditors", Money, "", min(value - costs - first, unsecured));

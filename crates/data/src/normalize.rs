@@ -116,6 +116,7 @@ impl Statements {
             let v = s.columns().map(|c| s.resolve(l, c).filter(|_| l.applies(s.is_bank()))).collect();
             s.values.insert(l, v);
         }
+        s.one_kind_of_payables();
         if s.is_bank() {
             s.derive_bank();
         }
@@ -261,6 +262,9 @@ impl Statements {
     }
 
     fn resolve(&self, l: Line, c: Col) -> Option<Sourced> {
+        if l == Line::Trademarks && self.find(rules::ALL_INTANGIBLES, l, c).is_some() {
+            return None;
+        }
         let rules = if self.is_bank() { rules::bank_rules(l) } else { rules::rules(l) };
         for (r, rule) in rules.iter().enumerate() {
             let mut got = match rule {
@@ -285,6 +289,19 @@ impl Statements {
             return Some(got);
         }
         None
+    }
+
+    /// Some filers name what they owe suppliers once a year, and in between only a total with
+    /// accrued costs. The two do not compare, so every column has the kind of the last annual report.
+    fn one_kind_of_payables(&mut self) {
+        let broad = |x: &Sourced| x.facts.iter().any(|f| &*f.tag == rules::BROAD_PAYABLES);
+        let Some(wanted) = self.get(Line::Payables, self.last_annual()).map(broad) else { return };
+        for c in self.columns() {
+            if self.get(Line::Payables, c).is_some_and(|x| broad(x) != wanted) {
+                let other = wanted.then(|| self.find(rules::BROAD_PAYABLES, Line::Payables, c)).flatten();
+                self.put(Line::Payables, c, other.map(|f| Sourced { value: f.val, how: How::Alternate, facts: vec![f] }));
+            }
+        }
     }
 
     fn put(&mut self, l: Line, c: Col, s: Option<Sourced>) {
@@ -339,6 +356,12 @@ impl Statements {
             if !self.is_bank() && self.get(Line::OperatingIncome, c).is_none() {
                 let d = self.derive_operating_income(c);
                 self.put(Line::OperatingIncome, c, d);
+            }
+            if self.get(Line::NetIncome, c).is_none() && let Some((all, theirs)) = self.get(Line::NetIncomeAll, c).zip(self.get(Line::MinorityIncome, c)) {
+                let facts = all.facts.iter().chain(&theirs.facts).cloned().collect();
+                let how = How::Derived("net income incl. minorities less the minority share".into());
+                let d = Sourced { value: all.value - theirs.value, how, facts };
+                self.put(Line::NetIncome, c, Some(d));
             }
             if self.get(Line::NetCashChange, c).is_none() {
                 let tag = "CashCashEquivalentsRestrictedCashAndRestrictedCashEquivalentsPeriodIncreaseDecreaseExcludingExchangeRateEffect";

@@ -23,6 +23,15 @@ pub struct Year {
     pub f: Figures,
 }
 
+/// This year's reports so far, and the same months of the year before.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SoFar {
+    pub label: String,
+    pub before: String,
+    pub now: Figures,
+    pub then: Figures,
+}
+
 /// Taken from the company's own [`CompanyModel`] at its default assumptions. Small
 /// enough to ship with the app and to keep in the graph of another company.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -39,6 +48,14 @@ pub struct Party {
     /// enterprise value adds to the market value of the shares.
     pub claims: Option<f64>,
     pub debt: Option<f64>,
+    #[serde(default)]
+    pub preferred: Option<f64>,
+    /// Owners outside the company of a part of a subsidiary, at what the market would pay them.
+    #[serde(default)]
+    pub outside: Option<f64>,
+    /// From five years of its share prices, moved a third of the way to one.
+    #[serde(default)]
+    pub beta: Option<f64>,
     /// Cash and investments.
     pub cash: Option<f64>,
     pub assets: Option<f64>,
@@ -46,6 +63,9 @@ pub struct Party {
     pub book_equity: Option<f64>,
     pub balance_date: NaiveDate,
     pub ltm: Figures,
+    /// What turns the last full year into the last twelve months.
+    #[serde(default)]
+    pub so_far: Option<SoFar>,
     /// Three filed years, then the forecast, oldest first.
     pub years: Vec<Year>,
     /// Kept with the app, not fetched.
@@ -77,6 +97,13 @@ impl Party {
                 Year { label: label.clone(), end, actual: i < plan.actual, f: figures(label) }
             })
             .collect();
+        // The filed columns end with this year so far and the same months a year earlier.
+        let filed = &m.sheets.iter().find(|s| s.id == crate::SheetId::Filings).expect("a model has filings").columns;
+        let after = filed.iter().position(|c| *c == m.last_actual).map_or(&[][..], |i| &filed[i + 1..]);
+        let so_far = match after {
+            [now, then] => Some(SoFar { label: now.clone(), before: then.clone(), now: figures(now), then: figures(then) }),
+            _ => None,
+        };
         let bs = &m.balance.0;
         let balance = |line: &str| get(&format!("{line}.{bs}")).or_else(|| get(&format!("Carried{line}")));
         Party {
@@ -89,12 +116,16 @@ impl Party {
             options: m.awards.1,
             claims: get("MarketEnterprise").zip(get("MarketCap")).map(|(ev, cap)| ev - cap),
             debt: get("Debt"),
+            preferred: Some(get("Preferred").unwrap_or(0.0)),
+            outside: get("MarketOutside"),
+            beta: get("RegressionBeta"),
             cash: get("BridgeAssets"),
             assets: balance("TotalAssets"),
             goodwill: balance("Goodwill"),
             book_equity: balance("ParentEquity"),
             balance_date: m.balance.1,
             ltm: figures("LTM"),
+            so_far,
             years,
             saved: false,
         }

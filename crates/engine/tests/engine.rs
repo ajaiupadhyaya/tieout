@@ -245,8 +245,10 @@ fn swept_model() -> (Model, [CellId; 3], Vec<CellId>) {
     let safe = formula(&mut b, "safe", if_err(share, -1.0));
     let power = formula(&mut b, "power", pow(Expr::from(rate) + 1.0, 3.0) * exp(-Expr::from(rate)) + still);
     let unread = formula(&mut b, "unread", max(min(power, middle), safe));
+    let paid = formula(&mut b, "paid", -sales);
+    let gain = formula(&mut b, "gain", irr([paid, held, still, held], rate));
     let m = b.build().unwrap();
-    (m, [rate, sales, floor], vec![interest, held, share, middle, safe, power, still, unread])
+    (m, [rate, sales, floor], vec![interest, held, share, middle, safe, power, still, unread, gain])
 }
 
 #[test]
@@ -364,5 +366,59 @@ fn a_loop_written_out_as_passes_ends_where_the_solver_does() {
     assert!(near(&passes[1], [21.0, 220.0]), "{:?}", passes[1]);
     for (x, c) in passes[19].iter().zip(&m.loops()[0]) {
         assert!((x / m.get(&s, *c) - 1.0).abs() < 1e-14);
+    }
+}
+
+/// Published: a buyout that borrows to pay a dividend after two years, and two deals taken together.
+#[test]
+fn a_return_over_dated_flows_matches_published_examples() {
+    for (flows, want) in [
+        (vec![-100.0, 0.0, 40.0, 0.0, 0.0, 150.0], 0.163), // wallstreetplaybook.org, paper LBO with a dividend recap
+        (vec![-100.0, 0.0, 0.0, 0.0, 0.0, 190.0], 0.137),
+        (vec![-80.0, 0.0, 0.0, 60.0, 0.0, 174.0], 0.277), // uplevered.com, IRR against MOIC
+        (vec![-200.0, 200.0, 100.0], 0.366),
+    ] {
+        let mut b = Builder::new();
+        let cells: Vec<_> = flows.iter().enumerate().map(|(i, v)| input(&mut b, &format!("f{i}"), *v)).collect();
+        let r = formula(&mut b, "r", irr(cells, 0.1));
+        let m = b.build().unwrap();
+        let got = m.get(&m.state(), r);
+        assert!((got - want).abs() < 0.0005, "{flows:?}: {got}");
+        let left: f64 = flows.iter().enumerate().map(|(t, c)| c / (1.0 + got).powi(t as i32)).sum();
+        assert!(left.abs() < 1e-11, "{flows:?} leaves {left}");
+    }
+}
+
+#[test]
+fn a_return_has_one_answer_or_none() {
+    let mut b = Builder::new();
+    let cells: Vec<_> = [-100.0, 5.0, 2.0, 30.0].iter().enumerate().map(|(i, v)| input(&mut b, &format!("f{i}"), *v)).collect();
+    let guess = input(&mut b, "guess", 0.1);
+    let r = formula(&mut b, "r", irr(cells.clone(), guess) * 2.0);
+    let m = b.build().unwrap();
+    let mut s = m.state();
+    let base = m.get(&s, r);
+    assert!(base < 0.0, "a loss is a negative return: {base}");
+    let g = m.gradient(&s, r);
+    for &c in &cells {
+        let was = m.get(&s, c);
+        let mut near = |d: f64| { m.set(&mut s, &[(c, was + d)]); let x = m.get(&s, r); m.set(&mut s, &[(c, was)]); x };
+        let slope = (near(1e-4) - near(-1e-4)) / 2e-4;
+        assert!((g[c.index()] - slope).abs() < 1e-7, "{} against {slope}", g[c.index()]);
+    }
+    assert_eq!(g[guess.index()], 0.0);
+    // Nothing put in, nothing back, an error, or money put in later: no single answer.
+    for (at, x) in [(cells[0], 0.0), (cells[0], 10.0), (cells[1], f64::NAN), (cells[2], -1.0), (guess, f64::NAN)] {
+        let was = m.get(&s, at);
+        m.set(&mut s, &[(at, x)]);
+        assert!(m.get(&s, r).is_nan(), "{x}");
+        m.set(&mut s, &[(at, was)]);
+    }
+    m.set(&mut s, &[(cells[1], 0.0), (cells[2], 0.0), (cells[3], 0.0)]);
+    assert!(m.get(&s, r).is_nan());
+    // From next to nothing to a thousandfold.
+    for end in [1e-6, 1.0, 1e5] {
+        m.set(&mut s, &[(cells[3], end)]);
+        assert!(close(m.get(&s, r) / 2.0, (end / 100.0_f64).powf(1.0 / 3.0) - 1.0, 1e-13), "{end}");
     }
 }

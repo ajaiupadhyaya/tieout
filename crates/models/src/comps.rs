@@ -1,7 +1,7 @@
 //! Trading comparables: what the market pays for similar companies, applied to this one.
 
 use chrono::{Months, NaiveDate};
-use tieout_engine::{CellId, Expr, Unit, if_err, if_gt, mean, quantile, sum, sum_product};
+use tieout_engine::{CellId, Expr, Unit, if_err, if_gt, max, mean, quantile, sum, sum_product};
 
 use crate::company::Work;
 use crate::forecast::Plan;
@@ -34,6 +34,21 @@ pub fn name_of(under: &str) -> &'static str {
     }
 }
 
+/// How a business runs, beside what is paid for it.
+pub(crate) const STATS: [(&str, &str, Unit, &str); 7] = [
+    ("GrowthPast", "Revenue growth, last full year", Unit::Percent, ""),
+    ("MarginAhead", "EBITDA margin, year ahead", Unit::Percent, "from Tieout's own forecast"),
+    ("EbitMargin", "Operating margin, LTM", Unit::Percent, ""),
+    ("NetMargin", "Net margin, LTM", Unit::Percent, ""),
+    ("ReturnOnBook", "Return on equity, LTM", Unit::Percent, "net income over the latest shareholders' equity; an error when equity is negative"),
+    ("DebtToEbitda", "Debt ÷ EBITDA", Unit::Multiple, "last twelve months"),
+    ("NetDebtToEbitda", "Net debt ÷ EBITDA", Unit::Multiple, "debt less cash and investments, last twelve months"),
+];
+
+fn at_balance(p: &Party) -> String {
+    format!("at {}", p.balance_date.format("%-d %b %Y"))
+}
+
 impl Work<'_> {
     /// How many forecast years end by the fiscal year end nearest to the price date: none
     /// or one. Deals close there, and "the year ahead" is the one after it.
@@ -59,6 +74,14 @@ impl Work<'_> {
         }
     }
 
+    /// Another company's figure for one of its own fiscal years.
+    fn fiscal_year(&mut self, p: &Party, i: usize, under: &str, of: fn(&Figures) -> Option<f64>) -> CellId {
+        let y = &p.years[i];
+        let what = if y.actual { "as filed with SEC" } else { "Tieout's own forecast at default assumptions, not an analyst estimate" };
+        let note = format!("{what}; year to {}", y.end.format("%-d %b %Y"));
+        self.about(p, under, Some(&y.label), name_of(under), Unit::Money, &note, of(&y.f))
+    }
+
     /// Another company's figure for this company's fiscal year `year`, which ends on `end`.
     pub fn about_year(&mut self, p: &Party, under: &str, of: fn(&Figures) -> Option<f64>, year: &str, end: NaiveDate) -> Expr {
         let (key, period) = (format!("Restated{under}"), format!("{} {year}", p.ticker));
@@ -67,18 +90,12 @@ impl Work<'_> {
         }
         let Some((a, b, w)) = p.share_of_years(end) else { return Expr::Num(f64::NAN) };
         let ticker = self.ticker.clone();
-        let mut one = |i: usize| {
-            let y = &p.years[i];
-            let what = if y.actual { "as filed with SEC" } else { "Tieout's own forecast at default assumptions, not an analyst estimate" };
-            let note = format!("{what}; year to {}", y.end.format("%-d %b %Y"));
-            self.about(p, under, Some(&y.label), name_of(under), Unit::Money, &note, of(&y.f))
-        };
-        let last = one(b);
+        let last = self.fiscal_year(p, b, under, of);
         let label = format!("{}, over {ticker}'s year", name_of(under));
         let (e, note) = if a == b {
             (Expr::from(last), "their fiscal years end together".to_string())
         } else {
-            let first = one(a);
+            let first = self.fiscal_year(p, a, under, of);
             let part = match self.find("LaterYear", &period) {
                 Some(c) => c,
                 None => self.given("LaterYear", Some(&period), "Part from its later fiscal year", Unit::Percent, &format!("days of {ticker}'s fiscal year that fall in it, over 365"), w),
@@ -88,17 +105,67 @@ impl Work<'_> {
         self.formula(&key, Some(&period), &label, Unit::Money, &note, e).into()
     }
 
+    /// Another company's figure for the last twelve months, from the three that it filed where they are known.
+    pub fn twelve_months(&mut self, p: &Party, under: &str, of: fn(&Figures) -> Option<f64>) -> CellId {
+        let period = format!("{} LTM", p.ticker);
+        if let Some(c) = self.find(&format!("Other{under}"), &period) {
+            return c;
+        }
+        let parts = p.so_far.as_ref().and_then(|x| Some((x, of(&x.now)?, of(&x.then)?, of(&p.ltm)?)));
+        let year = p.years.iter().rposition(|y| y.actual).filter(|&i| of(&p.years[i].f).is_some());
+        let (Some((x, now, then, _)), Some(year)) = (parts, year) else {
+            return self.about(p, under, Some("LTM"), name_of(under), Unit::Money, "last twelve months, as filed with SEC", of(&p.ltm));
+        };
+        let year = self.fiscal_year(p, year, under, of);
+        let now = self.about(p, under, Some(&x.label), name_of(under), Unit::Money, "this year so far, as filed with SEC", Some(now));
+        let then = self.about(p, under, Some(&x.before), name_of(under), Unit::Money, "the same months a year earlier, as filed with SEC", Some(then));
+        self.formula(&format!("Other{under}"), Some(&period), name_of(under), Unit::Money, "last full year, plus this year to date, less the same months a year earlier", year + now - then)
+    }
+
+    pub fn debt_of(&mut self, p: &Party) -> CellId {
+        self.about(p, "Debt", None, "Debt", Unit::Money, &at_balance(p), p.debt)
+    }
+    pub fn book_of(&mut self, p: &Party) -> CellId {
+        self.about(p, "Book", None, "Shareholders' equity", Unit::Money, &at_balance(p), p.book_equity)
+    }
+
+    /// Another company's shares at a price: outstanding, unvested, and options by the treasury stock method.
+    pub fn shares_of(&mut self, p: &Party, price: CellId) -> Expr {
+        let filed = "from the last annual report";
+        let mut count = vec![Expr::from(self.about(p, "Shares", None, "Shares outstanding", Unit::Shares, "as filed with SEC, restated for splits", p.basic))];
+        if let Some(n) = p.unvested {
+            count.push(self.about(p, "Unvested", None, "Unvested awards", Unit::Shares, filed, Some(n)).into());
+        }
+        if let Some((n, strike)) = p.options {
+            let n = self.about(p, "Options", None, "Options outstanding", Unit::Shares, filed, Some(n));
+            let strike = self.about(p, "Strike", None, "Average strike of options", Unit::PerShare, filed, Some(strike));
+            count.push(n * max(1.0 - strike / price, 0.0));
+        }
+        sum(count)
+    }
+
+    /// What the market pays for another company: its shares, and with what lenders and others have in it.
     pub fn market_value(&mut self, p: &Party) -> (CellId, CellId) {
-        let when = p.price_date.format("%-d %b %Y");
-        let price = self.about(p, "Price", None, "Share price", Unit::PerShare, &format!("Yahoo Finance, {when}"), p.price);
-        let shares = self.about(p, "Shares", None, "Shares outstanding", Unit::Shares, "as filed with SEC, restated for splits", p.basic);
-        let note = format!("debt, preferred stock and minorities, less cash and investments, at {}", p.balance_date.format("%-d %b %Y"));
-        let claims = self.about(p, "Claims", None, "Net debt and other claims", Unit::Money, &note, p.claims);
-        let t = Some(p.ticker.as_str());
         if let (Some(a), Some(b)) = (self.find("PeerCap", &p.ticker), self.find("PeerEv", &p.ticker)) {
             return (a, b);
         }
-        let cap = self.formula("PeerCap", t, "Market value", Unit::Money, "", price * shares);
+        let when = p.price_date.format("%-d %b %Y");
+        let t = Some(p.ticker.as_str());
+        let price = self.about(p, "Price", None, "Share price", Unit::PerShare, &format!("Yahoo Finance, {when}"), p.price);
+        let count = self.shares_of(p, price);
+        let count = self.formula("PeerDiluted", t, "Diluted shares", Unit::Shares, "outstanding, unvested awards and in-the-money options by the treasury stock method: their holders pay the strike, and that buys back shares at the price", count);
+        let cap = self.formula("PeerCap", t, "Market value", Unit::Money, "", price * count);
+        // Where the debt is not filed, typing it once is enough for the whole company.
+        let claims = match p.preferred.zip(p.outside).filter(|_| p.cash.is_some()) {
+            Some((preferred, outside)) => {
+                let debt = self.debt_of(p);
+                let preferred = self.about(p, "Preferred", None, "Preferred stock", Unit::Money, &at_balance(p), Some(preferred));
+                let outside = self.about(p, "Outside", None, "Outside owners", Unit::Money, "of parts of its subsidiaries: their share of profit applied to the market value, or book value if higher", Some(outside));
+                let cash = self.about(p, "Cash", None, "Cash & investments", Unit::Money, &at_balance(p), p.cash);
+                sum([debt, preferred, outside].map(Expr::from)) - cash
+            }
+            None => self.about(p, "Claims", None, "Net debt and other claims", Unit::Money, &format!("debt, preferred stock and minorities, less cash and investments, {}", at_balance(p)), p.claims).into(),
+        };
         (cap, self.formula("PeerEv", t, "Enterprise value", Unit::Money, "", cap + claims))
     }
 
@@ -126,6 +193,28 @@ impl Work<'_> {
         if let (Some(a), Some(b)) = (self.find("Ebitda", "LTM"), self.find("Revenue", "LTM")) {
             self.formula("OwnMargin", None, &format!("{ticker}'s EBITDA margin, LTM"), Unit::Percent, "", a / b);
         }
+        let own = |w: &Self, key: &str, year: &str| w.find(key, year).map_or(Expr::Num(f64::NAN), Expr::from);
+        let last = self.label(self.s.last_annual());
+        let bs = self.label(self.balance);
+        let positive = |over: Expr, under: Expr| if_gt(under.clone(), 0.0, over / under, f64::NAN);
+        let (revenue, ebitda, owed) = (own(self, "Revenue", "LTM"), own(self, "Ebitda", "LTM"), Expr::from(self.cells["Debt"]));
+        let own_stats = [
+            own(self, "Growth", &last),
+            own(self, "Ebitda", &ahead) / own(self, "Revenue", &ahead),
+            own(self, "OperatingIncome", "LTM") / revenue.clone(),
+            own(self, "NetIncome", "LTM") / revenue,
+            positive(own(self, "NetIncome", "LTM"), self.opening(tieout_data::Line::ParentEquity, &bs).map_or(Expr::Num(f64::NAN), Expr::from)),
+            positive(owed.clone(), ebitda.clone()),
+            positive(owed - self.cells["BridgeAssets"], ebitda),
+        ];
+        for ((key, name, unit, note), e) in STATS.into_iter().zip(own_stats) {
+            self.formula(&format!("Own{key}"), None, &format!("{ticker}'s {name}"), unit, note, e);
+        }
+        let (tax, gearing) = (self.cells["MarginalTax"], self.cells["DebtToEquity"]);
+        let without = |beta: CellId, gearing: CellId| beta / (1.0 + (1.0 - Expr::from(tax)) * gearing);
+        if let Some(b) = self.cells.get("RegressionBeta").copied() {
+            self.formula("OwnUnlevered", None, &format!("{ticker}'s beta without its debt"), Unit::Number, "", without(b, gearing));
+        }
         if peers.is_empty() {
             return;
         }
@@ -138,11 +227,7 @@ impl Work<'_> {
             .collect();
         let margin: Vec<Expr> = peers
             .iter()
-            .map(|p| {
-                let note = "last twelve months, as filed with SEC";
-                let a = self.about(p, "Ebitda", Some("LTM"), "EBITDA", Unit::Money, note, p.ltm.ebitda);
-                a / self.about(p, "Revenue", Some("LTM"), "Revenue", Unit::Money, note, p.ltm.revenue)
-            })
+            .map(|p| self.twelve_months(p, "Ebitda", |f| f.ebitda) / self.twelve_months(p, "Revenue", |f| f.revenue))
             .collect();
         let row = |w: &mut Self, key: &str, name: &str, unit, note: &str, e: Vec<Expr>| -> Vec<CellId> {
             let cells: Vec<CellId> = peers.iter().zip(e).map(|(p, e)| w.formula(&format!("Peer{key}"), Some(&p.ticker), name, unit, note, e)).collect();
@@ -152,15 +237,53 @@ impl Work<'_> {
         let growth = row(self, "Growth", &format!("Revenue growth, {ahead}"), Unit::Percent, &format!("restated to {ticker}'s fiscal year; from Tieout's own forecasts"), growth);
         row(self, "Margin", "EBITDA margin, LTM", Unit::Percent, "", margin);
 
+        // How each of them runs.
+        let mut stats: Vec<Vec<Expr>> = vec![vec![]; STATS.len()];
+        for p in peers {
+            let revenue = self.twelve_months(p, "Revenue", |f| f.revenue);
+            let ebitda = Expr::from(self.twelve_months(p, "Ebitda", |f| f.ebitda));
+            let income = self.twelve_months(p, "NetIncome", |f| f.net_income);
+            let ebit = self.twelve_months(p, "OperatingIncome", |f| f.ebit);
+            let filed = p.years.iter().rposition(|y| y.actual).filter(|&i| i > 0);
+            let grown = filed.map_or(Expr::Num(f64::NAN), |i| self.fiscal_year(p, i, "Revenue", |f| f.revenue) / self.fiscal_year(p, i - 1, "Revenue", |f| f.revenue) - 1.0);
+            let next = self.about_year(p, "Ebitda", |f| f.ebitda, &ahead, end) / self.about_year(p, "Revenue", |f| f.revenue, &ahead, end);
+            let (debt, book) = (self.debt_of(p), self.book_of(p));
+            let cash = self.about(p, "Cash", None, "Cash & investments", Unit::Money, &at_balance(p), p.cash);
+            let all = [grown, next, ebit / revenue, income / revenue, positive(income.into(), book.into()), positive(debt.into(), ebitda.clone()), positive(debt - cash, ebitda)];
+            stats.iter_mut().zip(all).for_each(|(s, e)| s.push(e));
+        }
+        for ((key, name, unit, note), e) in STATS.into_iter().zip(stats) {
+            row(self, key, name, unit, note, e);
+        }
+
+        // What their share prices say about the risk of the business, with this company's own debt put back.
+        let betas: Vec<CellId> = peers.iter().map(|p| self.about(p, "Beta", None, "Beta from share prices", Unit::Number, &format!("Yahoo Finance, five years of weekly prices to {}; moved one third of the way to 1", p.price_date.format("%-d %b %Y")), p.beta)).collect();
+        let levers: Vec<CellId> = peers
+            .iter()
+            .zip(&values)
+            .map(|(p, v)| {
+                let debt = self.debt_of(p);
+                self.formula("PeerDebtToEquity", Some(&p.ticker), "Debt ÷ equity, at market", Unit::Percent, "", debt / v.0)
+            })
+            .collect();
+        let bare = betas.iter().zip(&levers).map(|(&b, &l)| without(b, l)).collect();
+        row(self, "Unlevered", "Beta without debt", Unit::Number, "Hamada: beta ÷ (1 + (1 − tax) × debt ÷ equity)", bare);
+        let middle = self.cells["StatMedian.Unlevered"];
+        let beta = self.formula("PeersBeta", None, "Peers' beta, at this leverage", Unit::Number, "the median without debt × (1 + (1 − tax) × debt ÷ equity)", middle * (1.0 + (1.0 - Expr::from(tax)) * gearing));
+        let ke = self.formula("PeersCostOfEquity", None, "Cost of equity on it", Unit::Percent, "", self.cells["RiskFree"] + beta * self.cells["EquityPremium"]);
+        let share = self.cells["EquityShare"];
+        let rate = share * ke + (1.0 - Expr::from(share)) * self.cells["CostOfDebt"] * (1.0 - Expr::from(tax)) + self.cells["WaccShift"];
+        self.formula("PeersWacc", None, "Cost of capital on it", Unit::Percent, "a second opinion; the valuation uses the one above", rate);
+
         let claims = ev - cap;
-        let shares = self.cells["BasicShares"];
+        let shares = self.cells["SharesNow"];
         let mut against = vec![];
         for (suffix, year) in [("", "LTM"), ("Ahead", ahead.as_str())] {
             for m in &METRICS {
                 let under: Vec<Expr> = peers
                     .iter()
                     .map(|p| match suffix {
-                        "" => self.about(p, m.under, Some("LTM"), name_of(m.under), Unit::Money, "last twelve months, as filed with SEC", (m.of)(&p.ltm)).into(),
+                        "" => self.twelve_months(p, m.under, m.of).into(),
                         _ => self.about_year(p, m.under, m.of, &ahead, end),
                     })
                     .collect();
