@@ -19,6 +19,7 @@ mod grids;
 mod history;
 mod hindcast;
 mod layout;
+pub mod learned;
 mod lbo;
 mod limits;
 mod merger;
