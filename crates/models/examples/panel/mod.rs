@@ -5,8 +5,8 @@ use std::fmt::Write;
 use chrono::NaiveDate;
 use tieout_data::market::{Curve, MarketInputs, Observed};
 use tieout_data::{Company, Statements, yields};
-use tieout_models::learned::{AHEAD, Ahead, Report, YEARS};
-use tieout_models::{CompanyModel, Options};
+use tieout_models::learned::{AHEAD, Ahead, Fit, Learned, Loss, Report, SIGNALS, YEARS};
+use tieout_models::{CompanyModel, Defaults, Options};
 
 /// One annual report as first filed.
 #[derive(Clone, Debug, PartialEq)]
@@ -36,7 +36,7 @@ pub fn rows(c: &Company, from: NaiveDate) -> Vec<Row> {
             let (date, y) = yields::ten_year(filed)?;
             let curve = Curve { date, points: vec![(10.0, y)] };
             let market = MarketInputs { curve: Some(Observed { value: curve, source: "US Treasury daily par yields".into(), as_of: Some(date), stale: false }), ..Default::default() };
-            let m = CompanyModel::build(&then, &s, &market, &Options::default()).ok()?;
+            let m = CompanyModel::build(&then, &s, &market, &Options { defaults: Defaults::Averages, ..Default::default() }).ok()?;
             let at = |key: &str, i: usize| Some(m.model.get(&m.start, m.model.find(&format!("{key}.{}", m.forecast_labels.get(i)?))?));
             let ahead = |i: usize| {
                 let revenue = at("Revenue", i)?;
@@ -86,4 +86,52 @@ pub fn read(text: &str) -> Vec<Row> {
         Row { cik: f[0].parse().unwrap(), sic: f[1].parse().unwrap(), filed: f[3].parse().unwrap(), report, default }
     };
     text.lines().skip(1).map(line).collect()
+}
+
+/// Smaller companies than this, in sales at the time, are neither learned from nor scored.
+pub const SMALLEST: f64 = 250e6;
+
+/// A report, and what the years after it brought: when that was filed, and how it came out.
+pub struct Case<'a> {
+    pub row: &'a Row,
+    pub signals: [f64; SIGNALS.len()],
+    pub after: [Option<(NaiveDate, Ahead)>; AHEAD],
+}
+
+pub fn cases(rows: &[Row]) -> Vec<Case<'_>> {
+    let mut by: BTreeMap<u64, Vec<&Row>> = BTreeMap::new();
+    for r in rows {
+        by.entry(r.cik).or_default().push(r);
+    }
+    let of = |row: &'_ Row| {
+        let later = |n: usize| {
+            let r = by[&row.cik].iter().find(|r| ((r.report.end - row.report.end).num_days() as f64 - 365.25 * n as f64).abs() < 20.0)?;
+            Some((r.filed, Ahead { growth: (r.report.revenue[0] / row.report.revenue[0]).ln(), margin: r.report.margin(0) }))
+        };
+        std::array::from_fn(|i| later(i + 1))
+    };
+    rows.iter().filter(|r| r.report.revenue[0] >= SMALLEST).filter_map(|row| Some(Case { row, signals: row.report.signals()?, after: of(row) })).collect()
+}
+
+pub fn day(year: i32) -> NaiveDate {
+    NaiveDate::from_ymd_opt(year, 12, 31).unwrap()
+}
+
+/// Fits on results filed by a day, for as many years ahead as there are enough of.
+pub fn learn(all: &[Case], until: NaiveDate, pull: f64, loss: Loss) -> Learned {
+    let mut fits = vec![];
+    for i in 0..AHEAD {
+        let seen = all.iter().filter_map(|c| c.after[i].filter(|a| a.0 <= until).map(|a| (c, a.1)));
+        let (mut x, mut growth, mut margin) = (vec![], vec![], vec![]);
+        for (c, a) in seen {
+            x.push(c.signals);
+            growth.push(a.growth.clamp(-1.0, 1.0));
+            margin.push((a.margin - c.row.report.margin(0)).clamp(-0.3, 0.3));
+        }
+        match Fit::new(&x, &growth, pull, loss).zip(Fit::new(&x, &margin, pull, loss)) {
+            Some(f) => fits.push(f),
+            None => break,
+        }
+    }
+    Learned { until, fits }
 }

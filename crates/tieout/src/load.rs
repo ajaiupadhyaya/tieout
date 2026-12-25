@@ -8,7 +8,7 @@ use std::time::Duration;
 use serde::Deserialize;
 use tieout_data::market::{Beta, Curve, IndustryBeta, MarketInputs, Observed, Quote, Split, SpreadTable};
 use tieout_data::{Company, Facts, Statements, Store, StoreError};
-use tieout_models::{Book, CompanyModel, ModelError, Options, Party};
+use tieout_models::{Book, CompanyModel, Defaults, ModelError, Options, Party};
 use tieout_tui::{Failure, Opened, Source, Subject};
 
 use crate::index;
@@ -116,6 +116,7 @@ pub struct Library {
     home: PathBuf,
     offline: bool,
     contact: RwLock<Option<String>>,
+    defaults: Defaults,
 }
 
 const DAY: Duration = Duration::from_secs(86400);
@@ -125,7 +126,12 @@ impl Library {
     /// `home` holds the cache and the contact for SEC.
     pub fn new(home: PathBuf, offline: bool) -> Library {
         let contact = std::fs::read_to_string(home.join("contact.txt")).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
-        Library { home, offline, contact: RwLock::new(contact) }
+        Library { home, offline, contact: RwLock::new(contact), defaults: Defaults::default() }
+    }
+
+    /// Where companies opened from now on get their growth and margins. Peers keep the averages, as the saved ones have.
+    pub fn with(self, defaults: Defaults) -> Library {
+        Library { defaults, ..self }
     }
 
     pub fn default_home() -> PathBuf {
@@ -194,7 +200,7 @@ impl Library {
     }
 
     fn brief(&self, ticker: &str) -> Result<Party, Failure> {
-        let why = match self.load(ticker) {
+        let why = match self.load_with(ticker, Defaults::Averages) {
             Ok(o) => match o.subject {
                 Subject::Valued(m) if m.is_bank() => {
                     return Err(Failure::Other(format!("{ticker} is a bank. Peers and mergers here compare enterprise value and EBITDA, which banks do not have")));
@@ -249,6 +255,10 @@ impl Library {
     }
 
     pub fn load(&self, query: &str) -> Result<Opened, Failure> {
+        self.load_with(query, self.defaults)
+    }
+
+    fn load_with(&self, query: &str, defaults: Defaults) -> Result<Opened, Failure> {
         let store = self.store();
         let (cik, ticker) = self.number(&store, query)?;
         let (facts, index) = std::thread::scope(|s| {
@@ -310,7 +320,7 @@ impl Library {
             notes.push("Some or all market figures are the ones saved with the app on 23 Dec 2026. Each says so where it is used.".into());
         }
         market.problems.extend(notes);
-        let subject = match CompanyModel::build(&company, &statements, &market, &Options::default()) {
+        let subject = match CompanyModel::build(&company, &statements, &market, &Options { defaults, ..Default::default() }) {
             Ok(m) => Subject::Valued(m),
             Err(e) => Subject::Filings(Book::filings(&company, &statements.clone().restated(market.splits.as_ref().map_or(&[], |x| &x.value))).map_err(refuse)?, e.to_string()),
         };

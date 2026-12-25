@@ -13,7 +13,7 @@ use load::Library;
 use serde_json::{Value, json};
 use tieout_data::{How, Line, TieStatus};
 use tieout_engine::{Kind, Unit};
-use tieout_models::{Answer, Area, CompanyModel, Options, Outcome, SheetId, Style};
+use tieout_models::{Answer, Area, CompanyModel, Defaults, Options, Outcome, SheetId, Style};
 use tieout_tui::{App, Failure, Opened, Settings, Source, Subject, Theme, format};
 
 const HELP: &str = "\
@@ -35,6 +35,7 @@ Tieout: company models that trace every figure to its filing.
   tieout contact --forget          delete it
 
   --json        print machine-readable output (all that print)
+  --learned     set growth and margins from what followed similar reports of about 1,500 companies
   --offline     use only the cache and the seven companies that ship with the app
   --no-motion   no animation
 
@@ -45,9 +46,11 @@ Models show what assumptions imply. They are not investment advice.
 fn main() -> ExitCode {
     let mut words = vec![];
     let (mut json, mut offline, mut motion, mut forget) = (false, false, std::env::var_os("NO_MOTION").is_none(), false);
+    let mut defaults = Defaults::Averages;
     for a in std::env::args().skip(1) {
         match a.as_str() {
             "--json" => json = true,
+            "--learned" => defaults = Defaults::Learned,
             "--offline" => offline = true,
             "--no-motion" => motion = false,
             "--forget" => forget = true,
@@ -63,7 +66,7 @@ fn main() -> ExitCode {
             _ => words.push(a),
         }
     }
-    let library = Library::new(Library::default_home(), offline);
+    let library = Library::new(Library::default_home(), offline).with(defaults);
     let words: Vec<&str> = words.iter().map(String::as_str).collect();
     let result = match words[..] {
         ["statements", t] => open(&library, t).and_then(|o| statements(&o, json)),
@@ -339,7 +342,7 @@ fn deal(library: &Library, o: Opened, id: SheetId, others: &[&str], as_json: boo
     if id == SheetId::Peers && found.is_empty() {
         return Err(failed.join(". "));
     }
-    let options = Options { peers: found, target, ..Default::default() };
+    let options = Options { peers: found, target, defaults: first.defaults, ..Default::default() };
     let m = CompanyModel::build(&o.company, &o.statements, &o.market, &options).map_err(|e| e.to_string())?;
     let sheet = m.sheets.iter().find(|s| s.id == id).ok_or("There is nothing to show")?;
     let get = |c: tieout_engine::CellId| m.model.get(&m.start, c);
@@ -444,7 +447,7 @@ fn export(library: &Library, o: &Opened, file: Option<PathBuf>) -> Result<(), St
     for e in failed {
         eprintln!("tieout: left out a peer. {e}");
     }
-    let full = CompanyModel::build(&o.company, &o.statements, &o.market, &Options { peers, ..Default::default() }).map_err(|e| e.to_string())?;
+    let full = CompanyModel::build(&o.company, &o.statements, &o.market, &Options { peers, defaults: m.defaults, ..Default::default() }).map_err(|e| e.to_string())?;
     let bytes = full.to_xlsx(&full.start).map_err(|e| e.to_string())?;
     let mut f = std::fs::File::create_new(&path).map_err(|e| match e.kind() {
         std::io::ErrorKind::AlreadyExists => taken(),

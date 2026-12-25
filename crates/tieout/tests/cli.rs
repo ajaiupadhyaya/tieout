@@ -132,6 +132,11 @@ fn deeper_models_print_and_agree_in_both_forms() {
     let of = |k: &str| v["choices"][k]["value"].as_f64().unwrap();
     assert!(of("either") >= of("expand").max(of("close")));
     let v = parsed("deeper-hindcast", &["hindcast", "KO", "--json"]);
+    let learned = parsed("learned-hindcast", &["hindcast", "KO", "--json", "--learned"]);
+    assert!(v["horizons"][0]["revenue"]["median_miss"] != learned["horizons"][0]["revenue"]["median_miss"]);
+    assert_eq!(v["horizons"][0]["revenue"]["median_miss_of_no_change"], learned["horizons"][0]["revenue"]["median_miss_of_no_change"]);
+    let bank = [&["dcf", "JPM", "--json"][..], &["dcf", "JPM", "--json", "--learned"]].map(|a| parsed("learned-bank", a));
+    assert_eq!(bank[0]["value_per_share"], bank[1]["value_per_share"], "banks are not covered");
     assert!(v["horizons"].as_array().unwrap().len() == 5 && v["forecasts"].as_array().unwrap().len() > 10);
 }
 

@@ -34,7 +34,7 @@ pub use analysis::{Answer, Bar, Implied};
 pub use bank::excess_income;
 pub use cases::Case;
 pub use checks::{Area, Check, Found, Outcome, Test};
-pub use company::{Book, CompanyModel, Keys, ModelError, Options, Source};
+pub use company::{Book, CompanyModel, Defaults, Keys, ModelError, Options, Source};
 pub use credit::{ALTMAN_Z, ALTMAN_Z2, weighted};
 pub use export::ExportError;
 pub use grids::{Axis, Down, Grid};

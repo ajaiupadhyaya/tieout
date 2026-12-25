@@ -4,6 +4,8 @@
 //! weights that can be read. Each set of weights has a date and was fitted only on results
 //! filed by then, so an old report is never judged with later knowledge.
 
+use std::sync::LazyLock;
+
 use chrono::NaiveDate;
 use tieout_data::{Col, Line, Statements};
 
@@ -199,8 +201,63 @@ pub struct Learned {
 
 impl Learned {
     /// Forecasts as many years as had been learned by then, five at most.
+    ///
+    /// Each year ahead is fitted alone, so growth from one year to the next would jump about. The path
+    /// is the one with a steady change in yearly growth that comes closest to all of them.
     pub fn forecast(&self, r: &Report) -> Option<Vec<Ahead>> {
         let x = r.signals()?;
-        Some(self.fits.iter().map(|(g, m)| Ahead { growth: g.at(&x), margin: r.margin(0) + m.at(&x) }).collect())
+        let total: Vec<f64> = self.fits.iter().map(|f| f.0.at(&x)).collect();
+        // Total growth after n years is n times the first year's, and n(n-1)/2 times the yearly change.
+        let terms = |i: usize| ((i + 1) as f64, (i * (i + 1)) as f64 / 2.0);
+        let sum = |f: &dyn Fn(usize) -> f64| (0..total.len()).map(f).sum::<f64>();
+        let (aa, ab, bb) = (sum(&|i| terms(i).0.powi(2)), sum(&|i| terms(i).0 * terms(i).1), sum(&|i| terms(i).1.powi(2)));
+        let (at, bt) = (sum(&|i| terms(i).0 * total[i]), sum(&|i| terms(i).1 * total[i]));
+        let (first, change) = if total.len() < 3 { (at / aa, 0.0) } else { ((at * bb - bt * ab) / (aa * bb - ab * ab), (bt * aa - at * ab) / (aa * bb - ab * ab)) };
+        Some(self.fits.iter().enumerate().map(|(i, f)| Ahead { growth: first * terms(i).0 + change * terms(i).1, margin: r.margin(0) + f.1.at(&x) }).collect())
     }
+}
+
+/// Sets of weights as text: one line for each fit, its day, years ahead, what it forecasts, then its numbers.
+pub fn write(all: &[Learned]) -> String {
+    let mut out = String::from("# Written by the example `train`. Do not edit.\n# until\tahead\tof\tbase\tmean of each signal\tspread of each\tweight of each\n");
+    for l in all {
+        for (i, (g, m)) in l.fits.iter().enumerate() {
+            for (of, f) in [("growth", g), ("margin", m)] {
+                let numbers: Vec<String> = [f.base].iter().chain(&f.mean).chain(&f.spread).chain(&f.weight).map(|x| format!("{x:.5e}")).collect();
+                out += &format!("{}\t{}\t{of}\t{}\n", l.until, i + 1, numbers.join("\t"));
+            }
+        }
+    }
+    out
+}
+
+/// Reads what [`write`] wrote. `None` if it is anything else.
+pub fn read(text: &str) -> Option<Vec<Learned>> {
+    let mut all: Vec<Learned> = vec![];
+    let mut lines = text.lines().filter(|l| !l.starts_with('#'));
+    while let Some(first) = lines.next() {
+        let fit = |line: &str, of: &str| -> Option<(NaiveDate, usize, Fit)> {
+            let f: Vec<&str> = line.split('\t').collect();
+            let n: Vec<f64> = f.get(3..)?.iter().map(|x| x.parse().ok()).collect::<Option<_>>()?;
+            const N: usize = SIGNALS.len();
+            let part = |k: usize| std::array::from_fn(|j| n[1 + k * N + j]);
+            (f[2] == of && n.len() == 1 + 3 * N).then(|| Some((f[0].parse().ok()?, f[1].parse().ok()?, Fit { base: n[0], mean: part(0), spread: part(1), weight: part(2) })))?
+        };
+        let ((until, ahead, growth), (same, again, margin)) = (fit(first, "growth")?, fit(lines.next()?, "margin")?);
+        if (until, ahead) != (same, again) {
+            return None;
+        }
+        if ahead == 1 {
+            all.push(Learned { until, fits: vec![] });
+        }
+        let l = all.last_mut().filter(|l| l.until == until && l.fits.len() + 1 == ahead)?;
+        l.fits.push((growth, margin));
+    }
+    Some(all)
+}
+
+/// The weights known on a day: the latest that rest only on results filed by then.
+pub fn known(on: NaiveDate) -> Option<&'static Learned> {
+    static ALL: LazyLock<Vec<Learned>> = LazyLock::new(|| read(include_str!("learned.tsv")).expect("the weights shipped with the app can be read"));
+    ALL.iter().rev().find(|l| l.until < on)
 }
