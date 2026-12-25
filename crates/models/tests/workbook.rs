@@ -357,19 +357,19 @@ fn what_was_changed_in_the_app_says_so_and_what_it_was() {
     let text = |b: &mut Book, tab: &str| b.worksheet_range(tab).unwrap().used_cells().map(|(_, _, x)| x.to_string()).collect::<Vec<_>>();
     let mut b = open(&m, &m.start);
     for tab in b.sheet_names() {
-        assert!(!text(&mut b, &tab).iter().any(|x| x.contains("changed in the app")), "{tab}");
+        assert!(!text(&mut b, &tab).iter().any(|x| x.contains("changed by hand")), "{tab}");
     }
     let mut s = m.start.clone();
     let rate = m.model.find("RiskFree").unwrap();
     let was = m.model.get(&s, rate);
     m.model.set(&mut s, &[(rate, 0.08), (m.model.find("GrowthRate.FY28E").unwrap(), 0.07)]);
     let mut b = open(&m, &s);
-    let note = format!("changed in the app; it was {:.1}%", was * 100.0);
+    let note = format!("changed by hand; it was {:.1}%", was * 100.0);
     for tab in ["Capital", "Sources"] {
         assert!(text(&mut b, tab).contains(&note), "{tab}: {note}");
     }
-    assert!(text(&mut b, "Forecast").iter().any(|x| x.starts_with("changed in the app: FY28E was ")));
-    assert!(text(&mut b, "Summary").iter().any(|x| x.starts_with("2 figures were changed in the app: ") && x.contains(&format!("8.0% (was {:.1}%)", was * 100.0))));
+    assert!(text(&mut b, "Forecast").iter().any(|x| x.starts_with("changed by hand: FY28E was ")));
+    assert!(text(&mut b, "Summary").iter().any(|x| x.starts_with("2 figures were changed by hand: ") && x.contains(&format!("8.0% (was {:.1}%)", was * 100.0))));
 }
 
 #[test]
@@ -440,7 +440,7 @@ fn one_cell_chooses_the_case_that_every_tab_shows() {
             }
         }
         let text: Vec<String> = b.worksheet_range("Summary").unwrap().used_cells().map(|(_, _, x)| x.to_string()).collect();
-        assert!(!text.iter().any(|x| x.contains("changed in the app")), "a case is not a change");
+        assert!(!text.iter().any(|x| x.contains("changed by hand")), "a case is not a change");
     }
     // A choice from a list, not a number to type.
     assert!(tab(&m, "Cases").contains("<formula1>\"1,2,3,4\"</formula1>"));
@@ -510,8 +510,8 @@ fn a_change_made_to_a_case_in_the_app_is_marked_on_the_cases_tab() {
     cases[1].own.insert(m.keys.growth_shift, 0.04);
     let mut b = open_cases(&m, &cases, 0);
     let text = |b: &mut Book, tab: &str| b.worksheet_range(tab).unwrap().used_cells().map(|(_, _, x)| x.to_string()).collect::<Vec<_>>();
-    assert!(text(&mut b, "Cases").contains(&format!("changed in the app: Upside was {:.1}%", 100.0 * was)));
-    assert!(text(&mut b, "Summary").iter().any(|x| x.starts_with("1 figure was changed in the app: ") && x.contains("Upside")));
+    assert!(text(&mut b, "Cases").contains(&format!("changed by hand: Upside was {:.1}%", 100.0 * was)));
+    assert!(text(&mut b, "Summary").iter().any(|x| x.starts_with("1 figure was changed by hand: ") && x.contains("Upside")));
 }
 
 #[test]

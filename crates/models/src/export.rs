@@ -1,9 +1,9 @@
 //! The model as a workbook a person can read, change and check: a tab for each screen,
 //! every figure in one place, and every formula live.
 
-mod cases;
-mod formula;
-mod place;
+pub(crate) mod cases;
+pub(crate) mod formula;
+pub(crate) mod place;
 mod tables;
 
 use std::borrow::Cow;
@@ -62,7 +62,7 @@ const BAND: u32 = 0xF5F3EE;
 const LIGHT: u32 = 0xD9A37A;
 const RED: u32 = 0xC00000;
 /// Beside an assumption that is not typed where it is used.
-const BY_CASE: &str = "by case: change it on the Cases tab";
+pub(crate) const BY_CASE: &str = "by case: change it on the Cases tab";
 const PASS: &str = "all pass";
 const FAIL: &str = "look at the Summary";
 /// Column of the range tab where the figures behind its chart begin.
@@ -139,6 +139,21 @@ const NOW: &str = "K";
 const LOWEST: &str = "L";
 const HIGHEST: &str = "M";
 const OUTSIDE: &str = "N";
+/// A link to each figure that is not an assumption, which goes on leading to it when rows are inserted.
+const SHOWN: u16 = 14;
+/// Where the Sources tab begins to say what Tieout itself would use, with a column for each case.
+/// What a person changed is told from these, and from nothing else, when the workbook is read back.
+const OURS: u16 = 15;
+/// What the tab says about the workbook as a whole, in the rows above its headings: each name has
+/// its answer in the next column.
+const ABOUT: u16 = 10;
+pub(crate) const COMPANY: &str = "Company";
+pub(crate) const NUMBER: &str = "SEC number";
+pub(crate) const PEERS: &str = "Peers";
+pub(crate) const BUYS: &str = "Buys";
+pub(crate) const ON_SHOW: &str = "Case in use";
+/// In place of a figure that no source gave.
+pub(crate) const NONE: &str = "none";
 
 /// A table Excel fills by running the model again. It has no formula text of its own.
 struct DataTable {
@@ -147,6 +162,20 @@ struct DataTable {
     /// Its other cells.
     rest: Vec<String>,
     formula: String,
+}
+
+/// A typed figure that is not part of the model, and what it is for.
+pub(crate) struct Setting {
+    pub at: Spot,
+    pub about: String,
+}
+
+/// A workbook, and what is needed to compare another one with it.
+pub(crate) struct Written {
+    pub bytes: Vec<u8>,
+    pub names: Vec<&'static str>,
+    pub home: HashMap<CellId, Spot>,
+    pub settings: Vec<Setting>,
 }
 
 struct Export<'a> {
@@ -167,6 +196,8 @@ struct Export<'a> {
     grids: Vec<tables::Placed>,
     /// What the tables vary: cells beside each lever, added wherever a formula uses the lever.
     steps: HashMap<CellId, Vec<Spot>>,
+    /// Figures typed for the tables alone, by tab, row and column: no cell of the model holds them.
+    settings: Vec<Setting>,
     /// The cell that sums up the checks, once the summary has placed it, and whether they all pass.
     verdict: [(Spot, usize); 2],
 }
@@ -180,7 +211,7 @@ fn plain() -> Format {
 }
 
 /// A figure in words.
-fn said(unit: Unit, x: f64) -> String {
+pub(crate) fn said(unit: Unit, x: f64) -> String {
     let big = |x: f64| if x.abs() >= 1e9 { format!("{:.2}bn", x / 1e9) } else { format!("{:.1}m", x / 1e6) };
     let sign = if x < 0.0 { "-" } else { "" };
     match unit {
@@ -221,8 +252,18 @@ fn dress(chart: &mut Chart) {
 }
 
 /// A figure as the workbook holds it.
-fn held(unit: Unit, x: f64) -> f64 {
+pub(crate) fn held(unit: Unit, x: f64) -> f64 {
     if matches!(unit, Unit::Money | Unit::Shares) { x / MILLION } else { x }
+}
+
+/// A figure of the workbook as the model holds it.
+pub(crate) fn taken(unit: Unit, x: f64) -> f64 {
+    if !matches!(unit, Unit::Money | Unit::Shares) {
+        return x;
+    }
+    // Typed as 150.3, it is 150,300,000 and not a hair more.
+    let y = x * MILLION;
+    if (y - y.round()).abs() < 1e-3 { y.round() } else { y }
 }
 
 /// A formula with the answer the engine has, so that the file reads right before it is recalculated.
@@ -731,7 +772,7 @@ impl Export<'_> {
         self.places.pages.iter().position(|p| p.id == Some(id))
     }
 
-    /// What an assumption was before it was changed in the app. One that differs by case is marked with the cases.
+    /// What an assumption was before it was changed. One that differs by case is marked with the cases.
     fn was(&self, c: CellId) -> Option<f64> {
         if self.layout.live.contains_key(&c) {
             return None;
@@ -740,18 +781,18 @@ impl Export<'_> {
         (self.m.model.cell(c).kind != Kind::Formula && now != was && !(now.is_nan() && was.is_nan())).then_some(was)
     }
 
-    /// Says which figures of a row were changed in the app. Where they came from no longer holds.
+    /// Says which figures of a row were changed, in the app or in an earlier workbook. Where they came from no longer holds.
     fn edits(&self, cells: &[(u16, CellId)]) -> Option<String> {
         let all: Vec<_> = cells.iter().filter_map(|&(_, c)| Some((self.m.model.cell(c), self.was(c)?))).collect();
         let (c, was) = all.first()?;
         if cells.len() == 1 {
-            return Some(format!("changed in the app; it was {}", said(c.unit, *was)));
+            return Some(format!("changed by hand; it was {}", said(c.unit, *was)));
         }
         let mut words: Vec<_> = all.iter().take(3).map(|(c, was)| format!("{} was {}", c.period.as_deref().unwrap_or(&c.label), said(c.unit, *was))).collect();
         if all.len() > 3 {
             words.push(format!("and {} more", all.len() - 3));
         }
-        Some(format!("changed in the app: {}", words.join(", ")))
+        Some(format!("changed by hand: {}", words.join(", ")))
     }
 
     fn table_cell(&self, w: &mut Worksheet, row: u32, col: u16, v: f64, f: &Format) -> Result<(), ExportError> {
@@ -958,7 +999,7 @@ impl Export<'_> {
                 words.push(format!("and {} more, marked where they are", edited.len() - 3));
             }
             let count = if edited.len() == 1 { "1 figure was".into() } else { format!("{} figures were", edited.len()) };
-            w.write_with_format(HEAD - 1, 1, format!("{count} changed in the app: {}", words.join(", ")), &quiet().set_font_color(color(AMBER)))?;
+            w.write_with_format(HEAD - 1, 1, format!("{count} changed by hand: {}", words.join(", ")), &quiet().set_font_color(color(AMBER)))?;
         }
         let mut at = HEAD;
         w.write_with_format(at, 0, "Value per share", &strong().set_font_size(14))?;
@@ -1265,13 +1306,15 @@ impl Export<'_> {
         self.title(w, &format!("Sources: {}", m.name), "Every figure in the model: where it is, how it is worked out, and the filing it came from")?;
         self.status(w, self.names.len() - 1)?;
         let head = strong().set_border_bottom(FormatBorder::Thin).set_border_color(color(INK));
-        let widths = [("Key", 28), ("Line", 40), ("Period", 11), ("Kind", 12), ("Where", 17), ("Basis", 60), ("Tag", 44), ("Form", 8), ("Filed", 11), ("Filing", 23), ("Now", 13), ("Lowest", 11), ("Highest", 11), ("Outside", 9)];
+        let widths = [("Key", 28), ("Line", 40), ("Period", 11), ("Kind", 12), ("Where", 17), ("Basis", 60), ("Tag", 44), ("Form", 8), ("Filed", 11), ("Filing", 23), ("Now", 13), ("Lowest", 11), ("Highest", 11), ("Outside", 9), ("Shown", 13)];
         for (i, (h, width)) in widths.into_iter().enumerate() {
             w.write_with_format(HEAD, i as u16, h, &head)?;
             w.set_column_width(i as u16, width)?;
         }
         let (body, link) = (plain(), plain().set_font_color(color(BLUE)));
         let day = plain().set_num_format("yyyy-mm-dd").set_align(FormatAlign::Left);
+        self.about(w)?;
+        let ours = self.ours();
         let mut row = HEAD;
         for id in m.model.ids() {
             row += 1;
@@ -1306,6 +1349,18 @@ impl Export<'_> {
                 let text = format!("IFERROR(IF(MAX({NOW}{n},{LOWEST}{n})>MIN({NOW}{n},{HIGHEST}{n}),1,0),0)");
                 w.write_with_format(row, 13, live(text, f64::from(x < lo || x > hi)), &quiet().set_num_format("0_)"))?;
             }
+            if c.kind != Kind::Input {
+                let f = plain().set_font_color(color(GREEN)).set_num_format(self.number(c.unit));
+                w.write_with_format(row, SHOWN, live(self.cell(self.names.len() - 1, id), held(c.unit, self.get(id))), &f)?;
+            }
+            for (col, case) in (OURS..).zip(&ours) {
+                let Some(x) = case(id).filter(|_| c.kind != Kind::Formula) else { continue };
+                if x.is_nan() {
+                    w.write_with_format(row, col, NONE, &quiet())?;
+                } else {
+                    w.write_with_format(row, col, held(c.unit, x), &plain().set_font_color(color(BLUE)).set_num_format(self.number(c.unit)))?;
+                }
+            }
             let facts = m.sources.get(&id).map_or(&[][..], |s| &s.facts);
             if let Some(f) = facts.first() {
                 let mut tags: Vec<&str> = facts.iter().map(|f| f.tag.as_ref()).collect();
@@ -1323,6 +1378,45 @@ impl Export<'_> {
     }
 }
 
+/// A figure of one case as Tieout would have it, if it has one.
+type Ours<'a> = Box<dyn Fn(CellId) -> Option<f64> + 'a>;
+
+impl Export<'_> {
+    /// What Tieout itself would use in each case. All cases share a figure that is not on the Cases
+    /// tab, so it is given once. A case that a person added is all theirs.
+    fn ours(&self) -> Vec<Ours<'_>> {
+        let one = |i: usize| -> Ours<'_> {
+            if i == 0 {
+                return Box::new(|c| Some(self.m.model.get(&self.m.start, c)));
+            }
+            let opened = self.opened[0].get(i).filter(|d| d.name == self.cases[i].name);
+            Box::new(move |c| opened.filter(|_| self.layout.live.contains_key(&c)).map(|d| self.m.model.get(&d.state, c)))
+        };
+        (0..self.cases.len()).map(one).collect()
+    }
+
+    /// What `tieout check` needs to know to read the workbook back, where a person can see it too.
+    fn about(&self, w: &mut Worksheet) -> Result<(), ExportError> {
+        let m = self.m;
+        let (name, words) = (quiet(), plain());
+        let sheet = self.names.len() - 1;
+        for (row, col, label, text) in [(0, ABOUT, COMPANY, m.ticker.clone()), (0, ABOUT + 2, NUMBER, m.cik.to_string()), (1, ABOUT, PEERS, m.peers.join(" ")), (2, ABOUT, BUYS, m.bought.clone().unwrap_or_default())] {
+            w.write_with_format(row, col, label, &name)?;
+            w.write_with_format(row, col + 1, if text.is_empty() { NONE } else { &text }, &words)?;
+        }
+        w.write_with_format(2, ABOUT + 2, ON_SHOW, &name)?;
+        let green = plain().set_font_color(color(GREEN));
+        w.write_with_format(2, ABOUT + 3, live(self.case_in_use(sheet), (self.live + 1) as f64), &green.clone().set_num_format("0_)"))?;
+        w.write_with_format(HEAD - 1, OURS, "What Tieout itself would use, for tieout check to tell your changes from", &quiet())?;
+        let head = green.set_bold().set_align(FormatAlign::Right).set_border_bottom(FormatBorder::Thin).set_border_color(color(INK));
+        for (i, case) in (0u16..).zip(self.cases) {
+            w.write_with_format(HEAD, OURS + i, Formula::new(self.case_header(i)).set_result(case.name.clone()), &head)?;
+            w.set_column_width(OURS + i, 11)?;
+        }
+        Ok(())
+    }
+}
+
 impl CompanyModel {
     /// The model as an Excel workbook, with the cases it opens with around the plan in `s`.
     pub fn to_xlsx(&self, s: &State) -> Result<Vec<u8>, ExportError> {
@@ -1331,9 +1425,14 @@ impl CompanyModel {
 
     /// The model as an Excel workbook, with every formula live and the case at `live` on show.
     pub fn workbook(&self, cases: &[Case], live: usize) -> Result<Vec<u8>, ExportError> {
+        Ok(self.written(cases, live, None)?.bytes)
+    }
+
+    /// The workbook, with `by_case` on the Cases tab if it is given, and else what differs between the cases.
+    pub(crate) fn written(&self, cases: &[Case], live: usize, by_case: Option<&HashSet<CellId>>) -> Result<Written, ExportError> {
         let s = &cases[live].state;
         let places = place(self);
-        let layout = cases::Layout::new(self, cases, &places);
+        let layout = cases::Layout::new(self, cases, &places, by_case);
         let names: Vec<&'static str> = ["Summary"].into_iter().chain(places.pages.iter().map(|p| p.name)).chain(["Sources"]).collect();
         let revenue = self.model.find(&format!("Revenue.{}", self.last_actual)).map_or(0.0, |c| self.model.get(s, c));
         let mut x = Export {
@@ -1350,6 +1449,7 @@ impl CompanyModel {
             tables: vec![],
             grids: vec![],
             steps: HashMap::new(),
+            settings: vec![],
             verdict: [(Spot { sheet: 0, row: 0, col: 0 }, 0); 2],
         };
         x.plan_tables();
@@ -1384,7 +1484,7 @@ impl CompanyModel {
         for w in sheets {
             book.push_worksheet(w);
         }
-        finish(&book.save_to_buffer()?, &x.tables)
+        Ok(Written { bytes: finish(&book.save_to_buffer()?, &x.tables)?, names: x.names, home: x.places.home, settings: x.settings })
     }
 }
 

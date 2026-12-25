@@ -1,7 +1,7 @@
 //! The tab that chooses the case: what each one assumes, side by side, and what each one gives.
 //! One number says which case is on show, and every tab reads that case's figures from here.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use rust_xlsxwriter::{DataValidation, Format, FormatAlign, FormatBorder, Formula, Worksheet};
 use tieout_engine::{CellId, Kind, Unit};
@@ -36,7 +36,7 @@ pub struct Layout {
 }
 
 impl Layout {
-    pub fn new(m: &CompanyModel, cases: &[Case], places: &Places) -> Layout {
+    pub fn new(m: &CompanyModel, cases: &[Case], places: &Places, by_case: Option<&HashSet<CellId>>) -> Layout {
         let sheet = places.pages.iter().position(|p| p.name == CASES).expect("the cases have a tab") + FIRST;
         let differs = |c: CellId| {
             let x = |i: usize| m.model.get(&cases[i].state, c);
@@ -50,7 +50,8 @@ impl Layout {
         let (mut once, mut lines): (Vec<CellId>, Vec<&str>) = (vec![], vec![]);
         for c in m.model.ids().filter(|&c| m.model.cell(c).kind != Kind::Formula) {
             // Growth and margin are what cases are for, so they are here even when all agree.
-            if !differs(c) && c != m.keys.growth_shift && c != m.keys.margin_shift {
+            let here = by_case.map_or_else(|| differs(c) || c == m.keys.growth_shift || c == m.keys.margin_shift, |all| all.contains(&c));
+            if !here {
                 continue;
             }
             let key = stem(&m.model.cell(c).key);
@@ -60,6 +61,8 @@ impl Layout {
                 None => once.push(c),
             }
         }
+        // In the order of the model, whichever year it was that differed.
+        lines.sort_by_key(|key| m.model.ids().position(|c| stem(&m.model.cell(c).key) == *key));
         let mut live = HashMap::new();
         let assumed = COMPARED + 2 + m.compared().len() as u32 + 1;
         let mut row = assumed;
@@ -83,7 +86,7 @@ impl Layout {
 }
 
 impl Export<'_> {
-    /// What a case was before it was changed in the app. The user's own have nothing to go back to.
+    /// What a case was before it was changed. The user's own have nothing to go back to.
     fn case_was(&self, i: usize, c: CellId) -> Option<f64> {
         let opened = |all: &[Case]| all.get(i).filter(|d| d.name == self.cases[i].name).map(|d| self.m.model.get(&d.state, c));
         let (was, around) = (opened(&self.opened[0])?, opened(&self.opened[1])?);
@@ -104,6 +107,17 @@ impl Export<'_> {
     pub(super) fn case_name(&self, here: usize) -> String {
         let spot = Spot { sheet: self.layout.sheet, row: NAME, col: 1 };
         if here == spot.sheet { spot.cell() } else { format!("{CASES}!{}", spot.cell()) }
+    }
+
+    /// The number of the case in use, as a cell another tab can read.
+    pub(super) fn case_in_use(&self, here: usize) -> String {
+        let spot = Spot { sheet: self.layout.sheet, row: LIVE, col: 1 };
+        if here == spot.sheet { spot.cell() } else { format!("{CASES}!{}", spot.cell()) }
+    }
+
+    /// The name of a case where a person can change it, for another tab.
+    pub(super) fn case_header(&self, i: u16) -> String {
+        format!("{CASES}!{}{}", letters(2 + i), COMPARED + 1)
     }
 
     /// One figure of one case: typed, so an assumption.
@@ -245,7 +259,7 @@ impl Export<'_> {
         Ok(())
     }
 
-    /// Which cases were changed in the app, for one line.
+    /// Which cases were changed by hand, for one line.
     fn case_words(&self, cells: &[(u16, CellId)]) -> Option<String> {
         let mut words = vec![];
         for (i, case) in self.cases.iter().enumerate() {
@@ -261,7 +275,7 @@ impl Export<'_> {
         if more > 0 {
             words.push(format!("and {more} more"));
         }
-        (!words.is_empty()).then(|| format!("changed in the app: {}", words.join(", ")))
+        (!words.is_empty()).then(|| format!("changed by hand: {}", words.join(", ")))
     }
 }
 

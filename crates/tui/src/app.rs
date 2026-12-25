@@ -13,7 +13,7 @@ use ratatui::layout::{Position, Rect};
 use tieout_data::market::MarketInputs;
 use tieout_data::{Company, Statements};
 use tieout_engine::{CellId, Kind, Unit};
-use tieout_models::{Book, CompanyModel, Grid, Hindcast, Party, Sheet, SheetId, Style as RowStyle, limits};
+use tieout_models::{Book, Case, CompanyModel, Grid, Hindcast, Party, Sheet, SheetId, Style as RowStyle, limits};
 
 use crate::desk::Desk;
 use crate::theme::{Depth, Theme};
@@ -41,6 +41,19 @@ pub struct Opened {
     pub market: MarketInputs,
     /// Where the data came from and how fresh it is, in words.
     pub origin: String,
+    /// Cases to open with in place of the usual ones, if they were read from a workbook.
+    pub plan: Option<Plan>,
+}
+
+/// The cases of a workbook, for the model they were taken into.
+pub struct Plan {
+    pub cases: Vec<Case>,
+    pub live: usize,
+    /// The companies already in the model.
+    pub peers: Vec<Party>,
+    pub target: Option<Party>,
+    /// What came of reading it, in a few words.
+    pub said: String,
 }
 
 pub enum Failure {
@@ -351,12 +364,14 @@ impl App {
         let query = self.loading.take().map(|l| l.query).unwrap_or_default();
         match r {
             Ok(o) => {
+                let said = o.plan.as_ref().map(|p| p.said.clone());
                 let d = Desk::new(o);
                 self.round.fetch_add(1, Ordering::Relaxed);
-                self.search = Search::default();
+                // A workbook brings its own peers, so none are looked for.
+                self.search = Search { started: !d.peers.is_empty() || d.target.is_some(), order: d.peers.iter().map(|p| p.ticker.clone()).collect(), ..Search::default() };
                 self.message = match &d.subject {
                     Subject::Filings(_, why) => Some(Message::Info(why.clone())),
-                    Subject::Valued(_) => None,
+                    Subject::Valued(_) => said.map(Message::Info),
                 };
                 self.sheet = if d.subject.valued().is_some() { SheetId::Value } else { SheetId::Filings };
                 for s in &d.book().sheets {

@@ -49,20 +49,23 @@ pub const FUTURES: usize = 20_000;
 
 impl Desk {
     pub fn new(o: Opened) -> Desk {
-        let Opened { subject, company, statements, market, origin } = o;
+        let Opened { subject, company, statements, market, origin, plan } = o;
         // A company without a valuation has its filed figures and nothing to vary.
         let alone = || Case { name: "Base".into(), about: String::new(), state: subject.book().start.clone(), own: Default::default() };
-        let cases = subject.valued().map_or_else(|| vec![alone()], |m| m.cases(&m.start));
+        let (cases, active, peers, target) = match plan {
+            Some(p) => (p.cases, p.live, p.peers, p.target),
+            None => (subject.valued().map_or_else(|| vec![alone()], |m| m.cases(&m.start)), 0, vec![], None),
+        };
         Desk {
             subject,
             company,
             statements,
             market,
             origin,
-            peers: vec![],
-            target: None,
+            peers,
+            target,
             cases,
-            active: 0,
+            active,
             done: vec![],
             undone: vec![],
             derived: None,
