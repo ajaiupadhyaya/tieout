@@ -101,7 +101,7 @@ pub fn choices_text(c: &Choices) -> String {
 
 pub fn hindcast(o: &Opened, as_json: bool) -> Result<(), String> {
     let m = model(o)?;
-    let h = Hindcast::new(&o.company)?;
+    let h = Hindcast::with(&o.company, m.defaults)?;
     if as_json {
         let errors = |e: &Errors| json!({ "median_miss": number(e.typical), "median_miss_of_no_change": number(e.same), "median_lean": number(e.bias), "share_inside_band": number(e.inside), "median_width_of_band": number(e.width) });
         let horizons: Vec<Value> = h.horizons.iter().map(|x| json!({ "years_ahead": x.ahead, "tests": x.count, "revenue": errors(&x.revenue), "margin": errors(&x.margin) })).collect();
@@ -117,7 +117,7 @@ pub fn hindcast(o: &Opened, as_json: bool) -> Result<(), String> {
             "reports_not_used": h.skipped, "note": "This measures error. It is not a trading signal.",
         }));
     }
-    let mut out = format!("{}. {}\nDefault forecasts made from each past annual report, against what was later reported.\n", o.company.name, o.origin);
+    let mut out = format!("{}. {}\n{} forecasts made from each past annual report, against what was later reported.\n", o.company.name, o.origin, if m.defaults == tieout_models::Defaults::Learned { "Learned" } else { "Default" });
     for (name, share) in [("Revenue", true), (h.profit, false)] {
         out += &format!("\n{:16}{:>12}{:>12}{:>12}{:>12}{:>12}{:>8}\n", name.to_uppercase(), "Miss", "No change", "Lean", "In band", "Width", "Tests");
         for x in &h.horizons {
