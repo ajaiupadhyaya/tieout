@@ -222,7 +222,8 @@ fn changes_survive_export_edit_import_and_export_again() {
         (&place(&first, "AverageInterest"), Put::Number(0.0)),
         (&in_case(&first, "GrowthShift", 1), Put::Number(0.04)),
         (&in_case(&first, "GrowthShock.FY28E", 3), Put::Number(-0.05)),
-        (&beside(&first, "Cases", "Case to show", 'B'), Put::Number(2.0)),
+        (&beside(&first, "Summary", "Case to show, by its number", 'B'), Put::Number(2.0)),
+        (&beside(&first, "Cases", "Case to show", 'B'), Put::Shows("2")),
         (&beside(&first, "Cases", "Case in use", 'B'), Put::Shows("2")),
     ]);
     let (t, _) = read(&m, &edited);

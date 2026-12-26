@@ -4,6 +4,8 @@
 pub(crate) mod cases;
 pub(crate) mod formula;
 pub(crate) mod place;
+mod print;
+mod summary;
 mod tables;
 
 use std::borrow::Cow;
@@ -23,6 +25,7 @@ use crate::grids::Down;
 use crate::layout::{SheetId, Style};
 use crate::limits::limits;
 use formula::{Refs, Spot, Writer, letters, reads, shape};
+use print::{BESIDE, FIRST_WIDTH, Paper, WIDTH};
 use place::{CASES, FIRST, HEAD, INTEREST, PASSES, Places, Table, WORKINGS, place};
 
 #[derive(Debug)]
@@ -65,6 +68,10 @@ const RED: u32 = 0xC00000;
 pub(crate) const BY_CASE: &str = "by case: change it on the Cases tab";
 const PASS: &str = "all pass";
 const FAIL: &str = "look at the Summary";
+/// The cell of the Summary that chooses the case.
+const CHOSEN: Spot = Spot { sheet: 0, row: HEAD, col: 1 };
+/// Column of the way back to the Summary, clear of the longest title.
+const BACK: u16 = 5;
 /// Column of the range tab where the figures behind its chart begin.
 const DRAWN: u16 = 11;
 
@@ -91,6 +98,8 @@ struct Look {
     forecast: bool,
     /// Its formula is not that of its neighbours.
     odd: bool,
+    /// The first line of money in a part of a table, or a total.
+    dollar: bool,
 }
 
 /// The formula of one cell as text.
@@ -100,6 +109,14 @@ struct Text {
     /// Taken from another tab as it is.
     link: bool,
     odd: bool,
+}
+
+/// What sets a cell apart from those around it.
+#[derive(Clone, Copy, Default)]
+struct Marks {
+    /// Its row turns from formulas to typed numbers here, or back.
+    breaks: bool,
+    dollar: bool,
 }
 
 /// A formula and where it goes.
@@ -203,6 +220,8 @@ struct Export<'a> {
     settings: Vec<Setting>,
     /// The cell that sums up the checks, once the summary has placed it, and whether they all pass.
     verdict: [(Spot, usize); 2],
+    /// How each tab is printed.
+    papers: Vec<Paper>,
 }
 
 fn color(c: u32) -> Color {
@@ -298,11 +317,20 @@ impl Export<'_> {
         }
     }
 
+    /// The same with a dollar sign, which only the first line of money and a total have.
+    fn figure(&self, unit: Unit, dollar: bool) -> &'static str {
+        match unit {
+            Unit::Money if dollar && self.small => "$#,##0.0_);($#,##0.0);\"–\"_)",
+            Unit::Money if dollar => "$#,##0_);($#,##0);\"–\"_)",
+            _ => self.number(unit),
+        }
+    }
+
     fn look(&mut self, l: Look) -> Format {
         if let Some(f) = self.looks.get(&l) {
             return f.clone();
         }
-        let mut f = plain().set_num_format(self.number(l.unit)).set_font_color(color(match l.ink {
+        let mut f = plain().set_num_format(self.figure(l.unit, l.dollar)).set_font_color(color(match l.ink {
             Ink::Typed | Ink::Assumption => BLUE,
             Ink::Formula => INK,
             Ink::Link => GREEN,
@@ -506,7 +534,7 @@ impl Export<'_> {
     }
 
     /// Writes a cell where it lives, or a link to it anywhere else.
-    fn put(&mut self, w: &mut Worksheet, here: Spot, id: CellId, style: Style, forecast: bool, text: Option<&Text>, breaks: bool) -> Result<(), ExportError> {
+    fn put(&mut self, w: &mut Worksheet, here: Spot, id: CellId, style: Style, forecast: bool, text: Option<&Text>, marks: Marks) -> Result<(), ExportError> {
         let c = self.m.model.cell(id);
         let v = held(c.unit, self.get(id));
         let ink = match (text, c.kind) {
@@ -515,7 +543,7 @@ impl Export<'_> {
             (None, Kind::Input) => Ink::Assumption,
             (None, _) => Ink::Typed,
         };
-        let mut f = self.look(Look { unit: c.unit, ink, style, forecast, odd: breaks || text.is_some_and(|t| t.odd) });
+        let mut f = self.look(Look { unit: c.unit, ink, style, forecast, odd: marks.breaks || text.is_some_and(|t| t.odd), dollar: marks.dollar || style == Style::Total });
         if c.unit == Unit::Number && v >= 1.0 && v.fract() == 0.0 && ink != Ink::Assumption {
             f = f.set_num_format("0_)"); // a count
         }
@@ -558,7 +586,7 @@ impl Export<'_> {
     /// Writes a link to a cell of another tab.
     fn link(&mut self, w: &mut Worksheet, here: Spot, id: CellId, style: Style, forecast: bool) -> Result<(), ExportError> {
         let text = Text { text: self.cell(here.sheet, id), link: true, odd: false };
-        self.put(w, here, id, style, forecast, Some(&text), false)
+        self.put(w, here, id, style, forecast, Some(&text), Marks::default())
     }
 
     /// The one line every tab has in its frozen heading: the case on show, and whether the model agrees with itself.
@@ -586,9 +614,17 @@ impl Export<'_> {
         w.set_screen_gridlines(false);
         w.write_with_format(0, 0, name, &plain().set_bold().set_font_size(16))?;
         w.write_with_format(1, 0, about, &quiet())?;
-        w.set_landscape();
-        w.set_print_fit_to_pages(1, 0);
-        w.set_footer(format!("&L&9{} from SEC filings, by Tieout&C&9&A&R&9&P of &N", self.m.ticker.replace('&', "&&")));
+        self.paper(w, HEAD)
+    }
+
+    fn back(&self, w: &mut Worksheet) -> Result<(), ExportError> {
+        self.go(w, 0, BACK, 0, Spot { sheet: 0, row: 0, col: 0 }, "Back to the Summary")
+    }
+
+    /// Words that lead to a cell when clicked.
+    fn go(&self, w: &mut Worksheet, row: u32, col: u16, sheet: usize, to: Spot, words: &str) -> Result<(), ExportError> {
+        let f = plain().set_font_color(color(BLUE)).set_underline(rust_xlsxwriter::FormatUnderline::Single);
+        w.write_url_with_format(row, col, Url::new(format!("internal:'{}'!{}", self.names[sheet], to.cell())).set_text(words), &if col == 0 { f.set_indent(1) } else { f })?;
         Ok(())
     }
 
@@ -612,10 +648,11 @@ impl Export<'_> {
         };
         let name = self.places.pages[i].name;
         self.title(w, &format!("{name}: {}", self.m.name), about)?;
-        w.set_column_width(0, 46)?;
-        w.set_column_range_width(1, 30, 12.5)?;
+        w.set_column_width(0, FIRST_WIDTH)?;
+        w.set_column_range_width(1, 30, WIDTH)?;
 
         self.status(w, sheet)?;
+        self.back(w)?;
         for h in &self.places.pages[i].heads {
             self.head(w, h.row, &h.title, &h.names, h.wrap)?;
         }
@@ -624,7 +661,12 @@ impl Export<'_> {
         for (at, t) in &mut texts {
             t.odd |= breaks.contains(at);
         }
+        self.sheet_of_paper(&p, i);
+        let mut money = false; // whether this part has shown any
         for r in &p {
+            money &= r.style != Style::Heading && !self.places.pages[i].heads.iter().any(|h| h.row + 1 == r.row);
+            let first = !money && r.cells.iter().any(|c| self.m.model.cell(c.1).unit == Unit::Money);
+            money |= first;
             let label = match r.style {
                 Style::Heading => strong().set_font_color(color(AMBER)),
                 Style::Total => strong(),
@@ -633,7 +675,7 @@ impl Export<'_> {
             };
             w.write_with_format(r.row, 0, r.label.as_str(), &label)?;
             for &(col, c) in &r.cells {
-                self.put(w, Spot { sheet, row: r.row, col }, c, r.style, col > r.actual, texts.get(&(r.row, col)), breaks.contains(&(r.row, col)))?;
+                self.put(w, Spot { sheet, row: r.row, col }, c, r.style, col > r.actual, texts.get(&(r.row, col)), Marks { breaks: breaks.contains(&(r.row, col)), dollar: first })?;
             }
             if let Some(words) = self.edits(&r.cells) {
                 let col = r.basis.map_or_else(|| r.cells.iter().map(|x| x.0).max().unwrap_or(0) + 1, |b| b.0);
@@ -650,8 +692,9 @@ impl Export<'_> {
         let only_table = p0.id.is_some() && p0.heads.len() == 1 && !p0.heads[0].names.is_empty();
         w.set_freeze_panes(if only_table { HEAD + 1 } else { HEAD }, 1)?;
         if only_table {
-            w.set_repeat_rows(0, HEAD)?;
+            self.paper(w, HEAD + 1)?;
         }
+        self.fold(w, &p, i)?;
         w.set_tab_color(color(match p0.id {
             Some(SheetId::Filings) => GREY,
             Some(SheetId::Forecast | SheetId::Stub | SheetId::Capital | SheetId::Value) => AMBER,
@@ -659,6 +702,65 @@ impl Export<'_> {
             _ => INK,
         }));
         self.places.pages[i].rows = p;
+        Ok(())
+    }
+
+    /// What a tab prints: its figures, and what is said beside single ones. Where a line by year
+    /// comes from is left to the Sources tab, which prints it too.
+    fn sheet_of_paper(&mut self, rows: &[place::Row], i: usize) {
+        let page = &self.places.pages[i];
+        let p = &mut self.papers[i + FIRST];
+        for h in &page.heads {
+            p.table(h.row);
+            for n in &h.names {
+                p.holds(h.row, n.0);
+            }
+            if h.wrap {
+                p.heights.insert(h.row, 40.0);
+            }
+        }
+        if page.heads.len() == 1 && !page.heads[0].names.is_empty() {
+            p.repeat = HEAD + 1;
+        }
+        for r in rows {
+            // A heading right under the names of the columns stays with them.
+            if r.style == Style::Heading && !page.heads.iter().any(|h| h.row == r.row || h.row + 1 == r.row) {
+                p.part(r.row);
+            }
+            for c in &r.cells {
+                p.holds(r.row, c.0);
+            }
+            if let Some((col, c)) = r.basis.filter(|_| r.table == Table::Single) {
+                p.says(r.row, col, &self.m.model.cell(c).note);
+            }
+        }
+        // Where the notes on the lines by year begin, the paper ends.
+        let notes = rows.iter().filter(|r| r.table == Table::Years).filter_map(|r| r.basis).map(|b| b.0).min();
+        p.right = p.right.min(notes.unwrap_or(BESIDE).max(BESIDE.min(p.right)));
+    }
+
+    /// Folds in the margin: years older than the forecast tabs show, and the parts of the workings. All start open.
+    fn fold(&self, w: &mut Worksheet, rows: &[place::Row], i: usize) -> Result<(), ExportError> {
+        let page = &self.places.pages[i];
+        if page.name == WORKINGS {
+            for h in &page.heads {
+                let end = page.heads.iter().map(|x| x.row).filter(|&r| r > h.row).min().unwrap_or(page.end + 2);
+                let inside = |r: &&place::Row| r.row > h.row && r.row < end;
+                if let Some(last) = rows.iter().filter(inside).map(|r| r.row).max() {
+                    w.group_rows(h.row + 1, last)?;
+                }
+            }
+            return Ok(());
+        }
+        let (Some(h), true) = (page.heads.first(), page.heads.len() == 1 && rows.iter().all(|r| r.table == Table::Years)) else { return Ok(()) };
+        let old: Vec<u16> = match page.id {
+            Some(SheetId::Filings) => h.names.iter().filter(|n| n.1.len() == 4 && !self.places.ruler.contains(&n.1)).map(|n| n.0).collect(),
+            Some(SheetId::Forecast) => h.names.iter().filter(|n| !n.2).map(|n| n.0).collect(),
+            _ => vec![],
+        };
+        if let (Some(&a), Some(&b)) = (old.iter().min(), old.iter().max()) {
+            w.group_columns(a, b)?;
+        }
         Ok(())
     }
 
@@ -686,14 +788,29 @@ impl Export<'_> {
     /// number of times instead, which needs no setting in Excel and cannot trap an error.
     fn passes(&mut self, w: &mut Worksheet, sheet: usize) -> Result<(), ExportError> {
         self.title(w, &format!("{INTEREST}: {}", self.m.name), "Interest depends on cash, and cash on interest. Each pass starts from the interest of the one before, until it no longer moves. US$ millions")?;
-        w.set_column_width(0, 46)?;
-        w.set_column_range_width(1, 30, 12.5)?;
+        w.set_column_width(0, FIRST_WIDTH)?;
+        w.set_column_range_width(1, 30, WIDTH)?;
         self.status(w, sheet)?;
+        self.back(w)?;
         let groups = std::mem::take(&mut self.places.groups);
+        let mut years: Vec<u16> = groups.iter().flat_map(|g| g.loops.iter().map(|l| l.0)).collect();
+        years.sort_unstable();
+        years.dedup();
+        let years: Vec<_> = years.into_iter().map(|col| (col, self.places.ruler[col as usize - 1].clone(), true)).collect();
+        self.head(w, HEAD, "", &years, false)?;
+        self.paper(w, HEAD + 1)?;
         for (number, g) in groups.iter().enumerate() {
             let title = if g.lines.iter().any(|l| l.0.starts_with("Buyout")) { "The buyout, from the LBO tab" } else { "The company, from the Forecast tab" };
-            let years: Vec<_> = g.loops.iter().map(|&(col, _)| (col, self.places.ruler[col as usize - 1].clone(), true)).collect();
-            self.head(w, g.top, title, &years, false)?;
+            w.write_with_format(g.top, 0, title, &strong().set_font_color(color(AMBER)))?;
+            let p = &mut self.papers[sheet];
+            p.repeat = HEAD + 1;
+            p.table(g.top);
+            for k in 0..=PASSES {
+                p.part(g.pass(k));
+            }
+            for l in &g.loops {
+                p.holds(g.end() - 1, l.0);
+            }
             let closing: Vec<usize> = (0..g.lines.len()).filter(|&i| g.lines[i].1).collect();
             // The cell of a line in a year, and that year's passes.
             let find = |line: usize, year: usize| g.loops[year].1.iter().position(|c| self.places.members[c].line == line).map(|i| (i, g.loops[year].1[i]));
@@ -755,7 +872,7 @@ impl Export<'_> {
                 for (col, unit, text, v) in cells {
                     let v = held(unit, v);
                     let ink = if text.is_some() { Ink::Formula } else { Ink::Typed };
-                    let f = self.look(Look { unit, ink, style, forecast: true, odd: text.as_ref().is_some_and(|t| t.odd) });
+                    let f = self.look(Look { unit, ink, style, forecast: true, odd: text.as_ref().is_some_and(|t| t.odd), dollar: style == Style::Total });
                     match text {
                         Some(t) => w.write_with_format(row, col, live(t.text, v), &f)?,
                         None => w.write_with_format(row, col, v, &f)?,
@@ -766,7 +883,7 @@ impl Export<'_> {
             w.group_rows(g.pass(1), g.pass(PASSES - 1) - 1)?;
         }
         self.places.groups = groups;
-        w.set_freeze_panes(HEAD, 1)?;
+        w.set_freeze_panes(HEAD + 1, 1)?;
         w.set_tab_color(color(RULE));
         Ok(())
     }
@@ -806,7 +923,7 @@ impl Export<'_> {
     /// The ends that need the model run again, and the chart.
     fn range(&mut self, w: &mut Worksheet, i: usize) -> Result<(), ExportError> {
         let here = i + FIRST;
-        let link = self.look(Look { unit: Unit::PerShare, ink: Ink::Link, style: Style::Line, forecast: false, odd: true });
+        let link = self.look(Look { unit: Unit::PerShare, ink: Ink::Link, style: Style::Line, forecast: false, odd: true, dollar: false });
         let helper = quiet().set_num_format(self.number(Unit::PerShare));
         let head = quiet().set_align(FormatAlign::Right).set_border_bottom(FormatBorder::Thin).set_border_color(color(INK));
         w.write_with_format(HEAD, 4, "What low and high stand for", &quiet().set_indent(1).set_border_bottom(FormatBorder::Thin).set_border_color(color(INK)))?;
@@ -897,7 +1014,9 @@ impl Export<'_> {
         dress(&mut chart);
         chart.title().set_hidden(); // the cell above says it, with the price of the day
         chart.x_axis().set_major_gridlines_line(&ChartLine::new().set_color(color(BAND)));
-        w.insert_chart(title + 1, 0, &chart)?;
+        w.insert_chart(title + 2, 0, &chart)?;
+        self.papers[here].table(title);
+        self.papers[here].holds(title + 23, 8);
         Ok(())
     }
 
@@ -953,7 +1072,7 @@ impl Export<'_> {
             rows.push(("Futures drawn".into(), sim.trials as f64, Unit::Number));
             rows.push(("Futures without a value, left out".into(), sim.failed as f64, Unit::Number));
             rows.push(("Futures in which the owners get nothing".into(), sim.worthless as f64, Unit::Number));
-            rows.push(("Start of the random numbers; the same start gives the same futures".into(), 7.0, Unit::Number));
+            rows.push(("Start of the random numbers".into(), 7.0, Unit::Number));
             rows.push(("Share of futures worth more than today's price".into(), sim.above(price), Unit::Percent));
             rows.extend(sim.drivers.iter().map(|(n, x)| (format!("Share of the spread: {}", n.to_lowercase()), *x, Unit::Percent)));
         } else if let Some(c) = self.m.options(self.s) {
@@ -969,188 +1088,15 @@ impl Export<'_> {
         }
         let mut at = self.places.pages[i].end + 1;
         w.write_with_format(at, 0, "Copied from the app: these numbers do not recalculate", &strong().set_font_color(color(AMBER)))?;
+        self.papers[i + FIRST].table(at);
+        self.papers[i + FIRST].says(at, 2, &about);
         w.write_with_format(at, 2, about, &quiet())?;
         for (label, v, unit) in rows {
             at += 1;
+            self.papers[i + FIRST].holds(at, 1);
             w.write_with_format(at, 0, label, &quiet().set_indent(1))?;
             self.table_cell(w, at, 1, held(unit, v), &quiet().set_num_format(if unit == Unit::Number { "#,##0_)" } else { self.number(unit) }))?;
         }
-        Ok(())
-    }
-
-    fn summary(&mut self, w: &mut Worksheet) -> Result<(), ExportError> {
-        let m = self.m;
-        let bank = m.is_bank();
-        self.title(w, &m.name, &format!("{} · valued at {} · built from its filings to {} ({})", m.ticker, m.price_date.format("%-d %b %Y"), m.balance.1.format("%-d %b %Y"), m.balance.0))?;
-        w.set_column_width(0, 46)?;
-        w.set_column_range_width(1, 12, 12.5)?;
-        w.set_tab_color(color(AMBER));
-        let heading = strong().set_font_color(color(AMBER));
-        let plain_edits = m.model.ids().filter_map(|c| Some((None, c, self.was(c)?)));
-        let edited: Vec<_> = plain_edits.chain(self.case_edits().into_iter().map(|(i, c, was)| (Some(i), c, was))).collect();
-        if !edited.is_empty() {
-            let mut words: Vec<_> = edited
-                .iter()
-                .take(3)
-                .map(|&(i, c, was)| {
-                    let x = m.model.cell(c);
-                    let (now, case) = i.map_or((self.get(c), String::new()), |i: usize| (m.model.get(&self.cases[i].state, c), format!(", {}", self.cases[i].name)));
-                    format!("{}{}{case} {} (was {})", x.label, x.period.as_ref().map_or(String::new(), |p| format!(" {p}")), said(x.unit, now), said(x.unit, was))
-                })
-                .collect();
-            if edited.len() > 3 {
-                words.push(format!("and {} more, marked where they are", edited.len() - 3));
-            }
-            let count = if edited.len() == 1 { "1 figure was".into() } else { format!("{} figures were", edited.len()) };
-            w.write_with_format(HEAD - 1, 1, format!("{count} changed by hand: {}", words.join(", ")), &quiet().set_font_color(color(AMBER)))?;
-        }
-        let mut at = HEAD;
-        w.write_with_format(at, 0, "Value per share", &strong().set_font_size(14))?;
-        let v = m.keys.value;
-        w.write_with_format(at, 1, live(self.cell(0, v), self.get(v)), &strong().set_font_size(18).set_font_color(color(AMBER)).set_num_format("$#,##0.00"))?;
-        w.set_row_height(at, 28)?;
-        for key in ["Price", "Upside", "ExitValue", "EnterpriseValue", "EquityValue", if bank { "EquityRate" } else { "Wacc" }, "TerminalGrowth", "TerminalShare"] {
-            let Some(c) = self.find(key) else { continue };
-            at += 1;
-            w.write_with_format(at, 0, m.model.cell(c).label.as_str(), &plain().set_indent(1))?;
-            self.link(w, Spot { sheet: 0, row: at, col: 1 }, c, Style::Line, false)?;
-        }
-
-        // The years, as links.
-        at += 2;
-        let Some(plan) = m.sheets.iter().find(|s| s.id == SheetId::Forecast) else { return Ok(()) };
-        let years = at;
-        w.write_with_format(at, 0, "US$ millions", &quiet())?;
-        for (j, c) in plan.columns.iter().enumerate() {
-            let f = strong().set_align(FormatAlign::Right).set_border_bottom(FormatBorder::Thin).set_border_color(color(INK));
-            w.write_with_format(at, j as u16 + 1, c.as_str(), &if j >= plan.actual { f.set_background_color(color(BAND)) } else { f })?;
-        }
-        let lines: &[(&str, Style)] = if bank {
-            &[("Revenue", Style::Line), ("Growth", Style::Ratio), ("NetInterestIncome", Style::Line), ("CommonIncome", Style::Line), ("ReturnOnEquity", Style::Ratio), ("ExcessReturn", Style::Total)]
-        } else {
-            &[("Revenue", Style::Line), ("Growth", Style::Ratio), ("OperatingIncome", Style::Line), ("OperatingMargin", Style::Ratio), ("NetIncome", Style::Line), ("FreeCashFlow", Style::Total)]
-        };
-        // Where the forecast tab shows them, or else where they are worked out, so that every year of a line comes from one row there.
-        let forecast = self.page_of(SheetId::Forecast).expect("there is a plan") + FIRST;
-        let mut row_of = HashMap::new();
-        for &(key, style) in lines {
-            let cells: Vec<_> = plan.columns.iter().map(|c| self.find(&format!("{key}.{c}"))).collect();
-            let Some(&c) = cells.iter().rev().flatten().next() else { continue };
-            at += 1;
-            row_of.insert(key, at);
-            w.write_with_format(at, 0, m.model.cell(c).label.as_str(), &if style == Style::Ratio { plain().set_italic().set_indent(1) } else { plain().set_indent(1) })?;
-            for (j, c) in cells.iter().enumerate() {
-                if let Some(c) = c {
-                    let from = self.places.shown.get(&(forecast, *c)).unwrap_or(&self.places.home[c]);
-                    let text = Text { text: format!("{}!{}", self.names[from.sheet], from.cell()), link: true, odd: false };
-                    self.put(w, Spot { sheet: 0, row: at, col: j as u16 + 1 }, *c, style, j >= plan.actual, Some(&text), false)?;
-                }
-            }
-        }
-        let (second, line) = if bank { ("CommonIncome", "ReturnOnEquity") } else { ("OperatingIncome", "OperatingMargin") };
-        if let (Some(&a), Some(&b)) = (row_of.get("Revenue"), row_of.get(second)) {
-            let words = if bank { ("Profit for common shares", "Return on equity") } else { ("Operating income", "Operating margin") };
-            let chart = self.chart("Summary", (years, 1, plan.columns.len() as u16), &[(a, "Revenue", 0xD8D2C6), (b, words.0, AMBER)], row_of.get(line).map(|&r| (r, words.1)), "Reported, then forecast. US$ millions", false);
-            at += 2;
-            w.insert_chart(at, 0, &chart)?;
-            at += 15;
-        }
-
-        let tests = self.tests();
-        let mut told = vec![];
-        for area in Area::ALL {
-            at += if area == Area::Arithmetic { 1 } else { 2 };
-            w.write_with_format(at, 0, area.title(), &heading)?;
-            let head = quiet().set_align(FormatAlign::Right);
-            let heads: &[&str] = match area {
-                Area::Arithmetic => &["Limit"],
-                Area::Filings => &["Needed", "Found"],
-                Area::Plausible => &["Limit", "Worst", "First in"],
-            };
-            for (col, name) in (2..).zip(heads) {
-                w.write_with_format(at, col, *name, &head)?;
-            }
-            let first = at + 1;
-            let mut looks = 0;
-            for t in tests.iter().filter(|t| t.area == area) {
-                at += 1;
-                looks += usize::from(t.outcome == Outcome::Look);
-                w.write_with_format(at, 0, t.label.as_str(), &plain().set_indent(1))?;
-                let room = format!("C{}", at + 1);
-                w.write_with_format(at, 1, Formula::new(t.text.replace("ROOM", &room)).set_result(shown(t.outcome)), &strong().set_align(FormatAlign::Right))?;
-                if let Some(x) = t.room {
-                    w.write_with_format(at, 2, x, &quiet().set_num_format("General"))?;
-                }
-                if let Some((text, x, unit)) = &t.worst {
-                    w.write_with_format(at, 3, live(text.clone(), *x), &quiet().set_num_format(if area == Area::Filings { "0_)" } else { self.number(*unit) }))?;
-                }
-                if let Some((text, year)) = &t.first {
-                    let text = text.replace("{}", &(at + 1).to_string());
-                    // Each reads another table, so none is the formula beside it.
-                    let f = quiet().set_align(FormatAlign::Right).set_border_left(FormatBorder::Dotted).set_border_left_color(color(AMBER));
-                    w.write_with_format(at, 4, Formula::new(text).set_result(year.as_str()), &f)?;
-                }
-                if !t.words.is_empty() {
-                    w.write_with_format(at, 3, t.words.as_str(), &quiet())?;
-                }
-            }
-            if area == Area::Filings {
-                continue;
-            }
-            at += 1;
-            let bad = format!("COUNTIF(B{}:B{at},\"LOOK\")", first + 1);
-            let total = strong().set_align(FormatAlign::Right).set_border_top(FormatBorder::Thin);
-            if area == Area::Arithmetic {
-                w.write_with_format(at, 0, "Together, as every tab shows it", &strong())?;
-                w.write_with_format(at, 1, Formula::new(format!("IF({bad}=0,\"{PASS}\",\"{FAIL}\")")).set_result(if looks == 0 { PASS } else { FAIL }), &total)?;
-            } else {
-                w.write_with_format(at, 0, "Questions, as every tab counts them", &strong())?;
-                w.write_with_format(at, 1, live(bad, looks as f64), &total.set_num_format("0_)"))?;
-            }
-            told.push((Spot { sheet: 0, row: at, col: 1 }, looks));
-        }
-        self.verdict = [told[0], told[1]];
-        self.status(w, 0)?;
-
-        at += 2;
-        w.write_with_format(at, 0, "How to use it", &heading)?;
-        for (sample, words) in [
-            (plain().set_font_color(color(BLUE)).set_background_color(color(PALE)), "Blue on yellow: an assumption. Change it and everything follows."),
-            (plain().set_font_color(color(BLUE)), "Blue: a figure as filed, or a market figure."),
-            (plain(), "Black: a formula."),
-            (plain().set_font_color(color(GREEN)), "Green: taken from another tab."),
-            (plain().set_border_left(FormatBorder::Dotted).set_border_left_color(color(AMBER)), "Dotted on its left: a formula that differs from its neighbour, such as the first forecast year."),
-        ] {
-            at += 1;
-            w.write_with_format(at, 0, words, &sample.set_indent(1))?;
-        }
-        at += 1;
-        w.write_with_format(at, 0, "The Cases tab chooses which case every tab shows, and compares them all.", &plain().set_indent(1))?;
-        at += 1;
-        w.write_with_format(at, 0, "Money and shares are in millions on every tab, so type 5 billion as 5,000.", &plain().set_indent(1))?;
-        if !self.places.groups.is_empty() {
-            at += 1;
-            w.write_with_format(at, 0, format!("Interest depends on cash and cash on interest. The Interest tab works through that {PASSES} times, so Excel needs no special setting."), &plain().set_indent(1))?;
-        }
-        at += 2;
-        w.write_with_format(at, 0, "Tabs", &heading)?;
-        for (name, words) in self.names.clone().into_iter().skip(1).zip(self.contents()) {
-            at += 1;
-            w.write_url_with_format(at, 0, Url::new(format!("internal:'{name}'!A1")).set_text(name), &plain().set_indent(1).set_font_color(color(BLUE)).set_underline(rust_xlsxwriter::FormatUnderline::Single))?;
-            w.write_with_format(at, 1, words, &quiet())?;
-        }
-        if !m.warnings.is_empty() {
-            at += 2;
-            w.write_with_format(at, 0, "Know before trusting it", &heading)?;
-            for note in &m.warnings {
-                at += 1;
-                w.merge_range(at, 0, at, 9, note, &plain().set_text_wrap().set_align(FormatAlign::Top).set_indent(1))?;
-                w.set_row_height(at, 13.5 * (note.chars().count() / 135 + 1) as f64)?;
-            }
-        }
-        at += 2;
-        w.write_with_format(at, 0, "A model, not advice. The arithmetic is checked; whether the forecast comes true is not something it can know.", &quiet())?;
-        w.set_freeze_panes(HEAD, 0)?;
         Ok(())
     }
 
@@ -1308,6 +1254,7 @@ impl Export<'_> {
         let m = self.m;
         self.title(w, &format!("Sources: {}", m.name), "Every figure in the model: where it is, how it is worked out, and the filing it came from")?;
         self.status(w, self.names.len() - 1)?;
+        self.back(w)?;
         let head = strong().set_border_bottom(FormatBorder::Thin).set_border_color(color(INK));
         let widths = [("Key", 28), ("Line", 40), ("Period", 11), ("Kind", 12), ("Where", 17), ("Basis", 60), ("Tag", 44), ("Form", 8), ("Filed", 11), ("Filing", 23), ("Now", 13), ("Lowest", 11), ("Highest", 11), ("Outside", 9), ("Shown", 13)];
         for (i, (h, width)) in widths.into_iter().enumerate() {
@@ -1374,6 +1321,9 @@ impl Export<'_> {
                 w.write_url_with_format(row, 9, Url::new(tieout_data::filing_url(m.cik, &f.accn)).set_text(f.accn.as_ref()), &link)?;
             }
         }
+        // Too wide to be read at one size with the rest: what an assumption may be is left out.
+        self.paper(w, HEAD + 1)?;
+        w.set_print_fit_to_pages(1, 0).set_print_area(0, 0, row, 9)?;
         w.autofilter(HEAD, 0, row, widths.len() as u16 - 1)?;
         w.set_freeze_panes(HEAD + 1, 1)?;
         w.set_tab_color(color(RULE));
@@ -1458,7 +1408,9 @@ impl CompanyModel {
             steps: HashMap::new(),
             settings: vec![],
             verdict: [(Spot { sheet: 0, row: 0, col: 0 }, 0); 2],
+            papers: vec![],
         };
+        x.papers = x.names.iter().map(|_| Paper::default()).collect();
         x.plan_tables();
 
         let mut book = Workbook::new();
@@ -1487,6 +1439,10 @@ impl CompanyModel {
                 x.copied(&mut sheets[i + FIRST], i, id)?;
             }
         }
+        let last = x.names.len() - 1;
+        for (i, w) in sheets.iter_mut().enumerate().take(last) {
+            x.print(w, i)?;
+        }
         x.sources(sheets.last_mut().expect("there are always tabs"))?;
         for w in sheets {
             book.push_worksheet(w);
@@ -1505,6 +1461,13 @@ fn finish(bytes: &[u8], tables: &[DataTable]) -> Result<Vec<u8>, ExportError> {
         let name = f.name()?.into_owned();
         let mut data = vec![];
         f.read_to_end(&mut data)?;
+        // The bars of the Summary's chart are thick lines. They have to end where the figure does, not half their width later.
+        if name.starts_with("xl/charts/chart") {
+            let text = String::from_utf8_lossy(&data);
+            if text.contains("<c:errBars>") {
+                data = text.replace("<a:ln w=", "<a:ln cap=\"flat\" w=").into_bytes();
+            }
+        }
         let here: Vec<&DataTable> = tables.iter().filter(|t| name == format!("xl/worksheets/sheet{}.xml", t.sheet + 1)).collect();
         if !here.is_empty() {
             let mut text = String::from_utf8_lossy(&data).into_owned();

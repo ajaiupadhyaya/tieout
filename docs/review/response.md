@@ -62,7 +62,6 @@ fell short of its first nine months in 13 of 14 years. The default stays. [Every
 
 - A bootstrapped curve for loan rates in place of par yields, and pivoted QR for the five-factor regression. The first is labelled an approximation.
 - A date for each saved market figure, sources for the steps behind peers' figures, and a mode that ignores the user's cache.
-- A fuller Summary, with the case selector on it. This is the fourth stage.
 
 ## Closed since
 
