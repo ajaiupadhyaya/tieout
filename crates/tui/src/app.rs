@@ -693,6 +693,14 @@ impl App {
 
     fn edit(&mut self, edits: Vec<(CellId, f64)>) {
         if let Some(d) = &mut self.desk {
+            for &(id, x) in &edits {
+                let c = d.book().model.cell(id);
+                if !tieout_models::allowed(&c.key, c.unit, x) && !x.is_nan() {
+                    let (a, b) = tieout_models::bounds(&c.key, c.unit);
+                    self.message = Some(Message::Info(format!("{} requires {} to {}", c.label, format::alone(c.unit, a), format::alone(c.unit, b))));
+                    return;
+                }
+            }
             let changed = d.edit(&edits);
             self.warm(changed);
         }

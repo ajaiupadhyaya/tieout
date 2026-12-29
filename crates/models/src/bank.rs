@@ -342,7 +342,7 @@ impl Work<'_> {
         let note = format!("rolled forward to {} at the cost of equity, less dividends over that time", self.price_date.format("%-d %b %Y"));
         let now = self.formula("EquityValue", None, "Equity value", Money, &note, to_date(equity.into()));
         let value = self.per_share(cap.market.shares, now);
-        let diluted = self.cells["DilutedCount"];
+
         let price = cap.market.price;
         let upside = self.formula("Upside", None, "Value over price", Percent, "", value / price - 1.0);
 
@@ -358,7 +358,7 @@ impl Work<'_> {
         let shift = self.input("ExitShift", None, "Price ÷ book at the end, change from today", Multiple, "default: today's own multiple, unchanged", 0.0);
         let exit_multiple = self.formula("ExitMultiple", None, "Price ÷ book at the end", Multiple, "", multiple + shift);
         let exit = self.formula("ExitEquity", None, "Equity value, multiple method", Money, "forecast excess returns, then sold at that multiple", plan.opening + near + (exit_multiple - 1.0) * open * discount(rate, end));
-        let exit_value = self.formula("ExitValue", None, "Value per share, multiple method", PerShare, "", to_date(exit.into()) / diluted);
+        let exit_value = self.exit_share(cap.market.shares,to_date(exit.into()));
         let _ = cap.cost_of_equity;
         Keys {
             price,

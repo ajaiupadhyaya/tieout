@@ -147,6 +147,9 @@ impl std::ops::Deref for CompanyModel {
 
 impl CompanyModel {
     pub fn build(c: &Company, s: &Statements, market: &MarketInputs, o: &Options) -> Result<CompanyModel, ModelError> {
+        if market.quote.as_ref().is_some_and(|q| q.value.currency != "USD") {
+            return Err(ModelError::Unsupported("A USD quote or an explicit currency conversion is required"));
+        }
         // Prices count today's shares, so the filings must too.
         let s = &s.clone().restated(market.splits.as_ref().map_or(&[], |x| &x.value));
         if let Some(why) = s.template.unsupported() {
@@ -164,6 +167,52 @@ impl CompanyModel {
         let mut w = Work::new(c, s, market);
         w.warn_about(c);
         w.history();
+        if let Some(filed) = w.sources.values().flat_map(|s| &s.facts).map(|f| f.filed).max()
+            && market.quote.is_some()
+            && filed > w.price_date
+        {
+            w.warnings.push(format!("Price {} predates a filing used in the model ({filed}). Refresh before comparing.", w.price_date));
+        }
+        let ties = s.ties(w.balance);
+        let details = ties
+            .iter()
+            .map(|x| {
+                format!(
+                    "{} — {}",
+                    x.kind.label(),
+                    match x.status {
+                        tieout_data::TieStatus::Tied => "verified",
+                        tieout_data::TieStatus::Broken => "broken",
+                        tieout_data::TieStatus::Untestable(why) => why,
+                    }
+                )
+            })
+            .collect::<Vec<_>>();
+        w.warnings.push(format!("Filing coverage at {}. {}", w.label(w.balance), details.join(". ")));
+        w.given(
+            "FilingFailures",
+            None,
+            "Broken filing checks",
+            Unit::Number,
+            "independent filing tests at import",
+            ties.iter().filter(|t| t.status == tieout_data::TieStatus::Broken).count() as f64,
+        );
+        w.given(
+            "NoFilingEvidence",
+            None,
+            "No core filing checks available",
+            Unit::Number,
+            "one if neither statement could be tested",
+            if ties[..2].iter().all(|t| matches!(t.status, tieout_data::TieStatus::Untestable(_))) { 1. } else { 0. },
+        );
+        w.given(
+            "TestedFilings",
+            None,
+            "Testable core filing checks",
+            Unit::Number,
+            "independent balance and cash-flow checks at import",
+            ties[..2].iter().filter(|t| !matches!(t.status, tieout_data::TieStatus::Untestable(_))).count() as f64,
+        );
         w.carry_forward();
         if s.template == Template::Bank {
             return Self::bank(w, c, o);

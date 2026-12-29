@@ -127,8 +127,19 @@ impl Work<'_> {
         use Unit::*;
         let years = self.recent(10);
         let profit = if self.s.template == tieout_data::Template::Bank { Line::PretaxIncome } else { Line::OperatingIncome };
-        let growth: Vec<f64> = years.windows(2).filter_map(|w| Some(self.past(Line::Revenue, w[1])? / self.past(Line::Revenue, w[0])? - 1.0)).filter(|x| x.is_finite()).collect();
-        let margin: Vec<f64> = years.iter().filter_map(|&c| Some(self.past(profit, c)? / self.past(Line::Revenue, c)?)).filter(|x| x.is_finite()).collect();
+        // Keep a common contiguous window. A missing year breaks both AR lags and return intervals.
+        let mut pairs = Vec::new();
+        for &c in years.iter().rev() {
+            let (Some(r), Some(p)) = (self.past(Line::Revenue, c), self.past(profit, c)) else { break };
+            let year = self.s.column(c).fiscal_year;
+            if r <= 0. || !(p / r).is_finite() || pairs.last().is_some_and(|&(y, _, _)| y != year + 1) {
+                break;
+            }
+            pairs.push((year, r, p / r));
+        }
+        pairs.reverse();
+        let growth: Vec<_> = pairs.windows(2).map(|w| w[1].1 / w[0].1 - 1.).collect();
+        let margin: Vec<_> = pairs.iter().map(|p| p.2).collect();
         let fit = spread_of(&growth, &margin);
         let r = fit.unwrap_or(Spread { growth: 0.02, margin: 0.02, keep: 0.5, link: 0.0 });
         let from = match fit {
@@ -144,7 +155,10 @@ impl Work<'_> {
 
         // What is filed is no longer uncertain.
         let (open, note) = match self.s.year_to_date().map(|c| self.s.column(c)) {
-            Some(c) => (1.0 - ((c.end - c.start).num_days() as f64 / 91.3).round().min(4.0) / 4.0, format!("the rest is in the report for {}; shocks to that year shrink by as much", c.label)),
+            Some(c) => (
+                1.0 - ((c.end - c.start).num_days() as f64 / 91.3).round().min(4.0) / 4.0,
+                format!("the rest is in the report for {}; industrial shocks apply directly to the remaining sales base", c.label),
+            ),
             None => (1.0, "nothing of it is filed yet".to_string()),
         };
         self.input("RiskLeft", None, "First forecast year still open", Percent, &note, open);
@@ -270,10 +284,16 @@ impl CompanyModel {
         let cells: Vec<CellId> = year("GrowthShock").chain(year("MarginShock")).chain([self.keys.wacc_shift, self.keys.terminal_growth]).collect();
         Draws {
             base: cells.iter().map(|&c| self.model.get(s, c)).collect(),
-            floor: year("GrowthRate").map(|c| -0.9 - self.model.get(s, c) - shift).collect(),
+            floor: self
+                .forecast_labels
+                .iter()
+                .map(|p| {
+                    -0.9 - get(&format!("GrowthRate.{p}")) - shift - self.model.find(&format!("OperatingDrivers.{p}")).map_or(0., |c| self.model.get(s, c))
+                })
+                .collect(),
             cells,
             seed,
-            open: get("RiskLeft").clamp(0.0, 1.0),
+            open: if !self.is_bank() && self.balance.0 != self.last_actual { 1. } else { get("RiskLeft").clamp(0.0, 1.0) },
             growth: get("RiskGrowth"),
             margin: get("RiskMargin"),
             keep: get("RiskKeep").clamp(-1.0, 1.0),
@@ -317,7 +337,7 @@ impl CompanyModel {
         let named: f64 = drivers.iter().map(|d| d.1).sum();
         drivers.push(("Everything else", if named > 0.0 { (1.0 - named).max(0.0) } else { 0.0 }));
 
-        values.retain(|v| !v.is_nan());
+        values.retain(|v| v.is_finite());
         let mut worthless = 0;
         for v in &mut values {
             worthless += usize::from(*v <= 0.0);

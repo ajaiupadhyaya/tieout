@@ -38,6 +38,9 @@ impl Work<'_> {
     /// How many forecast years end by the fiscal year end nearest to the price date: none
     /// or one. Deals close there, and "the year ahead" is the one after it.
     pub fn closing(&self) -> usize {
+        if self.balance != self.s.last_annual() {
+            return 1;
+        }
         let end = self.s.column(self.s.last_annual()).end;
         ((self.price_date - end).num_days() as f64 / 365.0).round().clamp(0.0, 1.0) as usize
     }
@@ -52,6 +55,8 @@ impl Work<'_> {
             return c;
         }
         let saved = if p.saved { ", saved with the app" } else { "" };
+        let refs = if p.filings.is_empty() { "accessions unavailable".into() } else { p.filings.join(", ") };
+        let saved = format!("{saved}. {} inputs through {}. {refs}", p.ticker, p.balance_date);
         let key = format!("Other{key}");
         match v {
             Some(v) => self.given(&key, Some(&period), label, unit, &format!("{note}{saved}"), v),

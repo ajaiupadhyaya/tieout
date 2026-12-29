@@ -64,11 +64,12 @@ lines! {
     LongInvestments Assets "Long-term investments" line;
     Goodwill Assets "Goodwill" line;
     Intangibles Assets "Intangibles" line;
+    Trademarks Assets "Indefinite-lived trademarks" line;
     OtherAssets Assets "Other assets" line;
     TotalAssets Assets "Total assets" total;
 
     Deposits Liabilities "Deposits" line;
-    Payables Liabilities "Accounts payable" line;
+    Payables Liabilities "Trade payables" line;
     ShortDebt Liabilities "Short-term & current debt" line;
     OtherCurrentLiabilities Liabilities "Other current liabilities" line;
     CurrentLiabilities Liabilities "Current liabilities" total;
@@ -98,6 +99,9 @@ lines! {
     NetCashChange CashFlow "Net change in cash" total;
 
     PreferredEquity Memo "Preferred stock" line;
+    PayablesAccrued Memo "Payables including accruals" line;
+    DeferredAssets Memo "Deferred tax assets, net" line;
+    DeferredLiabilities Memo "Deferred tax liabilities, net" line;
     RetainedEarnings Memo "Retained earnings" line;
     FinanceLeases Memo "Finance leases" line;
     Amortization Memo "Amortization of intangibles" line;

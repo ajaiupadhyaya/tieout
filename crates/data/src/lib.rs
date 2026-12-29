@@ -16,5 +16,5 @@ pub mod yields;
 pub use facts::{Company, Fact, FactRef, Facts, FilingRef, ParseError, filing_url};
 pub use line::{Line, Section};
 pub use normalize::{Col, Column, ColumnKind, How, Sourced, Statements, StatementsError, Template};
-pub use store::{Fetched, Store, StoreError, contact_header};
+pub use store::{Fetched, Store, StoreError, contact_header, digest};
 pub use tie::{Tie, TieKind, TieStatus};

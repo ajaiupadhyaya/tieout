@@ -3,6 +3,7 @@
 mod depth;
 mod index;
 mod load;
+mod scenarios;
 
 use std::io::{IsTerminal, Write};
 use std::path::PathBuf;
@@ -31,6 +32,9 @@ Tieout: company models that trace every figure to its filing.
   tieout options TICKER            print what being able to expand, close or wait is worth
   tieout hindcast TICKER           print how far default forecasts made from past reports missed
   tieout export TICKER [FILE]      write an Excel workbook with live formulas
+  tieout scenarios TICKER          case comparison as CSV for Sheets or --json
+  --snapshot                       bundled data only, independent of the cache
+  --overrides FILE                 versioned scenario file for export or scenarios
   tieout contact [NAME EMAIL]      show or set how you introduce yourself to SEC
   tieout contact --forget          delete it
 
@@ -45,8 +49,16 @@ Models show what assumptions imply. They are not investment advice.
 fn main() -> ExitCode {
     let mut words = vec![];
     let (mut json, mut offline, mut motion, mut forget) = (false, false, std::env::var_os("NO_MOTION").is_none(), false);
-    for a in std::env::args().skip(1) {
+    let mut args = std::env::args().skip(1);
+    let mut snapshot = false;
+    let mut overrides = None;
+    while let Some(a) = args.next() {
         match a.as_str() {
+            "--snapshot" => snapshot = true,
+            "--overrides" => {
+                let Some(path) = args.next() else { return fail("Supply an overrides file") };
+                overrides = Some(path);
+            }
             "--json" => json = true,
             "--offline" => offline = true,
             "--no-motion" => motion = false,
@@ -63,13 +75,27 @@ fn main() -> ExitCode {
             _ => words.push(a),
         }
     }
-    let library = Library::new(Library::default_home(), offline);
+    let overrides = overrides.as_deref();
+    let command = words.first().map(String::as_str);
+    if overrides.is_some() && !matches!(command, Some("export" | "scenarios")) {
+        return fail("Use --overrides with scenarios or export");
+    }
+    if snapshot
+        && !matches!(
+            command,
+            Some("scenarios" | "dcf" | "export" | "statements" | "simulate" | "comps" | "lbo" | "merger" | "range" | "credit" | "options" | "hindcast")
+        )
+    {
+        return fail("Use --snapshot with a reporting command");
+    }
+    let library = if snapshot { Library::snapshot() } else { Library::new(Library::default_home(), offline) };
     let words: Vec<&str> = words.iter().map(String::as_str).collect();
     let result = match words[..] {
         ["statements", t] => open(&library, t).and_then(|o| statements(&o, json)),
         ["dcf", t] => open(&library, t).and_then(|o| dcf(&o, json)),
-        ["export", t] => open(&library, t).and_then(|o| export(&library, &o, None)),
-        ["export", t, file] => open(&library, t).and_then(|o| export(&library, &o, Some(file.into()))),
+        ["scenarios", t] => open(&library, t).and_then(|o| scenarios::print(o.subject.valued().ok_or("No model")?, overrides, json)),
+        ["export", t] => open(&library, t).and_then(|o| export(&library, &o, None, overrides)),
+        ["export", t, file] => open(&library, t).and_then(|o| export(&library, &o, Some(file.into()), overrides)),
         ["comps", t, ref peers @ ..] => open(&library, t).and_then(|o| deal(&library, o, SheetId::Peers, peers, json)),
         ["lbo", t] => open(&library, t).and_then(|o| deal(&library, o, SheetId::Buyout, &[], json)),
         ["merger", t] => open(&library, t).and_then(|o| deal(&library, o, SheetId::Merger, &[], json)),
@@ -241,7 +267,7 @@ fn dcf(o: &Opened, as_json: bool) -> Result<(), String> {
             "value_per_share": number(get(k.value)), "price": number(get(k.price)), "value_over_price": number(get(k.upside)),
             "value_per_share_exit_multiple": number(get(k.exit_value)), "cost_of_capital": number(get(k.wacc)), "enterprise_value": number(get(k.enterprise)),
             "price_implies": { "extra_growth_every_year": implied.growth, "extra_margin_every_year": implied.margin },
-            "missing": missing, "notes": m.warnings,
+            "controls":scenarios::controls(m,s), "missing": missing, "notes": m.warnings,
             "assumptions": cells(|k| k == Kind::Input), "calculated": cells(|k| k == Kind::Formula),
         });
         return say(&(serde_json::to_string_pretty(&v).unwrap() + "\n"));
@@ -328,7 +354,7 @@ fn deal(library: &Library, o: Opened, id: SheetId, others: &[&str], as_json: boo
         };
         let mut v = json!({
             "company": m.name, "ticker": m.ticker, "data": o.origin, "price_date": m.price_date,
-            "target": options.target.as_ref().map(|t| &t.ticker), "peers": options.peers.iter().map(|p| &p.ticker).collect::<Vec<_>>(),
+            "controls":scenarios::controls(&m,&m.start),"target": options.target.as_ref().map(|t| &t.ticker), "peers": options.peers.iter().map(|p| &p.ticker).collect::<Vec<_>>(),
             "columns": sheet.columns, "rows": rows, "not_read": failed, "notes": m.warnings,
         });
         if id == SheetId::Credit {
@@ -397,7 +423,7 @@ fn deal(library: &Library, o: Opened, id: SheetId, others: &[&str], as_json: boo
     say(&out)
 }
 
-fn export(library: &Library, o: &Opened, file: Option<PathBuf>) -> Result<(), String> {
+fn export(library: &Library, o: &Opened, file: Option<PathBuf>, overrides: Option<&str>) -> Result<(), String> {
     let Some(m) = o.subject.valued() else { return Err(format!("{} has no model to export", o.company.name)) };
     let path = file.unwrap_or_else(|| format!("{}-{}.xlsx", m.ticker.replace(|c: char| !c.is_ascii_alphanumeric(), "-"), m.price_date).into());
     let taken = || format!("{} already exists. Give another name: tieout export {} FILE", path.display(), m.ticker);
@@ -409,7 +435,8 @@ fn export(library: &Library, o: &Opened, file: Option<PathBuf>) -> Result<(), St
         eprintln!("tieout: left out a peer. {e}");
     }
     let full = CompanyModel::build(&o.company, &o.statements, &o.market, &Options { peers, ..Default::default() }).map_err(|e| e.to_string())?;
-    let bytes = full.to_xlsx(&full.start).map_err(|e| e.to_string())?;
+    let (cases, active) = scenarios::apply(&full, overrides)?;
+    let bytes = full.workbook(&cases, active).map_err(|e| e.to_string())?;
     let mut f = std::fs::File::create_new(&path).map_err(|e| match e.kind() {
         std::io::ErrorKind::AlreadyExists => taken(),
         _ => format!("{}: {e}", path.display()),

@@ -51,6 +51,8 @@ pub struct Party {
     /// Kept with the app, not fetched.
     #[serde(default)]
     pub saved: bool,
+    #[serde(default)]
+    pub filings: Vec<String>,
 }
 
 /// Fiscal years that end within this many days of each other are the same year.
@@ -97,6 +99,15 @@ impl Party {
             ltm: figures("LTM"),
             years,
             saved: false,
+            filings: m
+                .sources
+                .values()
+                .flat_map(|x| &x.facts)
+                .filter(|f| f.end >= m.year_end - chrono::Duration::days(370))
+                .map(|f| format!("{} {} {}", f.filed, f.form, f.accn))
+                .collect::<std::collections::BTreeSet<_>>()
+                .into_iter()
+                .collect(),
         }
     }
 

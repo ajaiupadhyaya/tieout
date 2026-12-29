@@ -117,11 +117,9 @@ fn formulas_read_as_a_person_would_write_them() {
         let n = cell.find(|c: char| c.is_ascii_digit()).unwrap();
         format!("{sheet}!${}${}", &cell[..n], &cell[n..])
     };
-    let grown = format!("{}*(1+{}+{}+{})", short("Revenue.FY26E"), short("GrowthRate.FY27E"), fixed("GrowthShift"), at("GrowthShock.FY27E"));
-    assert_eq!(read("Revenue.FY27E"), grown);
-    // The first year of the forecast reads last year beside it, though that figure lives on the filings tab.
-    let (_, (row, col)) = spot(&at("Revenue.FY26E"));
-    assert!(read("Revenue.FY26E").starts_with(&format!("{}{}*(1+", (b'A' + col as u8 - 1) as char, row + 1)), "{}", read("Revenue.FY26E"));
+    assert_eq!(read("Revenue.FY27E"), format!("{}+{}", short("ReportedSales.FY27E"), short("OpenSales.FY27E")));
+    assert!(read("OpenGrowth.FY27E").contains(&fixed("GrowthShift")));
+    assert!(read("PriorOpenSales.FY26E").contains('-'));
     assert!(read("DebtSpread").starts_with("LOOKUP("));
     assert!(read("StatMedian.EvEbitda").starts_with("_xlfn.AGGREGATE(16,6,"));
     assert_eq!(read("ValuePerShare"), format!("{}/{}", short("EquityValue"), short("DilutedCount")));
@@ -419,7 +417,11 @@ fn one_cell_chooses_the_case_that_every_tab_shows() {
     for (live, case) in cases.iter().enumerate() {
         let mut b = open_cases(&m, &cases, live);
         for tab in b.sheet_names() {
-            assert_eq!(b.worksheet_range(&tab).unwrap().get_value((2, 0)).unwrap().to_string(), format!("{} case. Checks: all pass", case.name), "{tab}");
+            assert_eq!(
+                b.worksheet_range(&tab).unwrap().get_value((2, 0)).unwrap().to_string(),
+                format!("{} case. Checks: {}", case.name, if live >= 2 { "look at the Summary" } else { "all pass" }),
+                "{tab}"
+            );
         }
         let at = row_of(&mut b, "Cases", "Case to show");
         assert_eq!(number(&mut b, "Cases", (at, 1)), (live + 1) as f64);

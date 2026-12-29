@@ -4,6 +4,7 @@
 mod cases;
 mod formula;
 mod place;
+mod review;
 mod tables;
 
 use std::borrow::Cow;
@@ -447,7 +448,7 @@ impl Export<'_> {
             f = f.set_num_format("0_)"); // a count
         }
         if ink == Ink::Assumption {
-            self.only_numbers(w, here.row, here.col, c.unit)?;
+            self.only_numbers(w, here.row, here.col, id)?;
         }
         match text {
             Some(t) if t.text.len() > 8000 => return Err(ExportError(format!("the formula for {} is too long for Excel", c.key))),
@@ -460,17 +461,20 @@ impl Export<'_> {
     }
 
     /// Text in place of a number would spread an error through the whole model.
-    fn only_numbers(&self, w: &mut Worksheet, row: u32, col: u16, unit: Unit) -> Result<(), ExportError> {
+    fn only_numbers(&self, w: &mut Worksheet, row: u32, col: u16, id: CellId) -> Result<(), ExportError> {
+        let cell = self.m.model.cell(id);
+        let unit = cell.unit;
+        let (a, b) = crate::bounds(&cell.key, unit);
         let rule = if unit == Unit::Switch {
             let one_or_zero = DataValidation::new().allow_list_strings(&["1", "0"])?;
             one_or_zero.set_error_title("Choose 1 or 0")?.set_error_message("1 charges interest on average balances, 0 on opening ones.")?
         } else {
             DataValidation::new()
-                .allow_decimal_number(DataValidationRule::Between(-1e15, 1e15))
+                .allow_decimal_number(DataValidationRule::Between(held(unit, a), held(unit, b)))
                 .set_error_title("A number is needed")?
                 .set_error_message("Type a number, such as 5% or 0.05. Money and shares are in millions.")?
         };
-        w.add_data_validation(row, col, row, col, &rule)?;
+        w.add_data_validation(row, col, row, col, &rule.ignore_blank(false))?;
         Ok(())
     }
 
@@ -799,6 +803,7 @@ impl Export<'_> {
         chart.title().set_hidden(); // the cell above says it, with the price of the day
         chart.x_axis().set_major_gridlines_line(&ChartLine::new().set_color(color(BAND)));
         w.insert_chart(title + 1, 0, &chart)?;
+        self.peer_review(w, here, title + 24)?;
         Ok(())
     }
 
@@ -845,7 +850,7 @@ impl Export<'_> {
             if sim.values.is_empty() {
                 return Ok(());
             }
-            about = format!("{},000 random futures, run in the app for the {} case", sim.trials / 1000, self.cases[self.live].name);
+            about = format!("{} trials · {} invalid · seed 7 · static {} case · rerun after edits", sim.trials, sim.failed, self.cases[self.live].name);
             let price = self.get(self.m.keys.price);
             for q in [0.05, 0.25, 0.5, 0.75, 0.95] {
                 rows.push((format!("Value per share, {:.0}th percentile", q * 100.0), sim.at(q), Unit::PerShare));
@@ -854,7 +859,7 @@ impl Export<'_> {
             rows.push(("Share of futures worth more than today's price".into(), sim.above(price), Unit::Percent));
             rows.extend(sim.drivers.iter().map(|(n, x)| (format!("Share of the spread: {}", n.to_lowercase()), *x, Unit::Percent)));
         } else if let Some(c) = self.m.options(self.s) {
-            about = format!("Priced in the app on a lattice of 500 steps, for the {} case", self.cases[self.live].name);
+            about = format!("500 steps · static {} case · rerun after edits", self.cases[self.live].name);
             for x in [&c.expand, &c.abandon, &c.both, &c.project] {
                 rows.push((x.label.into(), x.value, Unit::Money));
                 rows.push((format!("{}, a share", x.label), x.per_share, Unit::PerShare));
@@ -913,6 +918,7 @@ impl Export<'_> {
             self.link(w, Spot { sheet: 0, row: at, col: 1 }, c, Style::Line, false)?;
         }
 
+        self.dashboard(w)?;
         // The years, as links.
         at += 2;
         let Some(plan) = m.sheets.iter().find(|s| s.id == SheetId::Forecast) else { return Ok(()) };
@@ -956,10 +962,12 @@ impl Export<'_> {
         at += 1;
         w.write_with_format(at, 0, "Checks", &heading)?;
         w.write_with_format(at, 2, "At most", &quiet().set_align(FormatAlign::Right))?;
-        w.write_with_format(at, 3, "US$ millions it may be out", &quiet())?;
+        w.write_with_format(at, 3, "Tolerance in displayed units. Input limits are on Workings.", &quiet())?;
         let first = at + 1;
         let mut pass = true;
-        for c in self.checks() {
+        let checks = self.checks();
+        pass &= checks.iter().any(|c| c.ok.is_some());
+        for c in checks {
             at += 1;
             pass &= c.ok != Some(false);
             w.write_with_format(at, 0, c.label, &plain().set_indent(1))?;
@@ -1062,8 +1070,36 @@ impl Export<'_> {
             let text = format!("IFERROR(IF(AND(MAX({list})<ROOM,MIN({list})>-ROOM),\"OK\",\"LOOK\"),\"{}\")", otherwise(ok));
             Check { label, text, ok, room: Some(room) }
         };
+        let (sheet, top, inputs) = self.review_inputs();
+        let end = top + inputs.len() as u32;
+        let invalid = inputs.iter().map(|&id| f64::from(!self.valid_input(id))).collect::<Vec<_>>();
+        out.push(zero("Inputs · Required numbers within limits", format!("{}!E{}:E{}", self.names[sheet], top + 1, end), &invalid, NOTHING));
+        for grid in &self.grids {
+            let line = match &grid.grid.down {
+                crate::Down::Lever(_) => 2,
+                crate::Down::Years(rows) => rows.len() - 1,
+            };
+            let middle = Spot { sheet: grid.sheet, row: grid.top + 3 + line as u32, col: grid.left + 3 };
+            let address = format!("{}!{}", self.names[grid.sheet], middle.cell());
+            let source = self.cell(0, grid.grid.result);
+            let ok = self.get(grid.grid.result).is_finite().then_some(true);
+            let text = format!("IFERROR(IF(ABS({address}-{source})<ROOM,\"OK\",\"LOOK\"),\"{}\")", otherwise(ok));
+            out.push(Check { label: "Table · Reference case agrees with output", text, ok, room: Some(1e-6) });
+        }
+        let first = cases::COMPARED + 3;
+        let last = letters(self.cases.len() as u16 + 1);
+        let active = format!("INDEX(Cases!C{first}:{last}{first},Cases!B{})", cases::CHOICE + 1);
+        let text = format!("IFERROR(IF(ABS({active}-{})<ROOM,\"OK\",\"LOOK\"),\"LOOK\")", self.cell(0, self.m.keys.value));
+        out.push(Check { label: "Table · Active case matches comparison", text, ok: Some(self.get(self.m.keys.value).is_finite()), room: Some(1e-6) });
         let millions = |c: &CellId| held(Unit::Money, self.get(*c));
         for (label, key, room) in [
+            ("Coverage · At least one core test available", "NoFilingEvidence", NOTHING),
+            ("Filings · No broken identities at import", "FilingFailures", NOTHING),
+            ("Operations · Positive sales and margin ≤ 100%", "OperatingViolation", NOTHING),
+            ("Valuation · Normalized tax within 0–100%", "TerminalTaxError", NOTHING),
+            ("Deal · All integration costs allocated", "TimingError", NOTHING),
+            ("Deal · Leverage covenant met every year", "LeverageBreach", NOTHING),
+            ("Deal · Interest cover met every year", "CoverageBreach", NOTHING),
             ("The forecast balance sheet balances every year", "BalanceCheck", ROUNDING),
             ("The buyout balance sheet balances every year", "BuyoutCheck", ROUNDING),
             ("The buyout never needs more than its revolver", "FundingGap", NOTHING),
@@ -1072,7 +1108,7 @@ impl Export<'_> {
         ] {
             let cells: Vec<CellId> = self.m.model.ids().filter(|&c| place::stem(&self.m.model.cell(c).key) == key).collect();
             if !cells.is_empty() {
-                out.push(zero(label, self.list(0, &cells), &cells.iter().map(millions).collect::<Vec<_>>(), room));
+                out.push(zero(label, self.list(0, &cells), &cells.iter().map(|&c| held(self.m.model.cell(c).unit, self.get(c))).collect::<Vec<_>>(), room));
             }
         }
         if let (Some(a), Some(b)) = (self.find("UsesTotal"), self.find("SourcesTotal")) {
@@ -1205,6 +1241,7 @@ impl CompanyModel {
                 x.copied(&mut sheets[i + FIRST], i, id)?;
             }
         }
+        x.input_review(&mut sheets)?;
         x.sources(sheets.last_mut().expect("there are always tabs"))?;
         for w in sheets {
             book.push_worksheet(w);

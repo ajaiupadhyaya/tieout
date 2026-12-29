@@ -58,7 +58,10 @@ impl CompanyModel {
             if level != before {
                 let shock = of("GrowthShock", y);
                 let now = self.model.get(s, shock);
-                let grows = 1.0 + self.model.get(s, of("GrowthRate", y)) + self.model.get(s, self.keys.growth_shift) + now;
+                let grows = self.model.find(&format!("OpenGrowth.{y}")).map_or_else(
+                    || 1.0 + self.model.get(s, of("GrowthRate", y)) + self.model.get(s, self.keys.growth_shift) + now,
+                    |c| 1. + self.model.get(s, c),
+                );
                 out.push((shock, now + grows * (level / before - 1.0)));
                 before = level;
             }

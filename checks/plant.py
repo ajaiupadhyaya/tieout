@@ -43,7 +43,8 @@ def mark(cell):
 
 
 def unanchored(b):
-    c = spot(b, "Forecast", "Revenue", "FY28E")
+    c = spot(b, "Forecast", "Growth on unreported sales", "FY28E")
+    assert "$" in c.value
     c.value = c.value.replace("$", "")
 
 

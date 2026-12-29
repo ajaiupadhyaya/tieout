@@ -20,8 +20,9 @@ fn check_identities(m: &CompanyModel, s: &State, what: &str) {
         let allowed = 3e6f64.max(assets.abs() * 1e-12);
         assert!((assets - g("TotalLiabilitiesEquity")).abs() <= allowed, "{what} {p}: out of balance by {}", assets - g("TotalLiabilitiesEquity"));
         let before = if i == 0 { m.last_actual.clone() } else { m.forecast_labels[i - 1].clone() };
-        let flows = g("OperatingCash") + g("InvestingCash") + g("FinancingCash");
+        let flows = g("OperatingCash") + g("InvestingCash") + g("FinancingCash") + g("CashBridge");
         assert!(close(v(m, s, &format!("Cash.{before}")) + flows, g("Cash"), 1e-9), "{what} {p}: cash does not roll");
+        assert!(g("Cash") + allowed >= v(m, s, "MinimumCash"), "{what} {p}: minimum cash not funded");
         assert!(g("Revolver") >= 0.0, "{what} {p}: negative revolver");
         // A negative buyback rate is a share issue, which is allowed.
         assert!(g("Buybacks") <= 0.0 || g("BuybackRate") < 0.0, "{what} {p}: buybacks {}", g("Buybacks"));
@@ -67,10 +68,10 @@ fn free_cash_flow_reconciles_to_the_cash_flow_statement() {
         let m = build(t, 100.0);
         for p in &m.forecast_labels {
             let g = |k: &str| if has(&m, &format!("{k}.{p}")) { v(&m, &m.start, &format!("{k}.{p}")) } else { 0.0 };
-            let statement = g("OperatingCash") + g("InvestingCash");
+            let statement = g("OperatingCash") + g("Capex");
             // Tax in the statement is on pre-tax profit; tax in free cash flow is on operating income.
             let tax_gap = g("IncomeTax") - g("OperatingTax");
-            let financing = g("InterestIncome") - g("InterestExpense") + g("OtherNonOperating") - tax_gap;
+            let financing = g("InterestIncome") - g("InterestExpense") + g("OtherIncomeFull") + g("FiledAfterTax") - tax_gap;
             let stock = g("StockComp");
             assert!(close(g("FreeCashFlow") + financing + stock, statement, 1e-9), "{t} {p}: {} vs {statement}", g("FreeCashFlow") + financing + stock);
         }
@@ -91,7 +92,7 @@ fn residual_income_equals_discounted_payouts() {
             df /= 1.0 + ke;
             // Stock compensation is new equity issued, so it nets against what owners receive.
             payouts += df * -(g("Dividends") + g("Buybacks") + g("StockComp"));
-            residual += df * (g("NetIncome") - ke * book);
+            residual += df * (g("NetIncome") + g("EquityBridge") - ke * book);
             book = g("ParentEquity");
         }
         assert!(close(payouts + df * book, book0 + residual, 1e-9), "{t}: {} vs {}", payouts + df * book, book0 + residual);
@@ -222,9 +223,9 @@ fn loss_earns_no_refund_and_shelters_later_profit() {
     let mut s = m.start.clone();
     let [a, b] = [&m.forecast_labels[0], &m.forecast_labels[1]];
     let other = m.model.find(&format!("OtherNonOperating.{a}")).unwrap();
-    m.model.set(&mut s, &[(other, -60e9)]);
+    m.model.set(&mut s, &[(other, -200e9)]);
     assert!(v(&m, &s, &format!("PretaxIncome.{a}")) < 0.0);
-    assert_eq!(v(&m, &s, &format!("IncomeTax.{a}")), 0.0);
+    assert_eq!(v(&m, &s, &format!("IncomeTax.{a}")), v(&m, &s, "IncomeTax.9M FY26"));
     let rate = v(&m, &s, &format!("TaxRate.{b}"));
     let pretax = v(&m, &s, &format!("PretaxIncome.{b}"));
     // At most 80% of a year's profit can be sheltered.
@@ -396,10 +397,11 @@ fn first_year_defaults_include_the_months_already_reported() {
     let cols = &m.sheets[0].columns;
     let ytd = &cols[cols.len() - 2];
     let g = |k: &str, p: &str| v(&m, &m.start, &format!("{k}.{p}"));
-    let share = |p: &str| g("CostOfRevenue", p) / g("Revenue", p);
+    let p = &m.forecast_labels[0];
     let average = g("CostOfRevenueRate", &m.forecast_labels[1]);
     let first = g("CostOfRevenueRate", &m.forecast_labels[0]);
-    let expect = average + (share(ytd) - average) * 0.75;
+    let expect = (g("CostOfRevenue", p) - g("CostOfRevenue", ytd)) / g("OpenSales", p);
+    assert_eq!(average, first);
     assert!((first - expect).abs() < 0.002, "{first} vs {expect}, {ytd}");
 }
 
@@ -575,4 +577,57 @@ fn interest_can_be_charged_on_opening_balances_instead_of_average_ones() {
     m.model.set(&mut s, &[(m.model.find("AverageInterest").unwrap(), 0.0)]);
     assert!((get(&s, "InterestExpense.FY28E") / (rate * owed(&s, "FY27E")) - 1.0).abs() < 1e-12);
     assert!(get(&s, "BalanceCheck.FY28E").abs() < 5e6);
+}
+
+#[test]
+fn ko_interim_case_shocks_land_only_on_the_remaining_quarter() {
+    let m = build("KO", 93.59);
+    let get = |s: &State, key: &str| v(&m, s, &format!("{key}.FY26E"));
+    for c in m.cases(&m.start) {
+        assert_eq!(get(&c.state, "ReportedSales"), 39_232e6);
+        assert_eq!(get(&c.state, "ReportedEbit"), 13_496e6);
+        assert_eq!(get(&c.state, "PriorOpenSales"), 11_822e6);
+        assert_eq!(get(&c.state, "OperatingViolation"), 0.);
+        assert!((get(&c.state, "FreeCashFlow") - get(&c.state, "FlowReported") - get(&c.state, "FlowAhead")).abs() < 0.01);
+    }
+    let mut s = m.start.clone();
+    m.model.set(&mut s, &[(m.keys.growth_shift, 0.10)]);
+    assert!((get(&s, "Revenue") - get(&m.start, "Revenue") - 1182.2e6).abs() < 0.01);
+    m.model.set(&mut s, &[(m.keys.growth_shift, 0.), (m.keys.margin_shift, 0.1)]);
+    assert!((get(&s, "OperatingIncome") - get(&m.start, "OperatingIncome") - get(&s, "OpenSales") * 0.1).abs() < 0.01);
+    m.model.set(&mut s, &[(m.keys.margin_shift, 0.9)]);
+    assert_eq!(get(&s, "OperatingViolation"), 1.);
+    m.model.set(&mut s, &[(m.keys.growth_shift, -1.5)]);
+    assert!(get(&s, "OperatingViolation") > 0.);
+}
+
+#[test]
+fn exit_dilution_and_terminal_fade_are_independent() {
+    let m = build("KO", 93.59);
+    let mut s = m.start.clone();
+    assert!(v(&m, &s, "ExitDilutedCount") > v(&m, &s, "DilutedCount"));
+    let x = v(&m, &s, "ExitValue");
+    m.model.set(&mut s, &[(m.keys.terminal_growth, v(&m, &m.start, "Wacc"))]);
+    assert!(v(&m, &s, "ValuePerShare").is_nan());
+    assert!(v(&m, &s, "ExitValue").is_finite() && x.is_finite());
+    m.model.set(&mut s, &[(m.model.find("ReturnFade").unwrap(), 1.), (m.model.find("TerminalTax").unwrap(), 1.2)]);
+    assert_eq!(v(&m, &s, "TerminalReturn"), v(&m, &s, "Wacc"));
+    assert_eq!(v(&m, &s, "TerminalTaxError"), 1.);
+}
+
+#[test]
+fn full_model_gradients_agree_with_central_differences() {
+    for t in ["KO", "MSFT", "JPM"] {
+        let m = build(t, 93.59);
+        let grad = m.model.checked_gradient(&m.start, m.keys.value).expect("converged adjoint");
+        for id in [m.keys.growth_shift, m.keys.margin_shift, m.keys.wacc_shift] {
+            let price = |step| {
+                let mut s = m.start.clone();
+                m.model.set(&mut s, &[(id, m.model.get(&m.start, id) + step)]);
+                m.model.get(&s, m.keys.value)
+            };
+            let numerical = (price(1e-6) - price(-1e-6)) / 2e-6;
+            assert!(close(grad[id.index()], numerical, 1e-5), "{t} {} {} vs {numerical}", m.model.cell(id).key, grad[id.index()]);
+        }
+    }
 }

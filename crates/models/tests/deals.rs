@@ -93,6 +93,7 @@ fn made_up(ticker: &str, ev: f64, ebitda: f64, income: f64, growth: f64) -> Part
         ltm: f(1.0),
         years: vec![year(25, 1.0), year(26, 1.0), year(27, 1.0 + growth), year(28, 1.0 + growth), year(29, 1.0 + growth), year(30, 1.0 + growth)],
         saved: false,
+        filings: vec![],
     }
 }
 fn trio() -> Vec<Party> {
@@ -197,7 +198,9 @@ fn check_buyout(m: &CompanyModel, s: &State, what: &str) {
         }
         if i > 0 {
             let before = |k: &str| g(&format!("{k}.{}", columns[i - 1]));
-            assert!(y("BuyoutCash") >= g("MinimumCash") - 1e-9 * scale, "{what} {p}: cash {} below the minimum", y("BuyoutCash"));
+            assert!(y("BuyoutRevolver") <= g("RevolverLimit") + 1e-6);
+            assert!(close(y("FundingGap"), (g("MinimumCash") - y("BuyoutCash")).max(0.), 1e-5) || y("FundingGap").abs() < 1e-5);
+            assert!(y("BuyoutCash") + y("FundingGap") >= g("MinimumCash") - 1e-9 * scale, "{what} {p}: cash {} below the minimum", y("BuyoutCash"));
             let roll = before("BuyoutCash") + y("BuyoutFlow") + (y("BuyoutRevolver") - before("BuyoutRevolver")) + (y("TermLoan") - before("TermLoan"));
             assert!((roll - y("BuyoutCash")).abs() <= 1e-9 * scale, "{what} {p}: cash does not roll");
         }
@@ -251,7 +254,7 @@ fn paying_the_highest_price_gives_exactly_the_target_return() {
                 // Either a sale leaves nothing, or even shares that cost next to nothing return too little.
                 let end = v(&m, &s, &format!("ExitEquity.{}", buyout_columns(&m).last().unwrap()));
                 let free = set(&m, &s, &[("OfferPremium", -0.9999)]);
-                assert!(end <= 0.0 || v(&m, &free, "SponsorIrr") < target, "{t} {key}: there is a price that would do");
+                assert!(v(&m, &s, "FundingShortfall") > 0. || end <= 0.0 || v(&m, &free, "SponsorIrr") < target, "{t} {key}: there is a price that would do");
                 continue;
             }
             assert!(p > 0.0, "{t} {key}: {p}");
@@ -527,7 +530,7 @@ fn a_ruined_company_has_no_highest_price_and_its_ranges_are_in_order() {
 #[test]
 fn a_buyer_spends_no_more_cash_than_it_has() {
     let m = with("KO", 93.59, vec![], Some(Party::from_model(&build("HD", 330.0))));
-    let held = at(&m, "BridgeAssets");
+    let held = at(&m, "BridgeCash") + at(&m, "BridgeShort") - at(&m, "MinimumCash");
     let s = set(&m, &m.start, &[("CashUsed", 1e11)]);
     assert!(close(v(&m, &s, "CashPaid"), held, 1e-12) && v(&m, &s, "PfCash") >= -1.0);
     // The rest is borrowed instead.
@@ -578,4 +581,20 @@ fn the_return_on_a_deal_is_measured_on_everything_it_costs() {
     let cost = g("DealEquity") + t.claims.unwrap() + g("DealFees");
     let want = (ebit + 1e9 * (1.0 / 3.0 - 1.0)) * (1.0 - g("MarginalTax")) / cost;
     assert!(close(g(&format!("DealReturn.{year}")), want, 1e-9), "{} vs {want}", g(&format!("DealReturn.{year}")));
+}
+
+#[test]
+fn liquidity_and_integration_checks_are_separate_from_accounting() {
+    let m = with("KO", 93.59, vec![], Some(Party::from_model(&build("HD", 330.))));
+    let s = set(&m, &m.start, &[("RevolverTurns", 0.), ("MarginShift", -0.5)]);
+    assert!(v(&m, &s, "FundingShortfall") > 0.);
+    assert!(v(&m, &s, "SponsorIrr").is_nan() && v(&m, &s, "MaxPrice").is_nan());
+    for p in buyout_columns(&m) {
+        assert_eq!(v(&m, &s, &format!("BuyoutRevolver.{p}")), 0.);
+        assert!(v(&m, &s, &format!("BuyoutCheck.{p}")).abs() < 0.1);
+    }
+    assert_eq!(at(&m, "TimingError"), 0.);
+    let s = set(&m, &m.start, &[("IntegrationTiming.FY27E", 0.5)]);
+    assert_eq!(v(&m, &s, "TimingError"), -0.5);
+    assert!(v(&m, &s, "PfCheck").abs() < 0.1);
 }

@@ -161,3 +161,32 @@ fn volatility_is_the_yearly_spread_of_daily_moves() {
     assert!((v - 0.01 * (252.0f64 * 100.0 / 99.0).sqrt()).abs() < 1e-12, "{v}");
     assert!(tieout_data::market::volatility(&swing[..50]).is_none());
 }
+
+#[test]
+fn par_curve_reprices_each_semiannual_bond() {
+    let c = Curve { date: d("2026-01-01"), points: vec![(0.5, 0.035), (2., 0.041), (10., 0.05)] };
+    for k in 1..=20 {
+        let term = k as f64 / 2.;
+        let coupons = (1..=k).map(|i| c.discount(i as f64 / 2.).unwrap()).sum::<f64>() * c.at(term) / 2.;
+        assert!((coupons + c.discount(term).unwrap() - 1.).abs() < 1e-12);
+    }
+}
+
+#[test]
+fn qr_recovers_near_collinear_exposures_and_rejects_rank_loss() {
+    let a = noise(400, 1);
+    let b: Vec<_> = noise(400, 2).iter().zip(&a).map(|(v, u)| u + 1e-7 * v).collect();
+    let y: Vec<_> = a.iter().zip(&b).map(|(x, z)| 1. + 3. * x - 4. * z).collect();
+    assert!(regress(&y, &[a.clone(), a.clone()]).is_none());
+    let r = regress(&y, &[a, b]).unwrap();
+    assert!((r.slopes[0] - 3.).abs() < 1e-6 && (r.slopes[1] + 4.).abs() < 1e-6);
+}
+
+#[test]
+fn one_missing_price_costs_two_factor_intervals() {
+    let dates: Vec<_> = (0..300).map(|i| d("2020-01-01") + chrono::Duration::days(i)).collect();
+    let columns: Vec<_> = (1..=6).map(|k| noise(300, k)).collect();
+    let factors: Vec<_> = dates.iter().enumerate().map(|(i, &day)| (day, std::array::from_fn(|k| columns[k][i] / 100.))).collect();
+    let stock = dates.iter().enumerate().filter(|(i, _)| *i != 100).map(|(i, &day)| (day, 100. + i as f64)).collect();
+    assert_eq!(factor_model(&stock, &factors).unwrap().days, 297);
+}

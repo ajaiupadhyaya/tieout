@@ -261,6 +261,10 @@ impl Statements {
     }
 
     fn resolve(&self, l: Line, c: Col) -> Option<Sourced> {
+        // A total for intangibles already includes indefinite-lived marks.
+        if l == Line::Trademarks && self.find("IntangibleAssetsNetExcludingGoodwill", Line::Intangibles, c).is_some() {
+            return None;
+        }
         let rules = if self.is_bank() { rules::bank_rules(l) } else { rules::rules(l) };
         for (r, rule) in rules.iter().enumerate() {
             let mut got = match rule {
@@ -460,7 +464,10 @@ fn is_instant(l: Line) -> bool {
     matches!(l.section(), Section::Assets | Section::Liabilities)
         || matches!(
             l,
-            Line::RetainedEarnings
+            Line::PayablesAccrued
+                | Line::DeferredAssets
+                | Line::DeferredLiabilities
+                | Line::RetainedEarnings
                 | Line::PreferredEquity
                 | Line::FinanceLeases
                 | Line::RestrictedCashTotal

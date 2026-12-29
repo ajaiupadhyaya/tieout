@@ -13,6 +13,7 @@ use crate::company::{CompanyModel, Options};
 #[derive(Clone, Copy, Debug)]
 pub struct Trio {
     pub forecast: f64,
+    pub rolling: f64,
     pub same: f64,
     pub actual: f64,
     /// The 5th and 95th percentiles of the simulation made at the time.
@@ -67,6 +68,11 @@ pub struct Errors {
     pub same: f64,
     /// Share of results inside the simulated 5–95% band. An honest band holds about 90%.
     pub inside: f64,
+    pub rolling: f64,
+    pub width: f64,
+    pub interval_score: f64,
+    pub holdout_miss: f64,
+    pub training_count: usize,
 }
 
 #[derive(Clone, Debug)]
@@ -185,6 +191,13 @@ impl Hindcast {
         let vintages: Vec<Vintage> = old
             .iter()
             .map(|(&from, (_, o))| {
+                let recent: Vec<_> = old.range(..=from).rev().filter(|(_, (_, x))| x.filed <= o.filed).take(3).map(|(_, (_, x))| x).collect();
+                let rolling = median(recent.iter().map(|x| x.margin).collect());
+                let growth = if recent.len() > 1 {
+                    median(recent.windows(2).filter_map(|w| (w[1].revenue > 0.).then_some(w[0].revenue / w[1].revenue)).collect())
+                } else {
+                    1.
+                };
                 let points = o.ahead.iter().enumerate().filter_map(|(i, &(revenue, margin, by_revenue, by_margin))| {
                     let year = from + 1 + i as i32;
                     let (_, now) = old.get(&year)?;
@@ -192,8 +205,14 @@ impl Hindcast {
                         from,
                         year,
                         ahead: i + 1,
-                        revenue: Trio { forecast: revenue, same: o.revenue, actual: now.revenue, band: by_revenue },
-                        margin: Trio { forecast: margin, same: o.margin, actual: now.margin, band: by_margin },
+                        revenue: Trio {
+                            forecast: revenue,
+                            rolling: o.revenue * growth.powi(i as i32 + 1),
+                            same: o.revenue,
+                            actual: now.revenue,
+                            band: by_revenue,
+                        },
+                        margin: Trio { forecast: margin, rolling, same: o.margin, actual: now.margin, band: by_margin },
                     })
                 });
                 Vintage { year: from, filed: o.filed, revenue: o.revenue, margin: o.margin, points: points.collect() }
@@ -205,7 +224,25 @@ impl Hindcast {
                 let errors = |of: &dyn Fn(&Point) -> Trio, share: bool| {
                     let miss = |x: f64, t: Trio| if share { x / t.actual - 1.0 } else { x - t.actual };
                     let all = |f: &dyn Fn(Trio) -> f64| median(p.iter().map(|p| f(of(p))).collect());
+                    let train = p.len().saturating_sub(3);
+                    let scale = |t: Trio| if share { t.actual.abs() } else { 1. };
                     Errors {
+                        training_count: train,
+                        holdout_miss: median(
+                            p[train..]
+                                .iter()
+                                .map(|x| {
+                                    let t = of(x);
+                                    miss(t.forecast, t).abs()
+                                })
+                                .collect(),
+                        ),
+                        rolling: all(&|t| miss(t.rolling, t).abs()),
+                        width: all(&|t| (t.band.1 - t.band.0) / scale(t)),
+                        interval_score: all(&|t| {
+                            let (a, b) = t.band;
+                            (b - a + 20. * ((a - t.actual).max(0.) + (t.actual - b).max(0.))) / scale(t)
+                        }),
                         bias: all(&|t| miss(t.forecast, t)),
                         typical: all(&|t| miss(t.forecast, t).abs()),
                         same: all(&|t| miss(t.same, t).abs()),

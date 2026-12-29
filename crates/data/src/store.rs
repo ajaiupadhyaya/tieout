@@ -54,6 +54,8 @@ pub struct Fetched {
 /// A download that has been understood.
 #[derive(Debug, Clone)]
 pub struct Read<T> {
+    pub hash: String,
+    pub cached: bool,
     pub value: T,
     pub fetched: DateTime<Utc>,
     pub stale: bool,
@@ -61,6 +63,8 @@ pub struct Read<T> {
 
 #[derive(Serialize, Deserialize)]
 struct Sidecar {
+    #[serde(default)]
+    digest: Option<String>,
     source: String,
     url: String,
     fetched: DateTime<Utc>,
@@ -69,9 +73,25 @@ struct Sidecar {
 /// Every download goes through here and is kept on disk with its source and time.
 pub struct Store {
     dir: PathBuf,
+    snapshot: bool,
     offline: bool,
     contact: Option<String>,
     agent: ureq::Agent,
+}
+
+pub fn digest(data: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    format!("{:x}", Sha256::digest(data))
+}
+
+// Share locks across stores built by independent peer loaders. Retain no unbounded URL map.
+fn guard(path: &Path) -> std::sync::MutexGuard<'static, ()> {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    use std::sync::Mutex;
+    static LOCKS: [Mutex<()>; 257] = [const { Mutex::new(()) }; 257];
+    let mut h = DefaultHasher::new();
+    path.hash(&mut h);
+    LOCKS[h.finish() as usize % LOCKS.len()].lock().unwrap_or_else(|e| e.into_inner())
 }
 
 impl Store {
@@ -81,7 +101,13 @@ impl Store {
             .http_status_as_error(false)
             .build()
             .into();
-        Store { dir: dir.as_ref().into(), offline, contact, agent }
+        Store { snapshot:false,dir: dir.as_ref().into(), offline, contact, agent }
+    }
+
+    pub fn snapshot() -> Self {
+        let mut store = Self::new(PathBuf::new(), true, None);
+        store.snapshot = true;
+        store
     }
 
     pub fn is_offline(&self) -> bool {
@@ -102,25 +128,27 @@ impl Store {
         max_age: Duration,
         parse: impl Fn(&[u8]) -> Result<T, String>,
     ) -> Result<Read<T>, StoreError> {
+        if self.snapshot {return Err(StoreError::Offline{source:source.into()});}
+        let _guard = guard(&self.dir.join(file_name(url)));
         let have = self.cached(url);
         let age = |t: DateTime<Utc>| (Utc::now() - t).to_std().unwrap_or(Duration::ZERO);
         if let Some((bytes, fetched)) = &have
             && age(*fetched) <= max_age
             && let Ok(value) = parse(bytes)
         {
-            return Ok(Read { value, fetched: *fetched, stale: false });
+            return Ok(Read { hash: digest(bytes), cached: true, value, fetched: *fetched, stale: false });
         }
         let fresh = if self.offline {
             Err(StoreError::Offline { source: source.into() })
         } else {
             self.download(source, url).and_then(|bytes| {
                 let value = parse(&bytes).map_err(|why| StoreError::Unreadable { source: source.into(), why })?;
-                self.put(source, url, &bytes)?;
-                Ok(Read { value, fetched: Utc::now(), stale: false })
+                self.publish(source, url, &bytes)?;
+                Ok(Read { hash: digest(&bytes), cached: false, value, fetched: Utc::now(), stale: false })
             })
         };
-        fresh.or_else(|e| match have.and_then(|(b, fetched)| Some((parse(&b).ok()?, fetched))) {
-            Some((value, fetched)) => Ok(Read { value, fetched, stale: true }),
+        fresh.or_else(|e| match have.and_then(|(b, fetched)| Some((parse(&b).ok()?, fetched, digest(&b)))) {
+            Some((value, fetched, hash)) => Ok(Read { hash, cached: true, value, fetched, stale: true }),
             None => Err(e),
         })
     }
@@ -128,18 +156,37 @@ impl Store {
     fn cached(&self, url: &str) -> Option<(Vec<u8>, DateTime<Utc>)> {
         let path = self.dir.join(file_name(url));
         let side: Sidecar = serde_json::from_slice(&std::fs::read(path.with_extension("json")).ok()?).ok()?;
-        (side.url == url).then_some((std::fs::read(&path).ok()?, side.fetched))
+        if side.url != url {
+            return None;
+        }
+        // Legacy entries used an unversioned body. New metadata is the atomic commit point.
+        let body = side.digest.as_ref().map_or_else(|| path.clone(), |id| path.with_extension(format!("{id}.data")));
+        let bytes = std::fs::read(body).ok()?;
+        if side.digest.is_some_and(|id| id != digest(&bytes)) {
+            return None;
+        }
+        Some((bytes, side.fetched))
     }
 
     /// Keeps a copy as if it had just been downloaded.
     pub fn put(&self, source: &str, url: &str, bytes: &[u8]) -> Result<(), StoreError> {
         let path = self.dir.join(file_name(url));
-        let side = Sidecar { source: source.into(), url: url.into(), fetched: Utc::now() };
+        let _guard = guard(&path);
+        self.publish(source, url, bytes)
+    }
+
+    fn publish(&self, source: &str, url: &str, bytes: &[u8]) -> Result<(), StoreError> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let path = self.dir.join(file_name(url));
+        let hash = digest(bytes);
+        let body = path.with_extension(format!("{hash}.data"));
+        let side = Sidecar { digest: Some(hash), source: source.into(), url: url.into(), fetched: Utc::now() };
         let disk = |e: std::io::Error| StoreError::Disk { path: path.clone(), why: e.to_string() };
         std::fs::create_dir_all(&self.dir).map_err(disk)?;
         // Write beside, then rename, so that an interrupted write is never read.
-        for (to, data) in [(&path, bytes), (&path.with_extension("json"), &serde_json::to_vec_pretty(&side).unwrap()[..])] {
-            let tmp = to.with_extension(format!("tmp{}", std::process::id()));
+        for (to, data) in [(&body, bytes), (&path.with_extension("json"), &serde_json::to_vec_pretty(&side).unwrap()[..])] {
+            let tmp = to.with_extension(format!("tmp{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
             std::fs::write(&tmp, data).map_err(disk)?;
             std::fs::rename(&tmp, to).map_err(disk)?;
         }

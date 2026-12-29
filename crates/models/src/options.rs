@@ -147,7 +147,20 @@ impl Work<'_> {
                 sale.push(book * r);
             }
         }
-        let owed = self.opening(Line::Payables, &bs).map_or(Expr::Num(0.0), Expr::from);
+        let owed = self.line(Line::Payables, &bs).or_else(|| self.line(Line::Payables, &self.label(self.s.last_annual())));
+        let owed = match owed {
+            Some(c) => {
+                self.formula("SupplierClaim", None, "Trade payable claim", Money, "latest separate supplier balance, annual if interim accruals are bundled", c)
+            }
+            None => self.input(
+                "SupplierClaim",
+                None,
+                "Trade payable claim",
+                Money,
+                "separate trade balance unavailable. Enter the supplier claim to enable abandonment",
+                f64::NAN,
+            ),
+        };
         self.formula("SaleValue", None, "What closing it would raise", Money, "after paying suppliers", tieout_engine::sum(sale) - owed);
 
         let spend = self.find(Line::Capex.key(), next).expect("the plan has capital expenditure");

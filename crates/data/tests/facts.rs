@@ -138,3 +138,22 @@ fn unreadable_reply_is_never_kept() {
     let got = s.read("Test source", &url, std::time::Duration::ZERO, number).unwrap();
     assert!(got.value == 42 && got.stale);
 }
+
+#[test]
+fn simultaneous_peer_loaders_share_one_generation() {
+    let dir = temp("coalesced");
+    let (url, hits) = serve("200 OK", "same file");
+    std::thread::scope(|scope| {
+        for _ in 0..12 {
+            scope.spawn(|| {
+                let store = Store::new(&dir, false, None);
+                let r = store.get("peer", &url, std::time::Duration::from_secs(3600)).unwrap();
+                assert_eq!(r.bytes, b"same file");
+            });
+        }
+    });
+    assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+    let body = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.path()).find(|p| p.extension().unwrap() == "data").unwrap();
+    std::fs::write(body, "corrupt").unwrap();
+    assert!(Store::new(&dir, true, None).get("peer", &url, std::time::Duration::ZERO).is_err());
+}

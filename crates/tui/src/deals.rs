@@ -323,6 +323,11 @@ pub(crate) fn buyout(app: &mut App, p: &mut Pen, r: Rect) -> Hits {
 /// Why there is no return, or what would go wrong before the sale.
 fn shortfall(k: &Look, years: &[String]) -> Option<String> {
     let irr = k.cell("SponsorIrr")?;
+    let first = |key: &str, bad: fn(f64) -> bool| years[1..].iter().find(|y| bad(k.get(&format!("{key}.{y}"))));
+    if let Some(y) = first("FundingGap", |x| x > 0.0) {
+        return Some(format!("In {y} cash runs short by {} more than the revolver lends", k.say(&format!("FundingGap.{y}"))));
+    }
+
     if k.d.get(irr).is_nan() {
         if let Some(s) = unknown(k.d, irr) {
             return Some(s);
@@ -334,10 +339,6 @@ fn shortfall(k: &Look, years: &[String]) -> Option<String> {
             return Some("Debt covers the whole price, so the sponsor puts in nothing and there is no return to measure".into());
         }
         return Some("One of the assumptions leads to an error. Press Enter on n/a to follow it".into());
-    }
-    let first = |key: &str, bad: fn(f64) -> bool| years[1..].iter().find(|y| bad(k.get(&format!("{key}.{y}"))));
-    if let Some(y) = first("FundingGap", |x| x > 0.0) {
-        return Some(format!("In {y} cash runs short by {} more than the revolver lends", k.say(&format!("FundingGap.{y}"))));
     }
     let breaks: Vec<String> = [("LeverageRoom", "debt ÷ EBITDA"), ("CoverageRoom", "interest cover")]
         .iter()

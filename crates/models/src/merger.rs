@@ -51,7 +51,23 @@ impl Work<'_> {
         let fees = self.formula("DealFees", None, "Fees paid", Money, "", fee * equity);
         let issued = self.formula("StockPaid", None, "New stock", Money, "no answer below none or above all of the price", if_gt(0.0, stock * (Expr::Num(1.0) - stock), f64::NAN, stock * equity));
         let need = equity - issued + fees;
-        let cash = self.formula("CashPaid", None, "Own cash", Money, &format!("never more than is needed, or than {buyer} has in cash and investments"), min(min(offered, need.clone()), max(self.cells["BridgeAssets"], 0.0)));
+        let liquid = ["BridgeCash", "BridgeShort"].iter().filter_map(|k| self.cells.get(*k).copied()).map(Expr::from);
+        let available = self.formula(
+            "AvailableCash",
+            None,
+            "Liquid funds above minimum",
+            Money,
+            "excludes strategic investments",
+            max(sum(liquid.collect::<Vec<_>>()) - self.cells["MinimumCash"], 0.),
+        );
+        let cash = self.formula(
+            "CashPaid",
+            None,
+            "Own cash",
+            Money,
+            &format!("never more than is needed, or than {buyer} has above its cash floor"),
+            min(min(offered, need.clone()), available),
+        );
         let debt = self.formula("MergerDebt", None, "New debt", Money, "not repaid within the years shown", max(need - cash, 0.0));
         let rate = self.formula("MergerRate", None, "Interest on new debt", Percent, "", self.cells["CostOfDebt"] + Expr::from(spread));
         let new_shares = self.formula("NewShares", None, &format!("New {buyer} shares"), Shares, "issued at today's price", issued / price);
@@ -108,6 +124,8 @@ impl Work<'_> {
             self.formula("DealReturn", here, "Return on the price paid", Percent, &format!("{target}'s operating income and the savings, after tax, over enterprise value and fees; compare with the cost of capital"), (profit + saved) * keep / (whole + fees));
         }
 
+        let timing: Vec<_> = years.iter().map(|p| Expr::from(self.find("IntegrationTiming", p).unwrap())).collect();
+        self.formula("TimingError", None, "Unallocated integration cost share", Percent, "annual cost shares must sum to 100%", sum(timing) - 1.);
         // Who brings what, in the first year.
         let first = years[0].clone();
         for (key, name, of) in [("Revenue", "revenue", (|f| f.revenue) as fn(&Figures) -> Option<f64>), ("Ebitda", "EBITDA", |f| f.ebitda), ("NetIncome", "net income", |f| f.net_income)] {

@@ -14,11 +14,11 @@ use crate::company::CompanyModel;
 use crate::layout::Style;
 
 /// The cell the reader sets, the case it leads to, its name, and the cell a table tries cases with.
-const CHOICE: u32 = HEAD + 1;
+pub(super) const CHOICE: u32 = HEAD + 1;
 const LIVE: u32 = HEAD + 2;
 const NAME: u32 = HEAD + 3;
 /// The table that compares the cases. Its names, then their numbers, then its lines.
-const COMPARED: u32 = HEAD + 5;
+pub(super) const COMPARED: u32 = HEAD + 5;
 
 /// Where everything that differs by case stands on its tab.
 pub struct Layout {
@@ -26,7 +26,7 @@ pub struct Layout {
     /// Figures on their own, a column for each case.
     single: Vec<(u32, CellId)>,
     /// Lines by year, a row for each case under the one in use.
-    yearly: Vec<(u32, Vec<(u16, CellId)>)>,
+    pub(super) yearly: Vec<(u32, Vec<(u16, CellId)>)>,
     /// Row of the heading above the single figures, and above what the cases are based on.
     assumed: u32,
     based: u32,
@@ -111,7 +111,7 @@ impl Export<'_> {
         let unit = self.m.model.cell(c).unit;
         let f = self.look(Look { unit, ink: Ink::Assumption, style: Style::Line, forecast: false, odd: false });
         self.table_cell(w, row, col, held(unit, self.m.model.get(&self.cases[i].state, c)), &f)?;
-        self.only_numbers(w, row, col, unit)
+        self.only_numbers(w, row, col, c)
     }
 
     pub(super) fn choose(&mut self, w: &mut Worksheet) -> Result<(), ExportError> {
@@ -131,7 +131,11 @@ impl Export<'_> {
         let f = count(self.look(Look { unit: Unit::Switch, ink: Ink::Assumption, style: Style::Line, forecast: false, odd: false })).set_bold();
         w.write_with_format(CHOICE, 1, (self.live + 1) as f64, &f)?;
         let all: Vec<String> = (1..=n).map(|i| i.to_string()).collect();
-        let rule = DataValidation::new().allow_list_strings(&all)?.set_error_title("Choose a case by its number")?.set_error_message("The numbers are above the figures in the comparison below.")?;
+        let rule = DataValidation::new()
+            .allow_list_strings(&all)?
+            .ignore_blank(false)
+            .set_error_title("Choose a case by its number")?
+            .set_error_message("The numbers are above the figures in the comparison below.")?;
         w.add_data_validation(CHOICE, 1, CHOICE, 1, &rule)?;
         w.write_with_format(CHOICE, 2, "Choose from the list. Every tab follows, and says which case it shows", &quiet().set_indent(1))?;
         w.write_with_format(LIVE, 0, "Case in use", &plain().set_indent(1))?;
@@ -230,7 +234,9 @@ impl Export<'_> {
         title(w, row, "Where the cases come from")?;
         for (i, case) in (0u16..).zip(cases) {
             same(w, row + 1 + u32::from(i), 0, i, &plain().set_indent(1))?;
-            w.write_with_format(row + 1 + u32::from(i), 1, case.about.as_str(), &quiet())?;
+            let at = row + 1 + u32::from(i);
+            w.merge_range(at, 1, at, 12, &case.about, &quiet().set_text_wrap().set_align(FormatAlign::Top))?;
+            w.set_row_height(at, (15. * (1 + case.about.chars().count() / 115) as f64).min(400.))?;
         }
         self.zero(w, trial, "Tried by Excel while it fills the comparison. Leave at zero")?;
         w.set_freeze_panes(HEAD, 1)?;

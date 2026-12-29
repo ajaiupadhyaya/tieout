@@ -46,6 +46,29 @@ pub struct Curve {
 }
 
 impl Curve {
+    /// Semiannual par coupon bootstrap, log-linear between coupon dates.
+    /// Treat short maturities as interpolated par yields, not money-market quotes.
+    pub fn discount(&self, years: f64) -> Option<f64> {
+        if self.points.is_empty() || !(0.0..=100.).contains(&years) {
+            return None;
+        }
+        let mut sum = 0.;
+        let mut prev = 1.;
+        for i in 1..=(years * 2.).ceil() as usize {
+            let coupon = self.at(i as f64 / 2.) / 2.;
+            let next = (1. - coupon * sum) / (1. + coupon);
+            if next <= 0. || !next.is_finite() {
+                return None;
+            }
+            if i as f64 >= years * 2. {
+                return Some(prev * (next / prev).powf(years * 2. - i as f64 + 1.));
+            }
+            sum += next;
+            prev = next;
+        }
+        Some(1.)
+    }
+
     /// Yield at a maturity, interpolated linearly and held flat past the ends.
     pub fn at(&self, years: f64) -> f64 {
         let p = &self.points;
@@ -182,7 +205,7 @@ pub fn parse_splits(json: &[u8]) -> Result<Vec<Split>, String> {
 pub fn splits(store: &Store, ticker: &str) -> Result<Observed<Vec<Split>>, String> {
     let url = format!("https://query1.finance.yahoo.com/v8/finance/chart/{}?range=max&interval=3mo&events=split", ticker.replace('.', "-"));
     let r = store.read(&format!("Yahoo Finance splits for {ticker}"), &url, DAY / 2, parse_splits).map_err(|e| format!("{e}. A recent share split would go unnoticed"))?;
-    Ok(Observed { value: r.value, source: "Yahoo Finance".into(), as_of: Some(r.fetched.date_naive()), stale: r.stale })
+    Ok(Observed { value: r.value, source:format!("Yahoo Finance splits, fetched {} SHA256 {}",r.fetched,r.hash), as_of: Some(r.fetched.date_naive()), stale: r.stale })
 }
 
 impl MarketInputs {
@@ -222,38 +245,41 @@ impl MarketInputs {
         };
         const PC: &str = "https://pages.stern.nyu.edu/~adamodar/pc";
         // Everything is parsed before it is kept; see `Store::read`.
-        fn get<T>(store: &Store, name: &str, url: &str, age: Duration, parse: impl Fn(&[u8]) -> Result<T, String>) -> Result<(T, bool), String> {
-            store.read(name, url, age, parse).map(|r| (r.value, r.stale)).map_err(|e| e.to_string())
+        fn get<T>(store: &Store, name: &str, url: &str, age: Duration, parse: impl Fn(&[u8]) -> Result<T, String>) -> Result<(T, bool, String), String> {
+            store
+                .read(name, url, age, parse)
+                .map(|r| (r.value, r.stale, format!("{} {} SHA256 {}", if r.cached { "cached" } else { "fetched" }, r.fetched, r.hash)))
+                .map_err(|e| e.to_string())
         }
         std::thread::scope(|s| {
             let quote = s.spawn(|| {
-                let (q, stale) = get(store, &format!("Yahoo Finance prices for {ticker}"), &yahoo(ticker), HOUR / 4, parse_quote)?;
-                Ok(Observed { as_of: Some(q.date), value: q, source: "Yahoo Finance".into(), stale })
+                let (q, stale, stamp) = get(store, &format!("Yahoo Finance prices for {ticker}"), &yahoo(ticker), HOUR / 4, parse_quote)?;
+                Ok(Observed { as_of: Some(q.date), value: q, source: format!("Yahoo Finance, {stamp}"), stale })
             });
             let splits = s.spawn(|| splits(store, ticker));
             let index = s.spawn(|| get(store, "Yahoo Finance S&P 500", &yahoo("%5EGSPC"), 12 * HOUR, parse_quote));
             let curve = s.spawn(|| {
                 let read = |y| {
-                    let (c, stale) = get(store, "US Treasury yields", &treasury(y), 6 * HOUR, parse_treasury)?;
-                    Ok(Observed { as_of: Some(c.date), value: c, source: "US Treasury daily par yields".into(), stale })
+                    let (c, stale, stamp) = get(store, "US Treasury yields", &treasury(y), 6 * HOUR, parse_treasury)?;
+                    Ok(Observed { as_of: Some(c.date), value: c, source: format!("US Treasury daily par yields, {stamp}"), stale })
                 };
                 // Early in January the new year's file is still empty.
                 read(year).or_else(|e: String| read(year - 1).map_err(|_| e))
             });
             let erp = s.spawn(|| {
                 let parse = |b: &[u8]| parse_erp(&sheet(b, "Historical ERP")?);
-                let ((as_of, value), stale) = get(store, "Damodaran equity premium", &format!("{PC}/implprem/ERPbymonth.xlsx"), 7 * DAY, parse)?;
-                Ok(Observed { value, source: "Damodaran implied equity premium".into(), as_of: Some(as_of), stale })
+                let ((as_of, value), stale, stamp) = get(store, "Damodaran equity premium", &format!("{PC}/implprem/ERPbymonth.xlsx"), 7 * DAY, parse)?;
+                Ok(Observed { value, source: format!("Damodaran implied equity premium, {stamp}"), as_of: Some(as_of), stale })
             });
             let spreads = s.spawn(|| {
                 let parse = |b: &[u8]| parse_spreads(&sheet(b, "Start here Ratings sheet")?);
-                let (value, stale) = get(store, "Damodaran rating spreads", &format!("{PC}/ratings.xls"), 30 * DAY, parse)?;
-                Ok(Observed { as_of: value.updated, value, source: "Damodaran ratings and spreads".into(), stale })
+                let (value, stale, stamp) = get(store, "Damodaran rating spreads", &format!("{PC}/ratings.xls"), 30 * DAY, parse)?;
+                Ok(Observed { as_of: value.updated, value, source: format!("Damodaran ratings and spreads, {stamp}"), stale })
             });
             let industry = s.spawn(|| {
                 let parse = |b: &[u8]| parse_industry(&sheet(b, "Industry Averages")?, industry_for(sic));
-                let ((as_of, value), stale) = get(store, "Damodaran industry betas", &format!("{PC}/datasets/betas.xls"), 30 * DAY, parse)?;
-                Ok(Observed { value, source: "Damodaran industry averages".into(), as_of, stale })
+                let ((as_of, value), stale, stamp) = get(store, "Damodaran industry betas", &format!("{PC}/datasets/betas.xls"), 30 * DAY, parse)?;
+                Ok(Observed { value, source: format!("Damodaran industry averages, {stamp}"), as_of, stale })
             });
             let french = s.spawn(|| {
                 let url = "https://mba.tuck.dartmouth.edu/pages/faculty/ken.french/ftp/F-F_Research_Data_5_Factors_2x3_daily_CSV.zip";
@@ -291,19 +317,19 @@ impl MarketInputs {
             out.industry = keep(industry.join(), &mut problems);
             let french = keep(french.join(), &mut problems);
             if let Some(q) = &out.quote {
-                if let Some((i, stale)) = &index {
+                if let Some((i, stale, stamp)) = &index {
                     match beta(&q.value.history, &i.history) {
                         Some(b) => {
-                            let source = format!("{} weekly returns against the S&P 500, Yahoo Finance", b.weeks);
+                            let source = format!("{} weekly returns against the S&P 500, Yahoo Finance index {stamp}", b.weeks);
                             out.beta = Some(Observed { value: b, source, as_of: Some(q.value.date), stale: q.stale || *stale });
                         }
                         None => problems.push(format!("{ticker} has too little price history to measure a beta")),
                     }
                 }
-                if let Some((f, stale)) = &french
+                if let Some((f, stale, stamp)) = &french
                     && let Some(m) = factor_model(&q.value.history, f)
                 {
-                    let source = "Fama–French five factors, daily, Ken French data library".into();
+                    let source = format!("Fama–French five factors, daily, Ken French data library {stamp}");
                     let as_of = f.last().map(|x| x.0);
                     out.factors = Some(Observed { value: m, source, as_of, stale: *stale || q.stale });
                 }
@@ -488,33 +514,56 @@ pub fn regress(y: &[f64], xs: &[Vec<f64>]) -> Option<Regression> {
         return None;
     }
     let col = |j: usize, i: usize| if j == 0 { 1.0 } else { xs[j - 1][i] };
-    // Solve (XᵀX | XᵀY, I) by elimination with pivoting; the right block becomes the inverse.
-    let mut a = vec![vec![0.0; 2 * k + 1]; k];
-    for r in 0..k {
-        for c in 0..k {
-            a[r][c] = (0..n).map(|i| col(r, i) * col(c, i)).sum();
-        }
-        a[r][k] = (0..n).map(|i| col(r, i) * y[i]).sum();
-        a[r][k + 1 + r] = 1.0;
+    // Householder QR with column pivoting. Apply the same reflectors to the response.
+    if y.iter().chain(xs.iter().flatten()).any(|v| !v.is_finite()) {
+        return None;
     }
-    let scale: Vec<f64> = (0..k).map(|i| a[i][i]).collect();
+    let dot = |x: &[f64], z: &[f64]| x.iter().zip(z).map(|(a, b)| a * b).sum::<f64>();
+    let mut cols: Vec<Vec<f64>> = (0..k).map(|j| (0..n).map(|i| col(j, i)).collect()).collect();
+    let mut order: Vec<_> = (0..k).collect();
+    let mut qty = y.to_vec();
+    let mut scale = 0.;
     for p in 0..k {
-        let best = (p..k).max_by(|&i, &j| a[i][p].abs().total_cmp(&a[j][p].abs()))?;
-        a.swap(p, best);
-        if a[p][p].abs() <= 1e-10 * scale[p] {
+        let norm = |j: usize| dot(&cols[j][p..], &cols[j][p..]).sqrt();
+        let j = (p..k).max_by(|&i, &j| norm(i).total_cmp(&norm(j)))?;
+        let len = norm(j);
+        if p == 0 {
+            scale = len;
+        }
+        if !len.is_finite() || len <= f64::EPSILON * n as f64 * scale {
             return None;
         }
-        let d = a[p][p];
-        a[p].iter_mut().for_each(|v| *v /= d);
-        let row = a[p].clone();
-        for (r, line) in a.iter_mut().enumerate() {
-            if r != p {
-                let f = line[p];
-                line.iter_mut().zip(&row).for_each(|(v, u)| *v -= f * u);
+        order.swap(p, j);
+        cols.swap(p, j);
+        let mut v = cols[p][p..].to_vec();
+        v[0] += len.copysign(v[0]);
+        let denom = dot(&v, &v) / 2.;
+        for column in cols[p..].iter_mut().chain([&mut qty]) {
+            let factor = dot(&column[p..], &v) / denom;
+            for (x, u) in column[p..].iter_mut().zip(&v) {
+                *x -= factor * u;
             }
         }
     }
-    let b: Vec<f64> = (0..k).map(|r| a[r][k]).collect();
+    qty.truncate(k);
+    let r: Vec<Vec<f64>> = (0..k).map(|i| cols.iter().map(|c| c[i]).collect()).collect();
+    let solve = |mut rhs: Vec<f64>| {
+        let mut result = vec![0.; k];
+        for i in (0..k).rev() {
+            rhs[i] = (rhs[i] - dot(&r[i][i + 1..], &rhs[i + 1..])) / r[i][i];
+            result[order[i]] = rhs[i];
+        }
+        result
+    };
+    let b = solve(qty);
+    let mut variance = vec![0.; k];
+    for j in 0..k {
+        let mut unit = vec![0.; k];
+        unit[j] = 1.;
+        for (v, x) in variance.iter_mut().zip(solve(unit)) {
+            *v += x * x;
+        }
+    }
     let mean = y.iter().sum::<f64>() / n as f64;
     let (mut sse, mut sst) = (0.0, 0.0);
     for i in 0..n {
@@ -523,7 +572,7 @@ pub fn regress(y: &[f64], xs: &[Vec<f64>]) -> Option<Regression> {
         sst += (y[i] - mean).powi(2);
     }
     let var = sse / (n - k) as f64;
-    let errors = (1..k).map(|j| (var * a[j][k + 1 + j]).sqrt()).collect();
+    let errors = (1..k).map(|j| (var * variance[j]).sqrt()).collect();
     Some(Regression { intercept: b[0], slopes: b[1..].to_vec(), errors, r2: 1.0 - sse / sst })
 }
 
@@ -554,7 +603,10 @@ pub fn beta(stock: &Series, index: &Series) -> Option<Beta> {
 /// Regresses daily excess returns on the five factors, and prices the exposures
 /// at each factor's average since the file begins.
 pub fn factor_model(stock: &Series, factors: &[(NaiveDate, [f64; 6])]) -> Option<FactorModel> {
-    let by_day: std::collections::HashMap<_, _> = factors.iter().copied().collect();
+    if factors.windows(2).any(|w| w[1].0 <= w[0].0) {
+        return None;
+    }
+    let by_day: std::collections::HashMap<_, _> = factors.windows(2).map(|w| (w[1].0, (w[0].0, w[1].1))).collect();
     let mut y = vec![];
     let mut xs = vec![vec![]; 5];
     for w in stock.windows(2) {
@@ -562,7 +614,10 @@ pub fn factor_model(stock: &Series, factors: &[(NaiveDate, [f64; 6])]) -> Option
         if (w[1].0 - w[0].0).num_days() > 5 {
             continue;
         }
-        let Some(f) = by_day.get(&w[1].0) else { continue };
+        let Some((prev, f)) = by_day.get(&w[1].0) else { continue };
+        if *prev != w[0].0 {
+            continue;
+        }
         y.push(w[1].1 / w[0].1 - 1.0 - f[5]);
         for (x, v) in xs.iter_mut().zip(f) {
             x.push(*v);

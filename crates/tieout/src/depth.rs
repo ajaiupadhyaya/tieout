@@ -103,9 +103,9 @@ pub fn hindcast(o: &Opened, as_json: bool) -> Result<(), String> {
     let m = model(o)?;
     let h = Hindcast::new(&o.company)?;
     if as_json {
-        let errors = |e: &Errors| json!({ "median_miss": number(e.typical), "median_miss_of_no_change": number(e.same), "median_lean": number(e.bias), "share_inside_band": number(e.inside) });
+        let errors = |e: &Errors| json!({ "median_miss": number(e.typical), "median_miss_of_no_change": number(e.same), "median_lean": number(e.bias), "share_inside_band": number(e.inside), "rolling_median_error": number(e.rolling), "median_width":number(e.width), "median_interval_score_90":number(e.interval_score), "earlier_origins":e.training_count, "latest_three_median_error":number(e.holdout_miss) });
         let horizons: Vec<Value> = h.horizons.iter().map(|x| json!({ "years_ahead": x.ahead, "tests": x.count, "revenue": errors(&x.revenue), "margin": errors(&x.margin) })).collect();
-        let trio = |t: &tieout_models::Trio| json!({ "forecast": number(t.forecast), "no_change": number(t.same), "actual": number(t.actual), "band": [number(t.band.0), number(t.band.1)] });
+        let trio = |t: &tieout_models::Trio| json!({ "forecast": number(t.forecast), "no_change": number(t.same), "rolling":number(t.rolling), "actual": number(t.actual), "band": [number(t.band.0), number(t.band.1)] });
         let points: Vec<Value> = h
             .vintages
             .iter()

@@ -1,0 +1,87 @@
+{
+  "version": 1,
+  "ticker": "KO",
+  "active": "Base",
+  "edits": [
+    {
+      "case": "Analyst",
+      "key": "CostAdjustment.FY26E",
+      "prior": 0,
+      "value": 0.022021064859083603,
+      "reason": "Exclude FY24 fairlife remeasurement from the three-year expense ratio",
+      "date": "2026-12-23"
+    },
+    {
+      "case": "Analyst",
+      "key": "CostAdjustment.FY27E",
+      "prior": 0,
+      "value": 0.022021064859083603,
+      "reason": "Exclude FY24 fairlife remeasurement from the three-year expense ratio",
+      "date": "2026-12-23"
+    },
+    {
+      "case": "Analyst",
+      "key": "CostAdjustment.FY28E",
+      "prior": 0,
+      "value": 0.022021064859083603,
+      "reason": "Exclude FY24 fairlife remeasurement from the three-year expense ratio",
+      "date": "2026-12-23"
+    },
+    {
+      "case": "Analyst",
+      "key": "CostAdjustment.FY29E",
+      "prior": 0,
+      "value": 0.022021064859083603,
+      "reason": "Exclude FY24 fairlife remeasurement from the three-year expense ratio",
+      "date": "2026-12-23"
+    },
+    {
+      "case": "Analyst",
+      "key": "CostAdjustment.FY30E",
+      "prior": 0,
+      "value": 0.022021064859083603,
+      "reason": "Exclude FY24 fairlife remeasurement from the three-year expense ratio",
+      "date": "2026-12-23"
+    },
+    {
+      "case": "Analyst",
+      "key": "GrowthRate.FY26E",
+      "prior": 0.08618732523048811,
+      "value": 0,
+      "reason": "Build Q4 from separate contributions",
+      "date": "2026-12-23"
+    },
+    {
+      "case": "Analyst",
+      "key": "Volume.FY26E",
+      "prior": 0,
+      "value": 0.01,
+      "reason": "Illustrative unit growth",
+      "date": "2026-12-23"
+    },
+    {
+      "case": "Analyst",
+      "key": "PriceMix.FY26E",
+      "prior": 0,
+      "value": 0.05,
+      "reason": "Illustrative pricing and channel mix",
+      "date": "2026-12-23"
+    },
+    {
+      "case": "Analyst",
+      "key": "Currency.FY26E",
+      "prior": 0,
+      "value": -0.01,
+      "reason": "Illustrative translation headwind",
+      "date": "2026-12-23"
+    },
+    {
+      "case": "Analyst",
+      "key": "ReturnFade",
+      "prior": 0,
+      "value": 0.5,
+      "reason": "Half the historical premium over WACC retained at maturity",
+      "date": "2026-12-23"
+    }
+  ]
+}

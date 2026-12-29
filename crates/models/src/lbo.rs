@@ -61,7 +61,7 @@ impl Work<'_> {
 
     /// Operating, fixed and other long-lived assets that the deal leaves in place, without goodwill.
     fn assets_kept(&self, p: &str) -> Expr {
-        let lines = [Line::Ppe, Line::Intangibles, Line::LongInvestments];
+        let lines = [Line::Ppe, Line::Intangibles, Line::Trademarks, Line::LongInvestments];
         sum(self.find("NetOperating", p).into_iter().chain(lines.iter().filter_map(|&l| self.line(l, p))).map(Expr::from))
     }
 
@@ -111,6 +111,7 @@ impl Work<'_> {
         let term_spread = rated(self, "TermSpread", "Term loan & revolver spread", "/B+");
         let note_spread = rated(self, "NoteSpread", "Senior notes spread", "/B-");
         let pik_spread = rated(self, "PikSpread", "Pay-in-kind notes spread", "/CCC");
+        self.input("FundingBasis", None, "Funding basis over Treasury", Percent, "additive annual spread to the Treasury forward before the floor", 0.);
         let floor = self.input("RateFloor", None, "Floor under the base rate", Percent, "default: 0.5%", 0.005);
         let note_rate = self.formula("NoteRate", None, "Senior notes rate", Percent, "fixed: 10-year Treasury yield plus spread", cap.risk_free + note_spread);
         let pik_rate = self.formula("PikRate", None, "Pay-in-kind rate", Percent, "fixed, and added to the balance instead of paid", cap.risk_free + pik_spread);
@@ -201,19 +202,63 @@ impl Work<'_> {
             let gone = self.formula("RoomWithoutProfit", here, "Leverage covenant, room without EBITDA", Percent, "broken by any debt at all, and safe without", if_gt(debt, 0.0, -1.0, 1.0));
             self.formula("LeverageRoom", here, "Leverage covenant, room", Percent, "how far EBITDA could fall before the covenant breaks; negative when it is broken", if_gt(ebitda, 0.0, 1.0 - debt / most / ebitda, gone));
             self.formula("CoverageRoom", here, "Interest covenant, room", Percent, "how far EBITDA could fall before the covenant breaks; negative when it is broken", if_gt(ebitda, 0.0, 1.0 - interest * least / ebitda, -1.0));
-            self.formula("FundingGap", here, "Need beyond the revolver", Money, "zero unless the revolver would have to exceed its limit", max(drawn - commitment, 0.0));
+            self.formula("FundingGap", here, "Need beyond the revolver", Money, "zero unless the revolver would have to exceed its limit", g(self,"RequiredRevolver") - drawn);
+            for (key,room) in [("CoverageBreach","CoverageRoom"),("LeverageBreach","LeverageRoom")] {
+                self.formula(key,here,key,Number,"one indicates a breach",if_gt(0.,g(self,room),1.,0.));
+            }
 
             let sale = self.formula("ExitEnterpriseAt", here, "Enterprise value at a sale", Money, "today's market multiple, without the premium, so that overpaying is not rewarded", exit_multiple * ebitda);
             let worth = self.formula("ExitEquity", here, "Equity at a sale", Money, "after debt and outside owners", sale * (1.0 - Expr::from(outside)) - debt + cash + kept);
             let times = self.formula("Moic", here, "Money multiple", Multiple, "an error when the sponsor puts in nothing", if_gt(sponsor, 0.0, max(worth, 0.0) / sponsor, f64::NAN));
-            self.formula("Irr", here, "Yearly return if sold", Percent, "", pow(times, 1.0 / Expr::from(g(self, "HeldYears"))) - 1.0);
+            let prior = self.find("FundingToDate",&columns[i-1]).map_or(Expr::Num(0.),Expr::from);
+            let gap = self.formula("FundingToDate",here,"Peak shortfall to date",Money,"any shortfall makes returns conditional",max(prior,g(self,"FundingGap")));
+            self.formula("Irr", here, "Yearly return if funded", Percent, "unavailable after a funding shortfall", if_gt(gap,0.,f64::NAN,pow(times, 1.0 / Expr::from(g(self, "HeldYears"))) - 1.0));
         }
 
+        // Keep the date of a covenant event separate from a cash shortfall.
+        for (prefix, key) in [("Leverage", "LeverageRoom"), ("Coverage", "CoverageRoom"), ("Funding", "FundingGap")] {
+            let mut first = Expr::Num(0.);
+            let mut worst = None;
+            for p in columns.iter().skip(1).rev() {
+                let value = self.find(key, p).unwrap();
+                let year = self.find("HeldYears", p).unwrap();
+                let hit = if key == "FundingGap" { Expr::from(value) } else { -value };
+                let earliest =
+                    self.formula(&format!("{prefix}Event"), Some(p), "Next breach, hold year", Number, "zero if no breach", if_gt(hit, 0., year, first));
+                first = earliest.into();
+                let extreme = match worst {
+                    None => Expr::from(value),
+                    Some(old) if key == "FundingGap" => max(value, old),
+                    Some(old) => min(value, old),
+                };
+                worst = Some(self.formula(
+                    &format!("{prefix}Extreme"),
+                    Some(p),
+                    "Worst through exit",
+                    if key == "FundingGap" { Money } else { Percent },
+                    "",
+                    extreme,
+                ));
+            }
+            self.formula(
+                &format!("First{prefix}Breach"),
+                None,
+                &format!("First {prefix} breach, hold year"),
+                Number,
+                "0 means none, 1 is the first full year after closing",
+                first,
+            );
+            if key != "FundingGap" {
+                self.formula(&format!("Worst{prefix}Room"), None, &format!("Worst {prefix} cushion"), Percent, "negative means breach", worst.unwrap());
+            }
+        }
         // The return and where it comes from.
         let end = columns.last().unwrap().clone();
         let at_end = |w: &Self, key: &str| w.find(key, &end).unwrap();
         let (worth, sold) = (at_end(self, "ExitEquity"), at_end(self, "ExitEnterpriseAt"));
-        let irr = at_end(self, "Irr");
+        let short =
+            self.formula("FundingShortfall", None, "Peak funding shortfall", Money, "peak shortfall against minimum cash", at_end(self, "FundingToDate"));
+        let irr = if_gt(short, 0., f64::NAN, at_end(self, "Irr"));
         self.formula("SponsorIrr", None, "Sponsor's yearly return", Percent, &format!("bought {when}, sold {hold} years later"), irr);
         let times = at_end(self, "Moic");
         self.formula("SponsorMultiple", None, "Money multiple", Multiple, "", times);
@@ -235,17 +280,38 @@ impl Work<'_> {
         for (key, wanted, label) in [("MaxPrice", wanted.clone(), "Highest price for that return"), ("MaxPriceHigh", wanted.clone() - points, "Highest price for a lower return"), ("MaxPriceLow", wanted + points, "Highest price for a higher return")] {
             let put_in = worth * pow(wanted, -held);
             let pay = (put_in + raised + own_cash - old_debt - fees) / (1.0 + Expr::from(advice));
-            let pay = self.formula(&format!("{key}Equity"), None, &format!("{label}, all shares"), Money, "what the sponsor could put in, plus debt and cash, less old debt and fees; an error when a sale leaves nothing for the sponsor", if_gt(worth, 0.0, pay, f64::NAN));
-            let plain = pay / sum([Some(self.cells["BasicShares"]), self.awards().0].into_iter().flatten().map(Expr::from));
+            let pay = self.formula(
+                &format!("{key}Equity"),
+                None,
+                &format!("{label}, all shares"),
+                Money,
+                "what the sponsor could put in, plus debt and cash, less old debt and fees; an error when a sale leaves nothing for the sponsor",
+                if_gt(short, 0., f64::NAN, pay),
+            );
+            let plain = self.formula(
+                &format!("{key}Plain"),
+                None,
+                "Before option exercise",
+                PerShare,
+                "fully funded",
+                pay / sum([Some(self.cells["BasicShares"]), self.awards().0].into_iter().flatten().map(Expr::from)),
+            );
             let e = match options {
-                None => plain,
+                None => Expr::from(plain),
                 Some((n, strike)) => {
                     let all = sum([Some(self.cells["BasicShares"]), self.awards().0, Some(n)].into_iter().flatten().map(Expr::from));
                     // Exercised options bring in their strike. They count only when that makes a share dearer to buy.
                     min(plain, (pay + n * strike) / all)
                 }
             };
-            self.formula(key, None, label, PerShare, "sale value discounted at that return, plus debt raised; solved exactly. An error when no price is low enough", if_gt(pay, 0.0, e, f64::NAN));
+            self.formula(
+                key,
+                None,
+                label,
+                PerShare,
+                "sale value discounted at that return, plus debt raised; solved exactly. An error when no price is low enough",
+                if_gt(min(pay, worth), 0.0, e, f64::NAN),
+            );
         }
         columns
     }
@@ -259,13 +325,22 @@ impl Work<'_> {
         // A year beyond the forecast keeps the last year's rates.
         let kept = |w: &Self, key: &str| w.find(key, p).or_else(|| w.find(key, t.final_year)).unwrap();
 
-        let base = t.curve.map(|c| {
+        let base = t.curve.and_then(|c| {
             let (a, b) = (t.curve_from, t.curve_from + 1.0);
-            (1.0 + c.value.at(b)).powf(b) / (1.0 + c.value.at(a)).powf(a) - 1.0
+            Some(c.value.discount(a)? / c.value.discount(b)? - 1.)
         });
-        let note = t.curve.map_or("no source available; type a value".into(), |c| format!("one-year forward rate read from {}; an approximation, because no free SOFR forward curve exists", dated(&c.source, c.as_of, c.stale)));
+        let note = t.curve.map_or("no source available; type a value".into(), |c| {
+            format!("one-year proxy bootstrapped from semiannual par yields, {}. Apply funding basis separately", dated(&c.source, c.as_of, c.stale))
+        });
         let base = self.input("Sofr", here, "Base rate", Percent, &note, base.unwrap_or(f64::NAN));
-        let rate = self.formula("TermRate", here, "Term loan & revolver rate", Percent, "base rate, or its floor, plus spread", max(base, t.floor) + t.term_spread);
+        let rate = self.formula(
+            "TermRate",
+            here,
+            "Term loan & revolver rate",
+            Percent,
+            "base rate, or its floor, plus spread",
+            max(base + self.cells["FundingBasis"], t.floor) + t.term_spread,
+        );
 
         let interest = self.tear("BuyoutInterest", here, "Cash interest", Money, "on balances over the year, with the fee on the undrawn revolver; solved together with cash");
         let earned = self.tear("BuyoutEarned", here, "Interest earned", Money, "on cash over the year; solved together with it");
@@ -304,7 +379,8 @@ impl Work<'_> {
         let (cash0, drawn0, loan0) = (was(self, "BuyoutCash"), was(self, "BuyoutRevolver"), was(self, "TermLoan"));
         let due = self.formula("LoanDue", here, "Term loan, scheduled", Money, "", min(t.amortize * t.loan0, loan0));
         let spare = self.formula("SpareCash", here, "Cash above the minimum", Money, "before the revolver and extra repayment", cash0 + flow - due - t.min_cash);
-        let drawn = self.formula("BuyoutRevolver", here, "Revolver", Money, "drawn when cash would fall below the minimum", max(drawn0 - spare, 0.0));
+        let required = self.formula("RequiredRevolver",here,"Required revolver",Money,"before applying facility limit",max(drawn0-spare,0.));
+        let drawn = self.formula("BuyoutRevolver",here,"Revolver",Money,"limited to the committed facility",min(required,t.commitment));
         let extra = self.formula("LoanSwept", here, "Term loan, from spare cash", Money, "", min(t.sweep * max(spare - drawn0, 0.0), loan0 - due));
         let loan = self.formula("TermLoan", here, "Term loan", Money, "", loan0 - due - extra);
         let cash = self.formula("BuyoutCash", here, "Cash", Money, "", cash0 + flow - due + drawn - drawn0 - extra);
@@ -314,7 +390,7 @@ impl Work<'_> {
         let line = self.formula("LineUsed", here, "Revolver over the year", Money, "", over_the_year(drawn0.into(), drawn.into(), switch));
         self.b.define(interest, rate * (over_the_year(loan0.into(), loan.into(), switch) + line) + t.note_rate * t.notes + t.undrawn * max(t.commitment - line, 0.0));
         let earn = kept(self, "CashYield");
-        self.b.define(earned, earn * over_the_year(cash0.into(), cash.into(), switch));
+        self.b.define(earned, earn * max(over_the_year(cash0.into(), cash.into(), switch), 0.));
 
         // Balance sheet.
         let (assets, note) = if self.find("Revenue", p).is_some() {

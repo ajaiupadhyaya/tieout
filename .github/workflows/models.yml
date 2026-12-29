@@ -1,0 +1,41 @@
+name: Model assurance
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+  schedule:
+    - cron: '15 6 * * 1'
+permissions:
+  contents: read
+jobs:
+  model:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install openpyxl==3.1.5
+      - run: cargo test --locked --workspace
+      - name: Rebuild the flagship and inspect formulas
+        run: |
+          cargo run --locked -p tieout -- export KO --snapshot --overrides docs/example/KO.json "$RUNNER_TEMP/KO.xlsx"
+          python checks/structure.py "$RUNNER_TEMP/KO.xlsx"
+          python checks/smoke.py target/debug/tieout
+      - name: Cross-check all fixtures and inject faults
+        if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+        run: |
+          cargo run --locked -p tieout-models --example export_all -- books
+          python checks/verify.py books
+          python checks/structure.py books
+          python checks/plant.py books KO
+          python checks/calibrate.py target/debug/tieout
+  providers:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test --locked -p tieout-data --test market live_sources_parse -- --ignored

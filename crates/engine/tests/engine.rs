@@ -128,6 +128,7 @@ fn divergent_loop_is_error_and_nan() {
     m.set(&mut s, &[(rate, 2.5)]);
     assert!(m.get(&s, end).is_nan());
     assert_eq!(m.loop_errors(&s), vec!["interest".to_string()]);
+    assert!(m.checked_gradient(&s, end).is_none());
     m.set(&mut s, &[(rate, 0.06)]);
     assert!(m.get(&s, end).is_finite() && m.loop_errors(&s).is_empty());
 }

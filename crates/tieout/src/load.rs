@@ -48,6 +48,8 @@ static SAVED_PARTIES: &str = include_str!("../snapshots/parties.json");
 
 #[derive(Deserialize)]
 struct SavedMarket {
+    ratings_date: Option<chrono::NaiveDate>,
+    retrieved: Option<String>,
     date: chrono::NaiveDate,
     treasury: Vec<(f64, f64)>,
     equity_premium: f64,
@@ -59,6 +61,11 @@ struct SavedMarket {
 }
 #[derive(Deserialize)]
 struct SavedCompany {
+    price_date: Option<chrono::NaiveDate>,
+    industry_date: Option<chrono::NaiveDate>,
+    beta_date: Option<chrono::NaiveDate>,
+    splits_date: Option<chrono::NaiveDate>,
+    currency: Option<String>,
     price: f64,
     year: (f64, f64),
     volatility: f64,
@@ -84,22 +91,51 @@ fn saved_market(ticker: &str) -> Option<MarketInputs> {
     fn kept<T>(value: T, source: &str, as_of: chrono::NaiveDate) -> Option<Observed<T>> {
         Some(Observed { value, source: format!("{source}, saved with the app"), as_of: Some(as_of), stale: false })
     }
-    let date = m.date;
+    let date = c.price_date.unwrap_or(m.date);
+    let mut problems = vec![];
+    if c.price_date.is_none() {
+        problems.push("Legacy snapshot. Price uses the bundle date. Independent industry, spread and retrieval dates are unavailable.".into());
+    }
+    if let Some(stamp) = m.retrieved {
+        problems.push(format!("Market snapshot captured {stamp}."));
+    }
     Some(MarketInputs {
-        quote: kept(Quote { price: c.price, date, currency: "USD".into(), history: vec![], range: Some(c.year), volatility: Some(c.volatility) }, "Yahoo Finance", date),
-        curve: kept(Curve { date, points: m.treasury }, "US Treasury daily par yields", date),
+        problems,
+        quote: kept(
+            Quote {
+                price: c.price,
+                date,
+                currency: c.currency.unwrap_or_else(|| "USD".into()),
+                history: vec![],
+                range: Some(c.year),
+                volatility: Some(c.volatility),
+            },
+            "Yahoo Finance",
+            date,
+        ),
+        curve: kept(Curve { date: m.date, points: m.treasury }, "US Treasury daily par yields", m.date),
         equity_premium: kept(m.equity_premium, "Damodaran implied equity premium", m.equity_premium_date),
-        spreads: kept(SpreadTable { updated: None, rows: m.ratings }, "Damodaran ratings and spreads", date),
-        industry: kept(IndustryBeta { name: c.industry, firms: c.firms, unlevered_beta: c.unlevered_beta, levered_beta: c.levered_beta }, "Damodaran industry averages", date),
+        spreads: Some(Observed {
+            value: SpreadTable { updated: m.ratings_date, rows: m.ratings },
+            source: "Damodaran ratings and spreads, saved with the app".into(),
+            as_of: m.ratings_date,
+            stale: false,
+        }),
+        industry: Some(Observed {
+            value: IndustryBeta { name: c.industry, firms: c.firms, unlevered_beta: c.unlevered_beta, levered_beta: c.levered_beta },
+            source: "Damodaran industry averages, saved with the app".into(),
+            as_of: c.industry_date,
+            stale: false,
+        }),
         beta: kept(
             Beta { raw: c.beta, adjusted: c.beta * 2.0 / 3.0 + 1.0 / 3.0, error: c.beta_error, r2: f64::NAN, weeks: c.weeks },
             "weekly returns against the S&P 500, Yahoo Finance",
-            date,
+            c.beta_date.unwrap_or(date),
         ),
         splits: kept(
             m.splits.remove(ticker).unwrap_or_default().into_iter().map(|(date, ratio)| Split { date, ratio }).collect(),
             "Yahoo Finance",
-            date,
+            c.splits_date.unwrap_or(date),
         ),
         ..Default::default()
     })
@@ -113,6 +149,7 @@ fn unzip(gz: &[u8]) -> Vec<u8> {
 }
 
 pub struct Library {
+    snapshot: bool,
     home: PathBuf,
     offline: bool,
     contact: RwLock<Option<String>>,
@@ -125,9 +162,12 @@ impl Library {
     /// `home` holds the cache and the contact for SEC.
     pub fn new(home: PathBuf, offline: bool) -> Library {
         let contact = std::fs::read_to_string(home.join("contact.txt")).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
-        Library { home, offline, contact: RwLock::new(contact) }
+        Library { snapshot: false, home, offline, contact: RwLock::new(contact) }
     }
 
+    pub fn snapshot() -> Library {
+        Library { snapshot: true, home: PathBuf::new(), offline: true, contact: RwLock::new(None) }
+    }
     pub fn default_home() -> PathBuf {
         if let Some(p) = std::env::var_os("TIEOUT_HOME") {
             return p.into();
@@ -155,6 +195,9 @@ impl Library {
     }
 
     fn store(&self) -> Store {
+        if self.snapshot {
+            return Store::snapshot();
+        }
         Store::new(self.home.join("cache"), self.offline, self.contact.read().unwrap().clone())
     }
 
@@ -266,6 +309,27 @@ impl Library {
             (Ok(f), Ok(i)) => {
                 let old = if f.stale { ", an old copy because SEC could not be reached" } else { "" };
                 let origin = format!("SEC filings fetched {}{old}", f.fetched.with_timezone(&chrono::Local).format("%-d %b %Y"));
+                notes.push(format!(
+                    "SEC facts {} {} SHA256 {}. Filing index {} {} SHA256 {}.",
+                    f.fetched,
+                    if f.stale {
+                        "stale"
+                    } else if f.cached {
+                        "cache"
+                    } else {
+                        "live"
+                    },
+                    f.hash,
+                    i.fetched,
+                    if i.stale {
+                        "stale"
+                    } else if i.cached {
+                        "cache"
+                    } else {
+                        "live"
+                    },
+                    i.hash
+                ));
                 (Company { facts: f.value, ..i.value }, origin, true)
             }
             (Err(e), _) | (_, Err(e)) => match saved {
@@ -274,6 +338,13 @@ impl Library {
                     if !self.offline {
                         notes.push(format!("{e}. Using the filings saved with the app."));
                     }
+                    notes.push(format!(
+                        "Snapshot SHA256. SEC facts {}. Index {}. Market {}. Peers {}.",
+                        tieout_data::digest(s.1),
+                        tieout_data::digest(s.2),
+                        tieout_data::digest(SAVED_MARKET.as_bytes()),
+                        tieout_data::digest(SAVED_PARTIES.as_bytes())
+                    ));
                     (c, "SEC filings saved with the app".to_string(), false)
                 }
                 None if matches!(e, StoreError::Refused { status: 404, .. }) => {
@@ -307,7 +378,10 @@ impl Library {
         if let Some(more) = ticker.as_deref().and_then(saved_market)
             && market.fill_from(more)
         {
-            notes.push("Some or all market figures are the ones saved with the app on 23 Dec 2026. Each says so where it is used.".into());
+            notes.push("Some or all market figures are saved with the app. Check the observation dates and snapshot limitations.".into());
+            if let Some(bundle) = ticker.as_deref().and_then(saved_market) {
+                notes.extend(bundle.problems);
+            }
         }
         market.problems.extend(notes);
         let subject = match CompanyModel::build(&company, &statements, &market, &Options::default()) {

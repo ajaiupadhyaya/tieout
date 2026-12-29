@@ -11,16 +11,19 @@ fn main() {
         assert!(m.problems.is_empty(), "{:?}", m.problems);
         let (q, i, b, s) = (m.quote.unwrap(), m.industry.unwrap(), m.beta.unwrap(), m.spreads.unwrap());
         // Older splits are already in every filing a model reads.
+        let splits_date=serde_json::json!(m.splits.as_ref().and_then(|x|x.as_of));
         let list: Vec<_> = m.splits.unwrap().value.iter().filter(|s| s.date.to_string().as_str() > "2014").map(|s| format!("[\"{}\", {}]", s.date, s.ratio)).collect();
         if !list.is_empty() {
             splits.push(format!("\"{}\": [{}]", x[0], list.join(", ")));
         }
         let (c, e) = (m.curve.unwrap(), m.equity_premium.unwrap());
         if out.is_empty() {
-            let pts: Vec<_> = c.value.points.iter().filter(|p| [0.25, 2.0, 5.0, 10.0, 30.0].contains(&p.0)).map(|p| format!("[{}, {}]", p.0, p.1)).collect();
+            let pts: Vec<_> = c.value.points.iter().map(|p| format!("[{}, {}]", p.0, p.1)).collect();
             let debt: Vec<_> = s.value.rows.iter().map(|r| format!("[{}, \"{}\", {}]", r.0, r.1, r.2)).collect();
             println!(
-                "{{\n  \"date\": \"{}\",\n  \"treasury\": [{}],\n  \"equity_premium\": {:.4},\n  \"equity_premium_date\": \"{}\",\n  \"ratings\": [{}],\n  \"companies\": {{",
+                "{{\n  \"retrieved\": \"{}\", \"ratings_date\": {},\n  \"date\": \"{}\",\n  \"treasury\": [{}],\n  \"equity_premium\": {:.4},\n  \"equity_premium_date\": \"{}\",\n  \"ratings\": [{}],\n  \"companies\": {{",
+                chrono::Utc::now().to_rfc3339(),
+                serde_json::json!(s.as_of),
                 c.value.date,
                 pts.join(", "),
                 e.value,
@@ -30,8 +33,8 @@ fn main() {
         }
         let (low, high) = q.value.range.unwrap();
         out.push(format!(
-            "    \"{}\": {{ \"price\": {:.2}, \"year\": [{low:.2}, {high:.2}], \"volatility\": {:.3}, \"industry\": \"{}\", \"firms\": {}, \"unlevered_beta\": {:.2}, \"levered_beta\": {:.2}, \"beta\": {:.2}, \"beta_error\": {:.2}, \"weeks\": {} }}",
-            x[0], q.value.price, q.value.volatility.unwrap(), i.value.name, i.value.firms, i.value.unlevered_beta, i.value.levered_beta, b.value.raw, b.value.error, b.value.weeks
+            "    \"{}\": {{ \"price_date\": \"{}\", \"currency\": \"{}\", \"industry_date\": {}, \"beta_date\": {}, \"splits_date\": {splits_date}, \"price\": {:.2}, \"year\": [{low:.2}, {high:.2}], \"volatility\": {:.3}, \"industry\": \"{}\", \"firms\": {}, \"unlevered_beta\": {:.2}, \"levered_beta\": {:.2}, \"beta\": {:.2}, \"beta_error\": {:.2}, \"weeks\": {} }}",
+            x[0], q.value.date,q.value.currency,serde_json::json!(i.as_of),serde_json::json!(b.as_of),q.value.price, q.value.volatility.unwrap(), i.value.name, i.value.firms, i.value.unlevered_beta, i.value.levered_beta, b.value.raw, b.value.error, b.value.weeks
         ));
     }
     println!("{}\n  }},\n  \"splits\": {{ {} }}\n}}", out.join(",\n"), splits.join(", "));

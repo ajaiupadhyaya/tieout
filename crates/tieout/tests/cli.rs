@@ -148,3 +148,29 @@ fn an_exported_workbook_has_the_peers_the_app_would_propose() {
     // A bank has none, and is written all the same.
     assert!(run("export-bank", &["export", "JPM"]).status.success());
 }
+
+#[test]
+fn snapshot_cases_are_reproducible_and_reject_mapping_errors() {
+    let spec = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/example/KO.json");
+    let args = ["scenarios", "KO", "--snapshot", "--overrides", spec.to_str().unwrap()];
+    let a = run("snapshot-a", &args);
+    let b = run("snapshot-b", &args);
+    assert!(a.status.success(), "{}", text(&a.stderr));
+    assert_eq!(a.stdout, b.stdout);
+    assert_eq!(text(&a.stdout).lines().count(), 6);
+    assert!(text(&a.stdout).contains(",Analyst,"));
+    let wrong = run("wrong-ticker", &["scenarios", "MSFT", "--snapshot", "--overrides", spec.to_str().unwrap()]);
+    assert!(!wrong.status.success());
+    let file = dir("bad-edit").join("edits.json");
+    let mut input: serde_json::Value = serde_json::from_slice(&std::fs::read(spec).unwrap()).unwrap();
+    for (key, value, success) in [("CostAdjustment.FY02E", 0., false), ("TerminalTax", 1.2, false), ("ValuePerShare", 2., false), ("TerminalTax", 0., true)] {
+        input["edits"][0]["key"] = key.into();
+        input["edits"][0]["value"] = value.into();
+        std::fs::write(&file, input.to_string()).unwrap();
+        let out = run("invalid-edit", &["scenarios", "KO", "--snapshot", "--overrides", file.to_str().unwrap()]);
+        assert_eq!(out.status.success(), success, "{key}: {}", text(&out.stderr));
+        if success {
+            assert!(text(&out.stderr).contains("Changed default"));
+        }
+    }
+}

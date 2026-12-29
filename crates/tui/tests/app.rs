@@ -425,7 +425,7 @@ fn labels_are_whole_when_there_is_room() {
     for key in ["4", "3"] {
         let s = r.keys(key).screen();
         let want: &[&str] = match key {
-            "4" => &["Exit multiple, change from today", "Multiple implied by growth method", "Value per share, multiple method", "Return on new investment "],
+            "4" => &["Market multiple adjustment", "Multiple implied by growth method", "Value per share, multiple method", "Return on new investment "],
             _ => &["Industry beta, at this leverage "],
         };
         for label in want {

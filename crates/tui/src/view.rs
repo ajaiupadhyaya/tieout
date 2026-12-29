@@ -379,7 +379,7 @@ fn value(app: &mut App, p: &mut Pen, r: Rect) -> Vec<(Rect, Hit)> {
         let say = |x: Option<f64>, what: &str| match x {
             Some(x) if x.abs() < 0.0005 => format!("no change in {what}"),
             Some(x) => format!("{} points of {what}, every year", format::change(Unit::Percent, x).replace('%', "")),
-            None => format!("no {what} in a sensible range gets there"),
+            None => format!("{what} outside operating or search bounds"),
         };
         p.put(r.x + 1, y + 1, left - 2, &say(implied.growth, "growth"), t.text());
         p.put(r.x + 1, y + 2, left - 2, &format!("or {}", say(implied.margin, "margin")), t.text());

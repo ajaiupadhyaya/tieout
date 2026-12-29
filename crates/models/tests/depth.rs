@@ -78,10 +78,10 @@ fn draws_have_the_spread_persistence_and_correlation_asked_for() {
     let near = |a: f64, b: f64, tol: f64, what: &str| assert!((a - b).abs() < tol, "{what}: {a} against {b}");
     near(mean(0), 0.0, 1e-3, "growth is centred");
     near(sd(1), 0.04, 5e-4, "growth");
-    near(sd(0), 0.04 * 0.25, 2e-4, "growth in the quarter still open");
+    near(sd(0), 0.04, 2e-4, "growth in the quarter still open");
     near(link(0, 1), 0.0, 0.02, "growth in one year says nothing of the next");
     // The margin's spread is the long-run one, so the first year's is narrower.
-    near(sd(2), 0.02 * 0.8 * 0.25, 1e-4, "margin, first year");
+    near(sd(2), 0.02 * 0.8, 1e-4, "margin, first year");
     near(sd(4), 0.02 * (1.0 - 0.6f64.powi(10)).sqrt(), 3e-4, "margin, fifth year");
     near(link(2, 3), 0.8 * 0.6 / (0.64f64 + 0.36 * 0.64).sqrt(), 0.02, "margin persists");
     near(link(0, 2), 0.5, 0.02, "growth and margin move together");
@@ -132,8 +132,7 @@ fn months_already_filed_are_not_shocked() {
     let whole = with(&m, &[("RiskLeft", 1.0)]);
     for t in 0..50 {
         for ((c, a), (_, b)) in m.scenario(&m.start, 1, t).into_iter().zip(m.scenario(&whole, 1, t)) {
-            let first = m.model.cell(c).key.ends_with("Shock.FY26E");
-            assert!((a - if first { 0.25 * b } else { b }).abs() < 1e-15, "{}", m.model.cell(c).key);
+            assert!((a - b).abs() < 1e-15, "{}", m.model.cell(c).key);
         }
     }
     // A company that has filed nothing since its annual report has the whole year ahead.
@@ -228,7 +227,7 @@ fn a_downside_of_nothing_is_the_plan() {
         let m = build(t, 60.0);
         let s = with(&m, &[("DownsideRevenue", 0.0), ("DownsideMargin", 0.0), ("DownsideCapex", 0.0)]);
         let filed = tieout_data::Statements::from_company(&common::company(t), 10).unwrap();
-        let begins = usize::from(filed.year_to_date().is_some_and(|c| (filed.column(c).end - m.year_end).num_days() > 170));
+        let begins = usize::from(filed.year_to_date().is_some());
         for p in &m.forecast_labels[begins..] {
             for (a, b) in [("StressRevenue", "Revenue"), ("StressEbitda", "Ebitda")] {
                 assert!(close(v(&m, &s, &format!("{a}.{p}")), v(&m, &s, &format!("{b}.{p}")), 1e-9), "{t} {p} {a}");
@@ -271,7 +270,8 @@ fn a_downturn_counts_what_was_bought_back_and_borrowed_before_it() {
         let bought = of(Buybacks, c);
         assert!(bought < -1e8, "{t}");
         let p = &m.forecast_labels[0];
-        assert!(close(at(&m, &format!("StressFiled.{p}")), bought + debt(c) - debt(s.last_annual()), 1e-9), "{t}");
+        assert!(m.model.find(&format!("StressRevenue.{p}")).is_none());
+        assert!(at(&m, &format!("Buybacks.{p}")) <= bought + 1.);
         assert!(close(at(&m, "StressOpeningDebt"), debt(c), 1e-9), "{t}");
     }
 }

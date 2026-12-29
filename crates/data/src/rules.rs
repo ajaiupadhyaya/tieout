@@ -96,8 +96,11 @@ pub(crate) fn rules(l: Line) -> &'static [Rule] {
         Line::Payables => &[Tag(&[
             "AccountsPayableCurrent",
             "AccountsPayableTradeCurrent",
-            "AccountsPayableAndAccruedLiabilitiesCurrent",
         ])],
+        Line::PayablesAccrued => &[Tag(&["AccountsPayableAndAccruedLiabilitiesCurrent"])],
+        Line::Trademarks => &[Tag(&["IndefiniteLivedTrademarks"])],
+        Line::DeferredAssets => &[Tag(&["DeferredTaxAssetsNetNoncurrent"])],
+        Line::DeferredLiabilities => &[Tag(&["DeferredIncomeTaxLiabilitiesNet"])],
         Line::ShortDebt => &[
             Tag(&["DebtCurrent"]),
             Sum(&[
@@ -294,6 +297,7 @@ pub(crate) const SUBTOTALS: &[(Line, &[(Line, i32)], Option<Line>)] = &[
             (Line::LongInvestments, 1),
             (Line::Goodwill, 1),
             (Line::Intangibles, 1),
+            (Line::Trademarks, 1),
             (Line::OtherAssets, 1),
         ],
         Some(Line::OtherAssets),
@@ -351,6 +355,7 @@ pub(crate) const BANK_SUBTOTALS: &[(Line, &[(Line, i32)], Option<Line>)] = &[
             (Line::Ppe, 1),
             (Line::Goodwill, 1),
             (Line::Intangibles, 1),
+            (Line::Trademarks, 1),
             (Line::OtherAssets, 1),
         ],
         Some(Line::OtherAssets),

@@ -49,12 +49,10 @@ impl Work<'_> {
             let full = of(self, "FreeCashFlow");
             let (ahead, note) = match reported {
                 Some(((oi, da), capex)) => {
-                    let (rate, working, left) = (of(self, "TaxRate"), of(self, "OtherOperatingCash"), of(self, "YearPart"));
-                    // Working capital swings by season and by one-off sales, and what has already
-                    // happened is in the cash balance. Subtracting it would assume it reverses.
+                    let (rate, working, remaining) = (of(self, "TaxRate"), of(self, "OtherOperatingCash"), of(self, "OpenWorking"));
                     let (key, label) = ("FlowReported", "Cash flow already reported");
                     let done = if i == 0 {
-                        self.formula(key, here, label, Money, "profit after tax, depreciation and capital expenditure from the latest quarterly report; working capital at the plan's own pace", oi - rate * max(oi, 0.0) + da + capex + working * (1.0 - Expr::from(left)))
+                        self.formula(key, here, label, Money, "profit after tax, depreciation and capital expenditure from the latest quarterly report; filed cash adjustments before forecast working capital", oi - rate * max(oi, 0.0) + da + capex + working - remaining)
                     } else {
                         self.given(key, here, label, Money, "from the latest quarterly report, which covers part of the first year only", 0.0)
                     };
@@ -91,8 +89,25 @@ impl Work<'_> {
             // With little or no capital of its own the return has no upper limit; the cap below applies.
             Some(if capital > 0.0 { oi * (1.0 - rate) / capital } else { 1.0 })
         });
-        let ronic = past.unwrap_or(cap.rough_wacc).clamp(cap.rough_wacc, 0.40);
-        let ronic = self.input("ReturnOnNew", None, "Return on new investment", Percent, "default: three-year return on capital, kept between the cost of capital and 40%", ronic);
+        let ronic = past.unwrap_or(cap.rough_wacc).clamp(0., 0.40);
+        let ronic = self.input("ReturnOnNew", None, "Return on new investment", Percent, "historical return capped at 40%, before competitive fade", ronic);
+        let fade = self.input("ReturnFade", None, "Fade of excess return", Percent, "0 retains the spread, 100% earns the live WACC", 0.);
+        let ronic = self.formula(
+            "TerminalReturn",
+            None,
+            "Terminal incremental return",
+            Percent,
+            "historical return floored at current WACC, then faded",
+            wacc + (1. - Expr::from(fade)) * max(ronic - wacc, 0.),
+        );
+        self.formula(
+            "TerminalTaxError",
+            None,
+            "Terminal tax outside 0–100%",
+            Number,
+            "normalized tax must be between zero and one",
+            if_gt(max(-rate, rate - 1.), 0., 1., 0.),
+        );
         let g = plan.terminal_growth;
         let growth = self.formula("LongRunGrowth", None, "Long-run growth used", Percent, "", g);
         let gap = self.least_gap();
@@ -143,7 +158,7 @@ impl Work<'_> {
         let equity_now = self.formula("EquityValue", None, "Equity value", Money, &note, to_date(equity.into()));
 
         let value = self.per_share(cap.shares, equity_now);
-        let diluted = self.find_plain("DilutedCount");
+
         let upside = self.formula("Upside", None, "Value over price", Percent, "", value / cap.price - 1.0);
 
         // Exit multiple method, starting from the multiple the market pays today.
@@ -158,7 +173,7 @@ impl Work<'_> {
         let final_ebitda = self.find("Ebitda", &final_year);
         let exit = match (self.find_plain_opt("MarketMultiple"), final_ebitda) {
             (Some(m), Some(e)) => {
-                let shift = self.input("ExitShift", None, "Exit multiple, change from today", Multiple, "default: today's own multiple, unchanged", 0.0);
+                let shift = self.input("ExitShift", None, "Market multiple adjustment", Multiple, "default: today's own multiple, unchanged", 0.0);
                 let x = self.formula("ExitMultiple", None, "Exit multiple", Multiple, "EV ÷ EBITDA in the final year", m + shift);
                 Some((x, e))
             }
@@ -168,8 +183,28 @@ impl Work<'_> {
             Some((x, e)) => {
                 let t = self.formula("ExitTerminal", None, "Terminal value, multiple method", Money, "", x * e);
                 let ev = self.formula("ExitEnterprise", None, "Enterprise value, multiple method", Money, "a multiple prices the business at the year end, so no mid-year adjustment", near + t * discount(wacc, end));
-                let theirs = self.formula("ExitMinority", None, "Outside owners, multiple method", Money, "", max(share * whole(ev.into()), book));
-                let v = self.formula("ExitValue", None, "Value per share, multiple method", PerShare, "", to_date(whole(ev.into()) - theirs) / diluted);
+                let theirs = self.formula("ExitMinority", None, "Outside owners, multiple method", Money, "", max(share * whole(ev.into()), book.clone()));
+                let v = self.exit_share(cap.shares, to_date(whole(ev.into()) - theirs));
+                let normal = self.input(
+                    "NormalizedMultiple",
+                    None,
+                    "Independent exit multiple",
+                    Multiple,
+                    "illustrative 10×. Replace with a through-cycle peer multiple",
+                    10.,
+                );
+                let sale = self.formula("NormalizedTerminal", None, "Normalized terminal EV", Money, "independent multiple × final EBITDA", normal * e);
+                let pv = self.formula("NormalizedEV", None, "Normalized enterprise value", Money, "year-end exit", near + sale * discount(wacc, end));
+                let outside = self.formula(
+                    "NormalizedMinority",
+                    None,
+                    "Normalized minority claims",
+                    Money,
+                    "same claim policy as other methods",
+                    max(share * whole(pv.into()), book),
+                );
+                let equity = self.formula("NormalizedEquity", None, "Normalized equity today", Money, "at price date", to_date(whole(pv.into()) - outside));
+                self.dilute(cap.shares, equity, ["NormalizedOptions", "NormalizedCount", "NormalizedValue"], "Value per share, independent exit");
                 let half_year = || Expr::Num(1.0) / 2.0;
                 self.formula("ImpliedMultiple", None, "Multiple implied by growth method", Multiple, "", tv * pow(1.0 + Expr::from(wacc), half_year()) / e);
                 // Growth at which the growth method gives the same value: a quadratic.
@@ -194,7 +229,7 @@ impl Work<'_> {
             wacc,
             wacc_shift: cap.wacc_shift,
             terminal_growth: g,
-            ronic,
+            ronic: self.cells["ReturnOnNew"],
             growth_shift: plan.growth_shift,
             margin_shift: plan.margin_shift,
             enterprise,
@@ -210,27 +245,59 @@ impl Work<'_> {
 
     /// Value per share, with awards and options counted in.
     pub fn per_share(&mut self, shares: tieout_engine::CellId, equity_now: tieout_engine::CellId) -> tieout_engine::CellId {
+        self.dilute(shares, equity_now, ["OptionShares", "DilutedCount", "ValuePerShare"], "Value per share")
+    }
+
+    fn dilute(
+        &mut self,
+        shares: tieout_engine::CellId,
+        equity_now: tieout_engine::CellId,
+        [option, count_key, value]: [&str; 3],
+        label: &str,
+    ) -> tieout_engine::CellId {
         use Unit::*;
         // Dilution by the treasury stock method, at the value per share itself.
         let (unvested, options) = self.awards();
         match options {
             None => {
-                let d = self.formula("DilutedCount", None, "Diluted shares", Shares, "shares outstanding plus unvested awards", unvested.map_or(Expr::from(shares), |u| shares + u));
-                self.formula("ValuePerShare", None, "Value per share", PerShare, "", equity_now / d)
+                let d = self.formula(
+                    count_key,
+                    None,
+                    "Diluted shares",
+                    Shares,
+                    "shares outstanding plus unvested awards",
+                    unvested.map_or(Expr::from(shares), |u| shares + u),
+                );
+                self.formula(value, None, label, PerShare, "", equity_now / d)
             }
             Some((count, strike)) => {
                 // Shares and value depend on each other. With E the equity, B the other shares, N
                 // options and K their strike, the two equations solve to N × (E − K × B) ÷ (E + N × K).
-                let plain = unvested.map_or(Expr::from(shares), |u| shares + u);
-                let extra = self.formula("OptionShares", None, "Shares from options", Shares, "treasury stock method at the value per share, solved exactly", count * max(equity_now - strike * plain.clone(), 0.0) / (equity_now + count * strike));
-                let d = self.formula("DilutedCount", None, "Diluted shares", Shares, "shares outstanding, unvested awards and in-the-money options", plain + extra);
-                self.formula("ValuePerShare", None, "Value per share", PerShare, "", equity_now / d)
+                let plain = self.formula(
+                    &format!("{count_key}Base"),
+                    None,
+                    "Shares before option exercise",
+                    Shares,
+                    "issued and unvested",
+                    unvested.map_or(Expr::from(shares), |u| shares + u),
+                );
+                let extra = self.formula(
+                    option,
+                    None,
+                    "Shares from options",
+                    Shares,
+                    "treasury stock method at the value per share, solved exactly",
+                    if_gt(equity_now, strike * plain, count * (equity_now - strike * plain) / (equity_now + count * strike), 0.),
+                );
+                let d = self.formula(count_key, None, "Diluted shares", Shares, "shares outstanding, unvested awards and in-the-money options", plain + extra);
+                self.formula(value, None, label, PerShare, "", equity_now / d)
             }
         }
     }
 
-    fn find_plain(&self, key: &str) -> tieout_engine::CellId {
-        self.cells[key]
+    pub fn exit_share(&mut self, shares: tieout_engine::CellId, equity: Expr) -> tieout_engine::CellId {
+        let e = self.formula("ExitEquityNow", None, "Equity at exit multiple, today", Unit::Money, "independent of perpetuity assumptions", equity);
+        self.dilute(shares, e, ["ExitOptionShares", "ExitDilutedCount", "ExitValue"], "Value per share, multiple method")
     }
     fn find_plain_opt(&self, key: &str) -> Option<tieout_engine::CellId> {
         self.cells.get(key).copied()

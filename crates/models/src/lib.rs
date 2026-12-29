@@ -8,6 +8,8 @@ mod analysis;
 mod bank;
 mod capital;
 mod cases;
+mod controls;
+pub use controls::{allowed, bounds};
 mod company;
 mod comps;
 mod credit;

@@ -93,7 +93,15 @@ impl CompanyModel {
     /// The yearly growth, or margin, change that would make the shares worth today's price.
     pub fn implied(&self, s: &State) -> Implied {
         let price = self.model.get(s, self.keys.price);
-        let seek = |c, lo, hi| self.model.goal_seek(s, c, self.keys.value, price, lo, hi).ok();
+        let seek = |c, lo, hi| {
+            let root = self.model.goal_seek(s, c, self.keys.value, price, lo, hi).ok()?;
+            let mut test = s.clone();
+            self.model.set(&mut test, &[(c, root)]);
+            let feasible =
+                self.forecast_labels.iter().all(|p| self.model.find(&format!("OperatingViolation.{p}")).is_none_or(|id| self.model.get(&test, id) == 0.));
+            (feasible && self.model.loop_errors(&test).is_empty() && (self.model.get(&test, self.keys.value) - price).abs() < 1e-6 * price.abs().max(1.))
+                .then_some(root)
+        };
         Implied { growth: seek(self.keys.growth_shift, -0.4, 0.6), margin: seek(self.keys.margin_shift, -0.6, 0.8) }
     }
 }

@@ -141,7 +141,7 @@ impl Work<'_> {
         let fall = worst(&|w, i| Some(1.0 - revenue(w, i)? / revenue(w, i - 1)?));
         let squeeze = worst(&|w, i| Some(margin(w, i - 1)? - margin(w, i)?));
         // A year already half over can no longer turn out that badly.
-        let begins = usize::from(labels.len() > 1 && self.s.year_to_date().is_some_and(|c| (self.s.column(c).end - self.s.column(c).start).num_days() > 170));
+        let begins = usize::from(labels.len() > 1 && self.s.year_to_date().is_some());
         let pick = |x: Option<(f64, String)>, least: f64, most: f64, unit: &str| match x {
             Some((v, p)) if v > most => (most, format!("{:.0}{unit}, a severe recession; {p} was worse still, by {:.0}{unit}", 100.0 * most, 100.0 * v)),
             Some((v, p)) if v > least => (v, format!("as in {p}, the worst of the past ten years")),
@@ -160,7 +160,14 @@ impl Work<'_> {
         let cut = self.input("DownsideCapex", None, "Investment put off", Percent, &format!("{when}; default: a quarter, a judgement"), 0.25);
         let span = self.input("DownsideYears", None, "Years to recover", Number, "default: three, in a straight line", RECOVERY);
 
-        let starts = self.given("StressStart", None, "Forecast year the downturn starts in", Number, "the first one, or the second when the first is mostly over", (begins + 1) as f64);
+        let starts = self.given(
+            "StressStart",
+            None,
+            "Forecast year the downturn starts in",
+            Number,
+            "the first one, or the second after any interim filing",
+            (begins + 1) as f64,
+        );
         let most = self.cells["CoverCap"];
 
         let floor = self.cells["MinimumCash"];
@@ -259,7 +266,15 @@ impl Work<'_> {
         };
         let secured = self.input("SecuredDebt", None, "Secured debt", Money, note, tagged.unwrap_or(0.0) + leases.unwrap_or(0.0));
         let secured = self.formula("SecuredClaim", None, "Secured claims", Money, "", min(secured, cap.debt));
-        let trade = self.formula("TradeClaims", None, "Suppliers and landlords", Money, "accounts payable and long-term operating leases, which rank with unsecured debt", self.or_zero(Line::Payables, bs) + self.or_zero(Line::LeaseLiabilities, bs));
+        let trade = self.formula(
+            "TradeClaims",
+            None,
+            "Suppliers and landlords",
+            Money,
+            "includes accruals if trade payables are bundled, plus reported long-term operating leases",
+            self.line(Line::Payables, bs).or_else(|| self.line(Line::PayablesAccrued, bs)).map_or(Expr::Num(0.0), Expr::from)
+                + self.or_zero(Line::LeaseLiabilities, bs),
+        );
         let unsecured = self.formula("UnsecuredClaims", None, "Unsecured claims", Money, "other debt, suppliers and landlords", cap.debt - secured + trade);
         let first = self.formula("PaidSecured", None, "Paid to secured lenders", Money, "", min(value - costs, secured));
         let second = self.formula("PaidUnsecured", None, "Paid to unsecured creditors", Money, "", min(value - costs - first, unsecured));

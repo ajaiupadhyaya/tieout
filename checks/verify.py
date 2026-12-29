@@ -406,52 +406,61 @@ def by_hand(about, given, known, others):
     owed = ["Payables", "OtherCurrentLiabilities", "LeaseLiabilities", "OtherLiabilities"]
     bal = {k: start(k) for k in names + owed}
     revenue, cash = start("Revenue"), start("Cash")
-    idle = start("ShortInvestments")
-    debt, ppe = start("ShortDebt") + start("LongDebt"), start("Ppe")
-    has_ppe = f"Ppe.{fy}" in known
-    soft = start("Intangibles")
+    gone = (day("Starting balance sheet date") - day("Fiscal year end")).days / 365
+    stub = bs != fy and f"Revenue.{bs.split()[0]} {fy}" in known and all(
+        f"{line}.{bs}" in known for line in ("Revenue","OperatingIncome","Cash","ParentEquity","NetOperating")
+    ) and 0 < start("Revenue",bs.split()[0]+" "+fy) < start("Revenue")
+    opening_period = bs if stub else fy
+    cash, idle, ppe, soft = [start(k, opening_period) for k in ("Cash", "ShortInvestments", "Ppe", "Intangibles")]
+    debt = sum(start(k, opening_period) for k in ("ShortDebt", "LongDebt"))
+    has_ppe = f"Ppe.{opening_period}" in known
     revolver, losses = 0.0, given[f"LossesBroughtForward.{y0}"]
-    trading_losses = losses  # before interest: what shelters free cash flow
-    wc = sum(bal[k] for k in names) - sum(bal[k] for k in owed)
+    trading_losses = losses
+    wc = sum(start(k, opening_period) for k in names) - sum(start(k, opening_period) for k in owed)
     flows, tax0, plan = [], None, []
-
+    deferred = {"OtherAssets": start("DeferredAssets"), "OtherLiabilities": start("DeferredLiabilities")}
     for i, y in enumerate(years):
-        rev = revenue * (1 + rate("GrowthRate", y) + growth_up + given[f"GrowthShock.{y}"])
-        cogs = rev * rate("CostOfRevenueRate", y)
-        opex = rev * (rate("SgaRate", y) + rate("ResearchDevelopmentRate", y) + rate("OtherOperatingRate", y) - margin_up - given[f"MarginShock.{y}"])
-        wear = ppe * rate("DepreciationRate", y)
-        amort = min(rate("AmortizationYearly", y), max(soft, 0)) if f"AmortizationYearly.{y}" in given else 0.0
-        # The cost ratios already hold depreciation at its past share; charge only the rest.
-        held = rev * given[f"DepreciationInCosts.{y}"] if f"DepreciationInCosts.{y}" in given else wear + amort
-        ebit = rev - cogs - opex - (wear + amort - held)
-
+        partial = i == 0 and stub
+        filed = lambda k: start(k, bs) if partial else 0
+        span = 1 - gone if partial else 1
+        prior = start("Revenue", bs.split()[0] + " " + fy) if partial else 0
+        drivers = sum(rate(k, y) for k in ("Volume", "PriceMix", "Currency", "Portfolio"))
+        sales = (revenue - prior) * (1 + rate("GrowthRate", y) + drivers + growth_up + given[f"GrowthShock.{y}"])
+        rev = sales + filed("Revenue")
+        cogs = filed("CostOfRevenue") + sales * rate("CostOfRevenueRate", y)
+        costs = sum(rate(k + "Rate", y) for k in ("CostOfRevenue", "Sga", "ResearchDevelopment", "OtherOperating"))
+        wear = ppe * rate("DepreciationRate", y) * span
+        amort = min(rate("AmortizationYearly", y) * span, max(soft, 0))
+        held = sales * given[f"DepreciationInCosts.{y}"] if f"DepreciationInCosts.{y}" in given else wear + amort
+        ebit = filed("OperatingIncome") + sales * (1 - costs + margin_up + rate("MarginShock", y) + rate("CostAdjustment", y)) - (wear + amort - held)
         base = cogs if f"CostOfRevenue.{fy}" in known else rev
-        new = {k: v * rev / revenue for k, v in bal.items()}
+        new = {k: (v-deferred.get(k,0)) * rev / revenue + deferred.get(k,0) if f"{k}.{fy}" in known else 0 for k,v in bal.items()}
         for k, days, on in [("Receivables", "ReceivableDays", rev), ("Inventory", "InventoryDays", base), ("Payables", "PayableDays", base)]:
             if f"{days}.{y}" in given:
                 new[k] = on * given[f"{days}.{y}"] / 365
         wc_new = sum(new[k] for k in names) - sum(new[k] for k in owed)
 
         w = given[f"CapexFade.{y}"]
-        capex = (1 - w) * rev * rate("CapexRate", y) + w * (wear + g_end * ppe)
-        stock = rev * rate("StockCompRate", y)
-        debt_new = debt * rev / revenue
+        capex = (1 - w) * sales * rate("CapexRate", y) + w * (wear + g_end * ppe * span)
+        stock = sales * rate("StockCompRate", y)
+        debt_new = debt * (1 + rate("DebtGrowth", y))
         floor = given["MinimumCash"]
         tax_rate = rate("TaxRate", y)
 
         # Interest and cash depend on each other: bisect on the closing net position instead of making passes.
         def close(cash_end, rev_end):
-            earned = rate("CashYield", y) * max(over_year(cash, cash_end) + idle, 0)
-            paid = rate("DebtRate", y) * over_year(debt + revolver, debt_new + rev_end)
-            pretax = ebit - paid + earned + given[f"OtherNonOperating.{y}"]
+            earned = span * rate("CashYield", y) * max(over_year(cash, cash_end) + idle, 0)
+            paid = span * rate("DebtRate", y) * over_year(debt + revolver, debt_new + rev_end)
+            rest = ebit - filed("OperatingIncome") - paid + earned + span * given[f"OtherNonOperating.{y}"]
+            pretax = filed("PretaxIncome") + rest
             used = min(losses, given["LossLimit"] * max(pretax, 0))
-            net = pretax - tax_rate * (max(pretax, 0) - used)
+            net = rest - tax_rate * max(rest - used, 0)
             mine = net * (1 - minority)
             before = (cash + net + wear + amort + stock - (wc_new - wc) - capex
                       - rate("PayoutRate", y) * max(mine, 0) - net * minority + debt_new - debt)
             back = min(rate("BuybackRate", y) * max(mine, 0), max(before - floor - revolver, 0))
             position = before - back - revolver
-            return dict(position=position, pretax=pretax, net=net, mine=mine, used=used, paid=paid, earned=earned)
+            return dict(position=position, pretax=pretax, net=net, mine=mine+filed("NetIncome"), used=used, paid=paid+filed("InterestExpense"), earned=earned+filed("InterestIncome"))
 
         def split_up(p):
             return (p, 0.0) if p >= floor else (floor, floor - p)
@@ -470,13 +479,16 @@ def by_hand(about, given, known, others):
         nopat = ebit - tax_rate * (max(ebit, 0) - sheltered)
         trading_losses += max(-ebit, 0) - sheltered
         fcf = nopat + wear + amort - capex - (wc_new - wc)
+        if i == 0:
+            wc_pace = filed("OperatingCash") - filed("NetIncomeAll") - filed("Depreciation") - (filed("StockComp") if f"StockCompRate.{y}" in given else 0)
+            fcf += filed("Depreciation") + filed("Capex") + wc_pace
         flows.append(fcf)
-        plan.append(dict(revenue=rev, ebitda=ebit + wear + amort, wear=wear + amort, capex=-capex, working=wc - wc_new,
+        plan.append(dict(revenue=rev, ebitda=ebit + wear + amort + filed('Depreciation'), wear=wear + amort + filed('Depreciation'), capex=filed('Capex')-capex, working=wc - wc_new,
                          other=given[f"OtherNonOperating.{y}"], outside=c["net"] * minority, tax=tax_rate, earns=rate("CashYield", y),
                          mine=c["mine"], ebit=ebit, cash=cash_end, debt=debt_new, revolver=rev_end, wc=wc_new, paid=c["paid"], stock=stock,
                          rate=rate("DebtRate", y), dividends=-rate("PayoutRate", y) * max(c["mine"], 0)))
         if i == 0:
-            tax0, wc_pace = tax_rate, wc - wc_new
+            tax0 = tax_rate
         for k, v in dict(Revenue=rev, OperatingIncome=ebit, NetIncome=c["mine"], Cash=cash_end, Revolver=rev_end,
                          InterestExpense=c["paid"], InterestIncome=c["earned"], FreeCashFlow=fcf).items():
             out[f"{k}.{y}"] = v
@@ -484,7 +496,7 @@ def by_hand(about, given, known, others):
         if has_ppe:
             ppe = ppe + capex - wear
         soft -= amort
-        dividend0 = -rate("PayoutRate", y) * max(c["mine"], 0) if i == 0 else dividend0
+        dividend0 = filed("Dividends") - rate("PayoutRate", y) * max(c["mine"]-filed("NetIncome"), 0) if i == 0 else dividend0
         revenue, cash, revolver, debt, bal, wc = rev, cash_end, rev_end, debt_new, new, wc_new
 
     # Cost of capital.
@@ -508,7 +520,7 @@ def by_hand(about, given, known, others):
     ytd = bs != fy
     if ytd and all(f"{k}.{bs}" in known for k in ("OperatingIncome", "Depreciation", "Capex")):
         e = start("OperatingIncome", bs)
-        flows[0] -= e - tax0 * max(e, 0) + start("Depreciation", bs) + start("Capex", bs) + wc_pace * gone
+        flows[0] -= e - tax0 * max(e, 0) + start("Depreciation", bs) + start("Capex", bs) + wc_pace
     elif ytd:
         flows[0] *= ahead
     value, clock = 0.0, 0.0
@@ -517,7 +529,8 @@ def by_hand(about, given, known, others):
         value += f / (1 + wacc) ** (clock + span / 2)
         clock += span
     profit = ebit - given["TerminalTax"] * max(ebit, 0)
-    perpetual = profit * (1 + g_end) * (1 - g_end / given["ReturnOnNew"]) / (wacc - g_end) if wacc > g_end + given["LeastGap"] else NAN
+    ronic = wacc + (1 - given["ReturnFade"]) * max(given["ReturnOnNew"] - wacc, 0)
+    perpetual = profit * (1 + g_end) * (1 - g_end / ronic) / (wacc - g_end) if wacc > g_end + given["LeastGap"] else NAN
     value += perpetual / (1 + wacc) ** (clock - 0.5)
 
     # A line the quarterly report leaves out is carried from the annual one.
@@ -541,10 +554,10 @@ def by_hand(about, given, known, others):
     # --- Deals ---
     ends = [day("Fiscal year end")]
     ends += [ends[0].replace(year=ends[0].year + n) for n in range(1, len(years) + 3)]
-    k = min((0, 1), key=lambda n: abs((day("Price date") - ends[n]).days))
+    k = 1 if bs != fy else min((0, 1), key=lambda n: abs((day("Price date") - ends[n]).days))
     options = (given[f"OptionsOutstanding.{fy}"], given[f"OptionsStrike.{fy}"]) if counted else None
     book_now = opening("MinorityEquity") + opening("TemporaryEquity")
-    me = dict(k=k, ends=ends, years=years, cap=cap, plain=plain, options=options, plan=plan, start=start, kd=kd, g=g_end, floor=floor, held=spare, over_year=over_year)
+    me = dict(k=k, ends=ends, years=years, cap=cap, plain=plain, options=options, plan=plan, start=start, kd=kd, g=g_end, floor=floor, bs=opening_period, held=opening("Cash")+opening("ShortInvestments")-floor, over_year=over_year)
     out |= peers_by_hand(me, given, known, fy, others["peers"])
     borrowings = [f"{k}.{bs}" in known or f"{k}.{fy}" in known for k in ("ShortDebt", "LongDebt")]
     leases = owed_now - opening("ShortDebt") - opening("LongDebt") if any(borrowings) else 0.0
@@ -552,7 +565,7 @@ def by_hand(about, given, known, others):
     out |= merger_by_hand(me, given, others["target"])
     out |= {f"EarningsPerShare.{y}": at["mine"] / shares_for(me, given["Price"]) for y, at in zip(years, plan)}
     # Profit filed for six months or more of the first forecast year, whatever its balance sheet lacks.
-    late = any(f"Revenue.{n}M {y0[:-1]}" in known for n in (6, 9))
+    late = any(f"Revenue.{n}M {y0[:-1]}" in known for n in (3, 6, 9))
     out |= credit_by_hand(me, given, known, fy, bs, owed_now, interest, steps, late, next((f"{n}M {y0[:-1]}" for n in (9, 6, 3) if f"Revenue.{n}M {y0[:-1]}" in known), None), start("Cash") + start("ShortInvestments"))
     return out
 
@@ -632,7 +645,7 @@ def credit_by_hand(me, given, known, fy, bs, owed, interest, steps, late, quarte
     left = given["DistressMultiple"] * (interest - given["DistressCapex"] * plan[0]["capex"])
     left -= given["AdminShare"] * left
     first = min(given["SecuredDebt"], owed)
-    second = owed - first + known.get(f"Payables.{bs}", 0) + known.get(f"LeaseLiabilities.{bs}", 0)
+    second = owed - first + known.get(f"Payables.{bs}", known.get(f"PayablesAccrued.{bs}", 0)) + known.get(f"LeaseLiabilities.{bs}", 0)
     paid = []
     for claim in (first, second):
         paid.append(min(left, claim) / claim if claim > 0 else NAN)
@@ -724,12 +737,14 @@ def options_by_hand(given, known):
     grow, close = lambda v: part * v - cost, lambda v: sale - v
     go = lambda gain: lattice(whole, rate, math.log(1 + y1), vol, years, gain)
     out = {"expand": go(grow), "close": go(close), "both": go(lambda v: max(grow(v), close(v)))}
+    if math.isnan(sale):
+        out["both"] = out["close"] = (NAN, False)
     spend, worth = known["ProjectCost"], known["ProjectCost"] * given["ProjectReturn"] / known["Wacc"]
     out["project"] = lattice(worth, rate, math.log(1 + known["Wacc"]), vol, years, lambda v: v - spend)
     return {k: (v, v / shares, now) for k, (v, now) in out.items()}, out["project"][0] - max(worth - spend, 0)
 
 
-def draw(given, years, luck):
+def draw(given, years, luck, partial):
     """One future: yearly growth, a margin that drifts back, the discount rate and terminal growth."""
     new, left = dict(given), 0.0
     for i, y in enumerate(years):
@@ -737,7 +752,7 @@ def draw(given, years, luck):
         link, keep = given["RiskLink"], given["RiskKeep"]
         left = keep * left + given["RiskMargin"] * math.sqrt(1 - keep ** 2) * (link * a + math.sqrt(1 - link ** 2) * b)
         lowest = -0.9 - given[f"GrowthRate.{y}"] - given["GrowthShift"]
-        still_open = given["RiskLeft"] if i == 0 else 1
+        still_open = given["RiskLeft"] if i == 0 and not partial else 1
         new[f"GrowthShock.{y}"] = max(given[f"GrowthShock.{y}"] + still_open * given["RiskGrowth"] * a, lowest)
         new[f"MarginShock.{y}"] = given[f"MarginShock.{y}"] + still_open * left
     new["WaccShift"] += given["RiskRate"] * luck.gauss(0, 1)
@@ -771,13 +786,13 @@ def beyond_the_cells(about, given, known, hand, extra):
         gaps.append((gap(value, NAN if t["value"] is None else t["value"], False), "trial"))
     luck = random.Random(20261223)
     years = about["Forecast years"].split()
-    values = [hand(about, draw(given, years, luck), known, None)["ValuePerShare"] for _ in range(400)]
+    values = [hand(about, draw(given, years, luck, known.get(f"ReportedSales.{years[0]}",0)>0), known, None)["ValuePerShare"] for _ in range(400)]
     values = [max(v, 0) for v in values if not math.isnan(v)]
     theirs = extra["simulation"]
     # The value's mean hardly feels the margin's spread or memory, so compare the draws themselves.
     keys = [f"{k}.{y}" for k in ("GrowthShock", "MarginShock") for y in years] + ["WaccShift", "TerminalGrowth"]
     n = len(extra["draws"])
-    own = [[d[k] for k in keys] for d in (draw(given, years, luck) for _ in range(n))]
+    own = [[d[k] for k in keys] for d in (draw(given, years, luck, known.get(f"ReportedSales.{years[0]}",0)>0) for _ in range(n))]
     far = 0.0
     for (a, kind), (b, _) in zip(spreads(own), spreads(extra["draws"])):
         error = (1 - a * a) * math.sqrt(2 / n) if kind else a / math.sqrt(n)
@@ -876,7 +891,7 @@ def buyout_by_hand(me, given, known, fy, leases, outside_now):
     else:
         ebitda, cash, old = known[f"Ebitda.{fy}"], start("Cash"), sum(filed) if filed else known["Debt"]
     old += given.get("Preferred", 0)
-    on_hand = cash + start("ShortInvestments")
+    on_hand = cash + start("ShortInvestments",me["bs"] if k else fy)
     offer = given["Price"] * (1 + given["OfferPremium"])
     shares = offer * shares_for(me, offer)
     lend = max(ebitda, 0)
@@ -888,27 +903,28 @@ def buyout_by_hand(me, given, known, fy, leases, outside_now):
     floor = me["floor"]
     sponsor = shares + old + fees + advice - raised - (on_hand - floor)
     fraction = outside_now / known["MarketEnterprise"]
-    keep = (start("LongInvestments") if "BridgeLong" in known else 0.0) - leases
+    keep = (start("LongInvestments",me["bs"] if k else fy) if "BridgeLong" in known else 0.0) - leases
     exit_at = given.get("ExitMultiple", known["ExitMultiple"])
     out |= {"OfferEquity": shares, "SponsorEquity": sponsor}
 
     note_rate, pik_rate = given["RiskFree"] + given["NoteSpread"], given["RiskFree"] + given["PikSpread"]
     cash, drawn, losses, waiting = floor, 0.0, 0.0, 0.0
+    funded = True
     yearly_fee = fees / max(given["FeeYears"], 1)
     for i, (y, at) in enumerate(zip(labels[1:], held), 1):
         due = min(given["Amortize"] * loan0, loan)
         accrued = pik * pik_rate
-        rate = max(given[f"Sofr.{y}"], given["RateFloor"]) + given["TermSpread"]
+        rate = max(given[f"Sofr.{y}"] + given["FundingBasis"], given["RateFloor"]) + given["TermSpread"]
 
         # Everything follows from the cash left above the minimum, so search for that.
         def year(spare):
-            rev = max(drawn - spare, 0)
+            rev = min(max(drawn - spare, 0), limit)
             swept = min(given["Sweep"] * max(spare - drawn, 0), loan - due)
             left = loan - due - swept
-            end = floor + max(spare - drawn, 0) - swept if spare >= drawn else floor
+            end = floor + spare - drawn + rev - swept
             mean = me["over_year"](drawn, rev)
             paid = rate * (me["over_year"](loan, left) + mean) + note_rate * notes + given["RevolverFee"] * max(limit - mean, 0)
-            earned = at["earns"] * me["over_year"](cash, end)
+            earned = at["earns"] * max(me["over_year"](cash, end),0)
             allowed = min(waiting + paid + accrued, given["InterestLimit"] * max(at["ebitda"], 0) + earned)
             taxable = at["ebitda"] - at["wear"] + earned + at["other"] - max(min(yearly_fee, fees - yearly_fee * (i - 1)), 0) - allowed
             used = min(losses, given["LossLimit"] * max(taxable, 0))
@@ -926,7 +942,8 @@ def buyout_by_hand(me, given, known, fy, leases, outside_now):
         pik += accrued
         debt = loan + drawn + notes + pik
         worth = exit_at * at["ebitda"] * (1 - fraction) - debt + cash + keep
-        times = max(worth, 0) / sponsor if sponsor > 0 else NAN
+        funded &= cash >= floor - 0.01
+        times = max(worth, 0) / sponsor if sponsor > 0 and funded else NAN
         out |= {f"BuyoutInterest.{y}": c["paid"], f"BuyoutTax.{y}": c["tax"], f"TermLoan.{y}": loan, f"BuyoutRevolver.{y}": drawn,
                 f"BuyoutCash.{y}": cash, f"PikNotes.{y}": pik, f"ExitEquity.{y}": worth, f"Irr.{y}": times ** (1 / i) - 1, f"BuyoutCheck.{y}": 0.0}
     out["SponsorIrr"] = out[f"Irr.{y}"]
@@ -936,7 +953,7 @@ def buyout_by_hand(me, given, known, fy, leases, outside_now):
         def short(p):
             pay = p * shares_for(me, p)
             return worth / (1 + wanted) ** len(held) - (pay * (1 + given["AdviceFee"]) + old + fees - raised - (on_hand - floor))
-        if worth <= 0 or short(0) <= 0:
+        if not funded or worth <= 0 or short(0) <= 0:
             out[key] = NAN  # nothing comes back, or no price is low enough
             continue
         lo, hi = 0.0, 1e7
@@ -995,6 +1012,9 @@ def gap(a, b, money):
 def verdict(text, tab, v):
     """What a check on the summary should say, from the cells it names and the room beside it."""
     at = lambda x: ((x.rpartition("!")[0] or tab), *coordinate_to_tuple(x.rpartition("!")[2]))
+    if m := re.fullmatch(r'=IFERROR\(IF\(ABS\(INDEX\(Cases!C(\d+):[A-Z]+\d+,Cases!B(\d+)\)-(\w+!\w+)\)<(\w+),"OK","LOOK"\),"LOOK"\)', text):
+        n = int(v["Cases",int(m[2]),2])
+        return "OK" if abs(v["Cases",int(m[1]),n+2]-v[at(m[3])]) < v[at(m[4])] else "LOOK"
     if m := re.fullmatch(r'=IF\(ISNUMBER\((\w+!\w+)\),"OK","LOOK"\)', text):
         return "LOOK" if math.isnan(v[at(m[1])]) else "OK"
     if m := re.fullmatch(r'=IFERROR\(IF\(ABS\((\w+!\w+)-(\w+!\w+)\)<(\w+),"OK","LOOK"\),"([^"]+)"\)', text):
@@ -1140,7 +1160,7 @@ def measured(about, given, known, cases):
     fall = min(max(-min(growth), 0.10), 0.30)
     squeeze = min(max(max(a - b for a, b in zip(margins, margins[1:])), 0.03), 0.15)
     years = about["Forecast years"].split()
-    skip = any(f"Revenue.{n}M {years[0][:-1]}" in known for n in (6, 9))
+    skip = any(f"Revenue.{n}M {years[0][:-1]}" in known for n in (3, 6, 9))
     base, high, low, hard = cases[:4]
     gaps = []
     for key, by in (("GrowthShift", up), ("MarginShift", wider)):
